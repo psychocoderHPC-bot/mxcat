@@ -1471,6 +1471,27 @@ fn confirmation_action(state: &SasState, own_confirmation_sent: bool) -> Result<
     }
 }
 
+/// Checks whether the caller may send SAS confirmation without mutating the
+/// flow on premature or conflicting attempts. Only a previous confirmation
+/// delivery failure is sticky; rejecting an early `confirm` must leave the
+/// active handshake able to continue to `KeysExchanged`.
+fn confirmation_decision(
+    state: Option<&SasState>,
+    own_confirmation_sent: bool,
+    terminal_failure: &mut Option<String>,
+) -> Result<bool, SdkError> {
+    if let Some(reason) = terminal_failure.as_deref() {
+        return Err(SdkError::VerificationDenied(reason.to_owned()));
+    }
+    if own_confirmation_sent {
+        return Ok(false);
+    }
+    let state = state.ok_or_else(|| {
+        SdkError::VerificationUnsupported("SAS symbols are not ready for confirmation".into())
+    })?;
+    confirmation_action(state, own_confirmation_sent)
+}
+
 fn apply_confirmation_result(
     result: Result<(), SdkError>,
     own_confirmation_sent: &mut bool,
@@ -1660,26 +1681,20 @@ impl SdkVerification {
     ///
     /// Refuses to confirm unless the SAS state is exactly `KeysExchanged`.
     pub async fn confirm(&mut self) -> Result<VerificationSnapshot, SdkError> {
-        if let Some(reason) = &self.terminal_failure {
-            return Err(SdkError::VerificationDenied(reason.clone()));
-        }
         self.refresh_sas();
-        if self.own_confirmation_sent {
-            return Ok(self.snapshot());
-        }
-        let sas = self.sas.clone().ok_or_else(|| {
-            SdkError::VerificationUnsupported("SAS symbols are not ready for confirmation".into())
-        })?;
-        let should_send = match confirmation_action(&sas.state(), self.own_confirmation_sent) {
-            Ok(should_send) => should_send,
-            Err(error) => {
-                self.mark_terminal_failure(&error.to_string());
-                return Err(error);
-            }
-        };
+        let sas = self.sas.clone();
+        let state = sas.as_ref().map(|sas| sas.state());
+        let should_send = confirmation_decision(
+            state.as_ref(),
+            self.own_confirmation_sent,
+            &mut self.terminal_failure,
+        )?;
         if !should_send {
             return Ok(self.snapshot());
         }
+        let sas = sas.ok_or_else(|| {
+            SdkError::VerificationUnsupported("SAS symbols are not ready for confirmation".into())
+        })?;
         let send_result = sas.confirm().await.map_err(map_sdk_error);
         apply_confirmation_result(
             send_result,
@@ -4627,6 +4642,42 @@ mod tests {
             "subsequent confirm must not treat Confirmed as success"
         );
     }
+
+    #[test]
+    fn sdk_sas_premature_or_conflicting_confirm_does_not_poison_flow() {
+        let mut terminal_failure = None;
+        let error = confirmation_decision(Some(&SasState::Confirmed), false, &mut terminal_failure)
+            .expect_err("conflicting confirm must fail");
+        assert!(matches!(error, SdkError::VerificationDenied(_)));
+        assert!(
+            terminal_failure.is_none(),
+            "conflicting confirm without delivery failure must not poison the flow"
+        );
+
+        let error = confirmation_decision(None, false, &mut terminal_failure)
+            .expect_err("premature confirm before SAS exists must fail");
+        assert!(matches!(error, SdkError::VerificationUnsupported(_)));
+        assert!(
+            terminal_failure.is_none(),
+            "premature confirm must not poison the flow"
+        );
+
+        let keys_exchanged = SasState::KeysExchanged {
+            emojis: None,
+            decimals: (1, 2, 3),
+        };
+        assert!(
+            confirmation_decision(Some(&keys_exchanged), false, &mut terminal_failure)
+                .expect("keys exchange still allows confirmation")
+        );
+        assert!(terminal_failure.is_none());
+
+        terminal_failure = Some("SAS confirmation could not be delivered".to_owned());
+        let error = confirmation_decision(Some(&keys_exchanged), false, &mut terminal_failure)
+            .expect_err("existing delivery failure stays terminal");
+        assert!(matches!(error, SdkError::VerificationDenied(_)));
+    }
+
     #[test]
     fn directory_refresh_revokes_devices_missing_from_fetch() {
         let mut directory = DeviceDirectory::new();

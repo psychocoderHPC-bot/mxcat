@@ -610,6 +610,9 @@ mod tests {
             r#"{"device_lists":{"changed":"@alice:example.org","left":[]}}"#,
             r#"{"device_lists":{"changed":[],"left":42}}"#,
             r#"{"device_lists":{"changed":[],"left":[]},"device_lists":{"changed":["@a:example.org"],"left":[]}}"#,
+            // Unknown top-level sync keys must fail closed.
+            r#"{"next_batch":"s","rooms":{"join":{}},"mystery":{"event":"LEAK"}}"#,
+            r#"{"unknown":[]}"#,
             // Unknown keys in parsed containers.
             r#"{"rooms":{"join":{},"mystery":{}}}"#,
             r#"{"presence":{"events":[],"extra":true}}"#,

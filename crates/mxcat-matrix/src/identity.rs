@@ -1079,6 +1079,12 @@ fn homeservers_equal(left: &str, right: &str) -> bool {
     }
 }
 
+fn credentials_same_identity(left: &Credentials, right: &Credentials) -> bool {
+    left.user_id == right.user_id
+        && left.device_id == right.device_id
+        && homeservers_equal(&left.homeserver, &right.homeserver)
+}
+
 impl<S: SecureStore> CredentialManager<S> {
     /// Creates a manager over a secure store.
     #[must_use]
@@ -1214,7 +1220,8 @@ impl<S: SecureStore> CredentialManager<S> {
         Ok((credentials, state.generation))
     }
 
-    /// Refreshes only if no other owner already advanced `expected_generation`.
+    /// Refreshes only if no other owner already advanced `expected_generation`
+    /// for the same account identity as `expected`.
     ///
     /// The refresh lock serializes callers; only the first owner calls the
     /// refresher. State mutation and backing-store persistence are serialized
@@ -1222,6 +1229,7 @@ impl<S: SecureStore> CredentialManager<S> {
     /// a concurrent logout, revocation or newer login cannot be overwritten.
     pub fn refresh_single_owner<F>(
         &self,
+        expected: &Credentials,
         expected_generation: u64,
         refresher: F,
     ) -> Result<Credentials, CredentialError>
@@ -1230,8 +1238,12 @@ impl<S: SecureStore> CredentialManager<S> {
     {
         let _guard = self.refresh_lock.lock().expect("refresh lock");
         let held = self.current()?;
+        if !credentials_same_identity(&held.0, expected) {
+            return Err(IdentityError::AccountMismatch.into());
+        }
         if held.1 != expected_generation {
-            // Another owner already refreshed; do not call the refresher again.
+            // Another owner already refreshed the same identity; do not call
+            // the refresher again.
             return Ok(held.0);
         }
         match refresher(&held.0) {
@@ -1242,14 +1254,16 @@ impl<S: SecureStore> CredentialManager<S> {
                     return Err(CredentialError::LoginRequired);
                 }
                 if state.generation != held.1 {
-                    return state
+                    let current = state
                         .credentials
                         .clone()
-                        .ok_or(CredentialError::LoginRequired);
+                        .ok_or(CredentialError::LoginRequired)?;
+                    if !credentials_same_identity(&current, &held.0) {
+                        return Err(IdentityError::AccountMismatch.into());
+                    }
+                    return Ok(current);
                 }
-                let matches = new_credentials.user_id == held.0.user_id
-                    && new_credentials.device_id == held.0.device_id
-                    && homeservers_equal(&new_credentials.homeserver, &held.0.homeserver)
+                let matches = credentials_same_identity(&new_credentials, &held.0)
                     && validate_credentials(&new_credentials).is_ok();
                 if !matches {
                     self.revoke_credentials_locked(&mut state)?;
@@ -1271,10 +1285,14 @@ impl<S: SecureStore> CredentialManager<S> {
                     return Err(CredentialError::LoginRequired);
                 }
                 if state.generation != held.1 {
-                    return state
+                    let current = state
                         .credentials
                         .clone()
-                        .ok_or(CredentialError::LoginRequired);
+                        .ok_or(CredentialError::LoginRequired)?;
+                    if !credentials_same_identity(&current, &held.0) {
+                        return Err(IdentityError::AccountMismatch.into());
+                    }
+                    return Ok(current);
                 }
                 self.revoke_credentials_locked(&mut state)?;
                 Err(CredentialError::RefreshFailed(format!(
@@ -2372,7 +2390,7 @@ mod tests {
 
         let mut calls = 0usize;
         let refreshed = manager
-            .refresh_single_owner(generation, |_old| {
+            .refresh_single_owner(&current, generation, |_old| {
                 calls += 1;
                 let mut new = creds.clone();
                 new.access_token = "new-secret-token".into();
@@ -2384,7 +2402,7 @@ mod tests {
         assert_eq!(refreshed.access_token, "new-secret-token");
         // A concurrent owner that saw the old generation must not refresh again.
         let second = manager
-            .refresh_single_owner(generation, |_old| {
+            .refresh_single_owner(&current, generation, |_old| {
                 calls += 1;
                 Err(RefreshError::Transient("must not run".into()))
             })
@@ -2392,7 +2410,7 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(second.access_token, "new-secret-token");
 
-        let terminal = manager.refresh_single_owner(generation + 1, |_old| {
+        let terminal = manager.refresh_single_owner(&current, generation + 1, |_old| {
             Err(RefreshError::Terminal("revoked".into()))
         });
         assert!(terminal.is_err());
@@ -2402,7 +2420,7 @@ mod tests {
             Err(CredentialError::LoginRequired)
         ));
         assert!(matches!(
-            manager.refresh_single_owner(generation + 2, |_| Ok(creds.clone())),
+            manager.refresh_single_owner(&current, generation + 2, |_| Ok(creds.clone())),
             Err(CredentialError::LoginRequired)
         ));
     }
@@ -2553,8 +2571,8 @@ mod tests {
         manager
             .confirm_and_persist(&user, &device, &sample_whoami(), creds.clone())
             .unwrap();
-        let (_, generation) = manager.current().unwrap();
-        let result = manager.refresh_single_owner(generation, |_old| {
+        let (current, generation) = manager.current().unwrap();
+        let result = manager.refresh_single_owner(&current, generation, |_old| {
             manager.logout().expect("logout inside refresher");
             let mut new = sample_credentials("https://matrix.example.org", "new-token");
             new.saved_at_ms = 2;
@@ -2572,6 +2590,126 @@ mod tests {
             reopened.current(),
             Err(CredentialError::LoginRequired)
         ));
+    }
+
+    #[test]
+    fn inflight_refresh_cannot_return_credentials_for_another_identity() {
+        for terminal in [false, true] {
+            let store = mem_store();
+            let manager = CredentialManager::new(store.clone());
+            let user = UserId::parse("@alice:example.org").unwrap();
+            let device = DeviceId::parse("DEVICE1").unwrap();
+            manager
+                .confirm_and_persist(
+                    &user,
+                    &device,
+                    &sample_whoami(),
+                    sample_credentials("https://matrix.example.org", "old-token"),
+                )
+                .unwrap();
+            let (current, generation) = manager.current().unwrap();
+            let result = manager.refresh_single_owner(&current, generation, |_old| {
+                let other_user = UserId::parse("@bob:example.org").unwrap();
+                let other_device = DeviceId::parse("DEVICE2").unwrap();
+                let other_whoami = WhoAmI {
+                    user_id: other_user.clone(),
+                    device_id: Some(other_device.clone()),
+                    is_guest: false,
+                };
+                manager
+                    .confirm_and_persist(
+                        &other_user,
+                        &other_device,
+                        &other_whoami,
+                        Credentials {
+                            user_id: other_user.clone(),
+                            device_id: other_device.clone(),
+                            homeserver: "https://matrix.example.org".into(),
+                            access_token: "other-account-token".into(),
+                            refresh_token: None,
+                            oauth_session_json: None,
+                            saved_at_ms: 2,
+                        },
+                    )
+                    .expect("concurrent login for another account");
+                if terminal {
+                    Err(RefreshError::Terminal("revoked".into()))
+                } else {
+                    Ok(sample_credentials(
+                        "https://matrix.example.org",
+                        "refreshed-old-account",
+                    ))
+                }
+            });
+            assert!(
+                matches!(
+                    result,
+                    Err(CredentialError::Identity(IdentityError::AccountMismatch))
+                ),
+                "refresh must not return credentials for a replaced identity (terminal={terminal})"
+            );
+            let (current, _) = manager.current().unwrap();
+            assert_eq!(current.user_id.as_str(), "@bob:example.org");
+            assert_eq!(current.device_id.as_str(), "DEVICE2");
+            assert_eq!(current.access_token, "other-account-token");
+            let reopened = CredentialManager::new(store);
+            let restored = reopened.load().unwrap().expect("new login stays persisted");
+            assert_eq!(restored.user_id.as_str(), "@bob:example.org");
+        }
+    }
+
+    #[test]
+    fn refresh_rejects_another_account_that_advanced_generation_before_call() {
+        let store = mem_store();
+        let manager = CredentialManager::new(store);
+        let alice = UserId::parse("@alice:example.org").unwrap();
+        let alice_device = DeviceId::parse("DEVICE1").unwrap();
+        manager
+            .confirm_and_persist(
+                &alice,
+                &alice_device,
+                &sample_whoami(),
+                sample_credentials("https://matrix.example.org", "old-token"),
+            )
+            .unwrap();
+        let (alice_credentials, alice_generation) = manager.current().unwrap();
+
+        let bob = UserId::parse("@bob:example.org").unwrap();
+        let bob_device = DeviceId::parse("DEVICE2").unwrap();
+        let bob_whoami = WhoAmI {
+            user_id: bob.clone(),
+            device_id: Some(bob_device.clone()),
+            is_guest: false,
+        };
+        let bob_credentials = Credentials {
+            user_id: bob.clone(),
+            device_id: bob_device.clone(),
+            homeserver: "https://matrix.example.org".into(),
+            access_token: "bob-token".into(),
+            refresh_token: None,
+            oauth_session_json: None,
+            saved_at_ms: 2,
+        };
+        manager
+            .confirm_and_persist(&bob, &bob_device, &bob_whoami, bob_credentials)
+            .unwrap();
+
+        let mut refresher_called = false;
+        let result = manager.refresh_single_owner(&alice_credentials, alice_generation, |_old| {
+            refresher_called = true;
+            Err(RefreshError::Transient("must not run".into()))
+        });
+        assert!(matches!(
+            result,
+            Err(CredentialError::Identity(IdentityError::AccountMismatch))
+        ));
+        assert!(
+            !refresher_called,
+            "identity mismatch must fail before refresh"
+        );
+        let (current, _) = manager.current().unwrap();
+        assert_eq!(current.user_id.as_str(), "@bob:example.org");
+        assert_eq!(current.access_token, "bob-token");
     }
 
     #[test]
@@ -2625,9 +2763,9 @@ mod tests {
                 sample_credentials("https://matrix.example.org", "old-token"),
             )
             .unwrap();
-        let (_, generation) = manager.current().unwrap();
+        let (current, generation) = manager.current().unwrap();
         let changed = sample_credentials("https://other.example.org", "new-token");
-        let result = manager.refresh_single_owner(generation, |_old| Ok(changed));
+        let result = manager.refresh_single_owner(&current, generation, |_old| Ok(changed));
         assert!(matches!(
             result,
             Err(CredentialError::Identity(IdentityError::AccountMismatch))
@@ -2661,10 +2799,10 @@ mod tests {
                 sample_credentials("https://matrix.example.org/", "old-token"),
             )
             .unwrap();
-        let (_, generation) = manager.current().unwrap();
+        let (current, generation) = manager.current().unwrap();
         let refreshed = sample_credentials("https://MATRIX.example.org:443", "new-token");
         let result = manager
-            .refresh_single_owner(generation, |_old| Ok(refreshed.clone()))
+            .refresh_single_owner(&current, generation, |_old| Ok(refreshed.clone()))
             .unwrap();
         assert_eq!(result.access_token, "new-token");
         // Confirmation must reject a different bound homeserver and revoke.
