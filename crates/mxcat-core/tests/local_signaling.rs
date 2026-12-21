@@ -182,11 +182,9 @@ fn local_signal_endpoints_accept_loopback_private_ula_and_ipv4_link_local() {
         SignalBind::from_socket_addr("[::ffff:10.1.2.3]:19000".parse().unwrap()),
         Ok(bind) if bind.ip().to_string() == "10.1.2.3"
     ));
-    assert_eq!(
-        validate_signal_addr("fe80::1".parse().unwrap())
-            .expect("link-local")
-            .to_string(),
-        "fe80::1"
+    assert!(
+        validate_signal_addr("fe80::1".parse().unwrap()).is_err(),
+        "IPv6 link-local is rejected"
     );
 
     // Application target validation stays loopback/private/ULA only.
