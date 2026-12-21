@@ -64,7 +64,7 @@ pub use signaling::{
     MDNS_DEFAULT_SIGNAL_PORT, MDNS_HOST_SUFFIX, MDNS_INSTANCE_LABEL_DEFAULT_LEN, MDNS_SERVICE_TYPE,
     MDNS_TXT_VERSION, MIN_LOCAL_STARTUP_TIMEOUT, MatrixSpec, MdnsSignalPort, MdnsSpec,
     PeerEndpoint, SIGNALING_ALPN, SignalBind, SignalingMode, SignalingRole, SignalingSpec,
-    resolve_local_ice_policy,
+    resolve_local_ice_policy, validate_signal_addr,
 };
 pub use totp::{
     FactorGeneration, PolicyGeneration, StickyTotpResolution, TOTP_AUTH_METHOD,

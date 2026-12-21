@@ -74,11 +74,16 @@ impl ConfirmationPhrase {
         let mut hasher = Sha256::new();
         hasher.update(b"mxcat-enrollment-phrase-v1");
         hasher.update(challenge);
-        hasher.update(request_id.as_str().as_bytes());
-        hasher.update(requester_device.as_str().as_bytes());
-        hasher.update(requester_key.as_str().as_bytes());
-        hasher.update(approver_device.as_str().as_bytes());
-        hasher.update(approver_key.as_str().as_bytes());
+        for field in [
+            request_id.as_str().as_bytes(),
+            requester_device.as_str().as_bytes(),
+            requester_key.as_str().as_bytes(),
+            approver_device.as_str().as_bytes(),
+            approver_key.as_str().as_bytes(),
+        ] {
+            hasher.update((field.len() as u64).to_be_bytes());
+            hasher.update(field);
+        }
         hasher.update(boot_generation.to_be_bytes());
         let digest = hasher.finalize();
         let text = hex::encode(&digest[..8]).to_ascii_uppercase();
@@ -1871,5 +1876,60 @@ mod tests {
             Err(EnrollmentError::Cancelled)
         );
         assert!(adapter.enrollment.list_approvers().is_empty());
+    }
+
+    #[test]
+    fn confirmation_phrase_frames_variable_length_bindings() {
+        let challenge = [0x5au8; 16];
+        let request_id = RequestId::from_bytes([0x11u8; 16]);
+        let approver_device = DeviceId::parse("ADMIN").unwrap();
+        let approver_key = DeviceKey::parse("admin-key").unwrap();
+        let requester_device_a = DeviceId::parse("REQ").unwrap();
+        let requester_key_a = DeviceKey::parse("key-one").unwrap();
+        let requester_device_b = DeviceId::parse("REQk").unwrap();
+        let requester_key_b = DeviceKey::parse("ey-one").unwrap();
+        assert_eq!(
+            format!(
+                "{}{}",
+                requester_device_a.as_str(),
+                requester_key_a.as_str()
+            ),
+            format!(
+                "{}{}",
+                requester_device_b.as_str(),
+                requester_key_b.as_str()
+            )
+        );
+        let phrase_a = ConfirmationPhrase::derive(
+            &challenge,
+            &request_id,
+            &requester_device_a,
+            &requester_key_a,
+            &approver_device,
+            &approver_key,
+            7,
+        );
+        let phrase_b = ConfirmationPhrase::derive(
+            &challenge,
+            &request_id,
+            &requester_device_b,
+            &requester_key_b,
+            &approver_device,
+            &approver_key,
+            7,
+        );
+        assert_ne!(phrase_a, phrase_b);
+        assert_eq!(
+            phrase_a,
+            ConfirmationPhrase::derive(
+                &challenge,
+                &request_id,
+                &requester_device_a,
+                &requester_key_a,
+                &approver_device,
+                &approver_key,
+                7,
+            )
+        );
     }
 }

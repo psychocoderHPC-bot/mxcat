@@ -311,19 +311,20 @@ impl PrivacyGuard {
             Some(object) => object,
             None => return Err(self.fail(PrivacyViolation::MalformedResponse)),
         };
-        if object.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "next_batch"
-                    | "rooms"
-                    | "presence"
-                    | "account_data"
-                    | "to_device"
-                    | "device_lists"
-                    | "device_one_time_keys_count"
-                    | "device_unused_fallback_key_types"
-            )
-        }) {
+        const ALLOWED_TOP_LEVEL_FIELDS: &[&str] = &[
+            "next_batch",
+            "rooms",
+            "presence",
+            "account_data",
+            "to_device",
+            "device_lists",
+            "device_one_time_keys_count",
+            "device_unused_fallback_key_types",
+        ];
+        if object
+            .keys()
+            .any(|key| !ALLOWED_TOP_LEVEL_FIELDS.contains(&key.as_str()))
+        {
             return Err(self.fail(PrivacyViolation::MalformedResponse));
         }
 
@@ -618,6 +619,9 @@ mod tests {
             r#"{"account_data":{"events":[],"extra":true}}"#,
             r#"{"to_device":{"events":[],"extra":true}}"#,
             r#"{"device_lists":{"changed":[],"left":[],"extra":[]}}"#,
+            // Unknown top-level fields must not be silently ignored.
+            r#"{"rooms":{"join":{}},"mystery":{"body":"TOP_SECRET"}}"#,
+            r#"{"rooms":{"join":{}},"presence_extra":[]}"#,
             // Malformed event containers.
             r#"{"presence":{"events":{}}}"#,
             r#"{"account_data":{"events":[]},"account_data":{"events":[{"type":"m.direct"}]}}"#,

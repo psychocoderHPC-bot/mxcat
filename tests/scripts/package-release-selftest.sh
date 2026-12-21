@@ -242,6 +242,72 @@ if [[ -n "$(find "$dry_dir" -mindepth 1 -print -quit)" ]]; then
   exit 1
 fi
 
+python3 - "$release_script" "$work" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+release_script = Path(sys.argv[1])
+work = Path(sys.argv[2])
+text = release_script.read_text(encoding="utf-8")
+match = re.search(
+    r"^forbidden = \{.*?(?=^for output, stage in pairs:)",
+    text,
+    re.M | re.S,
+)
+if not match:
+    raise SystemExit("package-release selftest: archive_tree function not found")
+namespace = {"mtime": 0}
+exec(
+    "import gzip\nimport os\nimport stat\nimport sys\nimport tarfile\nfrom pathlib import Path\n"
+    + match.group(0),
+    namespace,
+)
+archive_tree = namespace["archive_tree"]
+
+base = work / "archive-selftest"
+outside = work / "archive-outside"
+outside.mkdir(parents=True)
+(outside / "secret.txt").write_text("secret\n", encoding="utf-8")
+stage = base / "stage"
+root = stage / "mxcat-1"
+root.mkdir(parents=True)
+(root / "ok.txt").write_text("ok\n", encoding="utf-8")
+archive_tree(stage, base / "good.tar.gz")
+
+(root / "linkdir").symlink_to(outside, target_is_directory=True)
+out = base / "bad.tar.gz"
+try:
+    archive_tree(stage, out)
+except SystemExit as exc:
+    if "refusing symlink in archive" not in str(exc):
+        raise SystemExit(f"package-release selftest: unexpected symlink diagnostic: {exc}")
+else:
+    raise SystemExit("package-release selftest: symlinked directory was accepted")
+if out.exists():
+    raise SystemExit("package-release selftest: symlinked directory produced archive")
+
+(root / "linkdir").unlink()
+(root / "link.txt").symlink_to(outside / "secret.txt")
+try:
+    archive_tree(stage, out)
+except SystemExit as exc:
+    if "refusing symlink in archive" not in str(exc):
+        raise SystemExit(f"package-release selftest: unexpected symlink diagnostic: {exc}")
+else:
+    raise SystemExit("package-release selftest: symlinked file was accepted")
+
+top_stage = base / "stage-top"
+top_stage.mkdir()
+(top_stage / "mxcat-1").symlink_to(outside, target_is_directory=True)
+try:
+    archive_tree(top_stage, out)
+except SystemExit as exc:
+    if "refusing symlink in archive" not in str(exc):
+        raise SystemExit(f"package-release selftest: unexpected symlink diagnostic: {exc}")
+else:
+    raise SystemExit("package-release selftest: symlinked top-level directory was accepted")
+PY
 exception_out="$work/out-with-exception"
 PATH="$stub_bin:$PATH" \
 CARGO_STUB_METADATA="$work/metadata.json" \

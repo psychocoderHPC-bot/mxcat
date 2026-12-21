@@ -56,7 +56,10 @@ pub const MAX_CONCURRENT_LOCAL_PROBES: usize = 8;
 /// Maximum trusted local offers retained for one discovery window.
 pub const MAX_LOCAL_DISCOVERY_OFFERS: usize = 64;
 /// Maximum concurrent pending local handshakes.
-pub const MAX_PENDING_LOCAL_HANDSHAKES: usize = 8;
+///
+/// Matches `mxcat_protocol::MAX_PENDING_SIGNAL_HANDSHAKES` and the local
+/// transport defaults documented in `docs/local-signaling.md`.
+pub const MAX_PENDING_LOCAL_HANDSHAKES: usize = 16;
 /// Size of fresh local listener/request identifiers in bytes.
 pub const LOCAL_ID_BYTES: usize = 16;
 /// Size of fresh local listener/request identifiers in lowercase hex.

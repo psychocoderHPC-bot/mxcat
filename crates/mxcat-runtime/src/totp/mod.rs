@@ -207,7 +207,8 @@ pub struct TotpProfileSummary {
     /// Service names currently bound to this factor.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bound_services: Vec<String>,
-    /// Safe state label (`active`, `locked`, `rollback`, `corrupt`).
+    /// Safe state label (`active`, `locked`, `rollback`, `corrupt`, or
+    /// `unsupported` when TOTP support is compiled out).
     pub state: String,
 }
 
@@ -229,7 +230,8 @@ pub struct TotpBindingInfo {
     /// Bound policy generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_generation: Option<u64>,
-    /// Safe state label (`bound`, `locked`, `invalid`, `rollback`).
+    /// Safe state label (`bound`, `locked`, `invalid`, `rollback`, or
+    /// `unsupported` when TOTP support is compiled out).
     pub state: String,
 }
 
@@ -237,7 +239,8 @@ pub struct TotpBindingInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TotpListSummary {
-    /// Vault state (`uninitialized`, `unlocked`, `locked`, `corrupt`, `rollback`).
+    /// Vault state (`uninitialized`, `unlocked`, `locked`, `corrupt`,
+    /// `rollback`, or `unsupported` when TOTP support is compiled out).
     pub vault_state: String,
     /// Selected key backend (`passphrase`, `keyring`, or `unavailable`).
     pub backend: String,

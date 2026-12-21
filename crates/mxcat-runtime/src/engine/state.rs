@@ -1574,12 +1574,17 @@ fn confirmation_phrase(
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"mxcat-enrollment-phrase-v1");
-    hasher.update(challenge.as_bytes());
-    hasher.update(request_id.as_bytes());
-    hasher.update(requester_device.as_bytes());
-    hasher.update(requester_key.as_bytes());
-    hasher.update(approver_device.as_bytes());
-    hasher.update(approver_key_fingerprint.as_bytes());
+    for field in [
+        challenge.as_bytes(),
+        request_id.as_bytes(),
+        requester_device.as_bytes(),
+        requester_key.as_bytes(),
+        approver_device.as_bytes(),
+        approver_key_fingerprint.as_bytes(),
+    ] {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field);
+    }
     hasher.update(boot_generation.to_be_bytes());
     let digest = hasher.finalize();
     let text = hex::encode(&digest[..8]).to_ascii_uppercase();
@@ -2994,6 +2999,49 @@ mod tests {
         );
         assert!(!expired.check_enrollment_replay("PEER", "fingerprint", id, after_expiry));
         assert_eq!(expired.enrollment_replay_snapshot().entries.len(), 1);
+    }
+
+    #[test]
+    fn confirmation_phrase_frames_variable_length_bindings() {
+        let challenge = "0123456789abcdef0123456789abcdef";
+        let request_id = "fedcba9876543210fedcba9876543210";
+        let approver_device = "ADMIN";
+        let approver_fp = "admin-fp";
+        let phrase_a = confirmation_phrase(
+            challenge,
+            request_id,
+            "REQ",
+            "key-one",
+            approver_device,
+            approver_fp,
+            7,
+        );
+        let phrase_b = confirmation_phrase(
+            challenge,
+            request_id,
+            "REQk",
+            "ey-one",
+            approver_device,
+            approver_fp,
+            7,
+        );
+        assert_eq!(
+            format!("{}{}", "REQ", "key-one"),
+            format!("{}{}", "REQk", "ey-one")
+        );
+        assert_ne!(phrase_a, phrase_b);
+        assert_eq!(
+            phrase_a,
+            confirmation_phrase(
+                challenge,
+                request_id,
+                "REQ",
+                "key-one",
+                approver_device,
+                approver_fp,
+                7,
+            )
+        );
     }
 
     #[test]

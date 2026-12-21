@@ -312,15 +312,120 @@ global_value_opts = {"-c", "--config", "--profile", "--log-level", "--log-file"}
 shell_fence_langs = {"bash", "sh", "shell", "console"}
 
 
-def extract_mxcat_invocations(line: str) -> list[tuple[str, list[str]]]:
+assignment_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+shell_separator_chars = set(";&|()")
+control_keywords = {"if", "elif", "while", "until", "for", "then", "do", "else", "!"}
+wrapper_option_args = {
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P", "--path"},
+    "command": set(),
+    "sudo": {
+        "-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir",
+        "-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type",
+        "-T", "--command-timeout", "-U", "--other-user", "-R", "--chroot",
+    },
+    "time": {"-f", "--format", "-o", "--output"},
+    "nohup": set(),
+    "xargs": {
+        "-a", "--arg-file", "-d", "--delimiter", "-E", "--eof", "-I", "--replace",
+        "-L", "--max-lines", "-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars",
+    },
+    "exec": {"-a"},
+    "nice": {"-n", "--adjustment"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+}
+
+
+def split_shell_tokens(line: str) -> list[str]:
     try:
-        tokens = shlex.split(line, comments=True)
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()<>")
+        lexer.comments = True
+        lexer.whitespace_split = True
+        return list(lexer)
     except ValueError:
         return []
+
+
+def is_shell_separator(token: str) -> bool:
+    return token in {"{", "}"} or (
+        bool(token) and all(ch in shell_separator_chars for ch in token)
+    )
+
+
+def is_redirection(token: str) -> bool:
+    return bool(token) and all(ch in "<>&" for ch in token) and (
+        "<" in token or ">" in token
+    )
+
+
+def skip_wrapper_args(tokens: list[str], idx: int, wrapper: str) -> int:
+    option_args = wrapper_option_args[wrapper]
+    options_done = False
+    while idx < len(tokens):
+        if options_done:
+            break
+        token = tokens[idx]
+        if token == "--":
+            options_done = True
+            idx += 1
+            continue
+        if token.startswith("-") and token != "-":
+            idx += 1
+            if token in option_args and idx < len(tokens):
+                idx += 1
+            continue
+        if wrapper != "timeout" and assignment_re.match(token):
+            idx += 1
+            continue
+        break
+    if wrapper == "timeout" and idx < len(tokens):
+        # timeout requires a positional DURATION before COMMAND.
+        idx += 1
+    return idx
+
+
+def extract_mxcat_invocations(line: str) -> list[tuple[str, list[str]]]:
+    tokens = split_shell_tokens(line)
     results = []
-    for idx, token in enumerate(tokens):
+    command_start = True
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        if is_shell_separator(token):
+            command_start = True
+            idx += 1
+            continue
+        if is_redirection(token):
+            idx += 2
+            continue
+        if (
+            command_start
+            and token.isdigit()
+            and idx + 1 < len(tokens)
+            and is_redirection(tokens[idx + 1])
+        ):
+            idx += 1
+            continue
+        if not command_start:
+            idx += 1
+            continue
+        if assignment_re.match(token):
+            idx += 1
+            continue
+        if token in control_keywords:
+            idx += 1
+            continue
+        if token in wrapper_option_args:
+            idx = skip_wrapper_args(tokens, idx + 1, token)
+            continue
         if token == "mxcat" or token.endswith("/mxcat"):
-            rest = tokens[idx + 1 :]
+            rest = []
+            scan = idx + 1
+            while scan < len(tokens):
+                candidate = tokens[scan]
+                if is_shell_separator(candidate) or is_redirection(candidate):
+                    break
+                rest.append(candidate)
+                scan += 1
             while rest and rest[0].startswith("-"):
                 opt = rest[0]
                 rest = rest[1:]
@@ -328,7 +433,22 @@ def extract_mxcat_invocations(line: str) -> list[tuple[str, list[str]]]:
                     rest = rest[1:]
             if rest:
                 results.append((rest[0], rest[1:]))
+        command_start = False
+        idx += 1
     return results
+
+
+def ends_with_line_continuation(line: str) -> bool:
+    stripped = line.rstrip()
+    trailing = len(stripped) - len(stripped.rstrip("\\"))
+    return trailing % 2 == 1
+
+
+def strip_console_prompt(line: str) -> str:
+    stripped = line.lstrip()
+    if stripped.startswith("$") and (len(stripped) == 1 or stripped[1].isspace()):
+        return stripped[1:].lstrip()
+    return line
 
 
 for path in markdown_files:
@@ -336,6 +456,8 @@ for path in markdown_files:
     in_fence = False
     fence = ""
     fence_lang = ""
+    pending_line = None
+    pending_line_no = 0
     for line_no, line in enumerate(text.splitlines(), start=1):
         stripped = line.lstrip()
         if not in_fence and (stripped.startswith("```") or stripped.startswith("~~~")):
@@ -343,22 +465,41 @@ for path in markdown_files:
             fence = stripped[:3]
             info = stripped[3:].strip().split()
             fence_lang = info[0].lower() if info else ""
+            pending_line = None
             continue
         if in_fence:
             if stripped.startswith(fence) and stripped.strip(fence) == "":
                 in_fence = False
                 fence_lang = ""
+                pending_line = None
                 continue
             if fence_lang not in shell_fence_langs:
+                pending_line = None
                 continue
-            for verb, rest in extract_mxcat_invocations(line):
+            segment = line.rstrip()
+            if fence_lang == "console":
+                segment = strip_console_prompt(segment)
+            continues = ends_with_line_continuation(segment)
+            if continues:
+                segment = segment[:-1]
+            if pending_line is None:
+                pending_line = segment
+                pending_line_no = line_no
+            else:
+                pending_line = pending_line + " " + segment
+            if continues:
+                continue
+            logical_line = pending_line
+            logical_line_no = pending_line_no
+            pending_line = None
+            for verb, rest in extract_mxcat_invocations(logical_line):
                 if verb not in allowed_verbs:
-                    fail(f"{rel(path)}:{line_no}: unknown mxcat command verb {verb!r}")
+                    fail(f"{rel(path)}:{logical_line_no}: unknown mxcat command verb {verb!r}")
                 elif verb in subcommand_verbs:
                     sub = next((t for t in rest if not t.startswith("-")), None)
                     if sub is not None and sub not in subcommand_verbs[verb]:
                         fail(
-                            f"{rel(path)}:{line_no}: unknown {verb} subcommand {sub!r}"
+                            f"{rel(path)}:{logical_line_no}: unknown {verb} subcommand {sub!r}"
                         )
 
 # Reject draft markers and unverified release-claim markers.

@@ -38,6 +38,7 @@ use crate::store::{SecretText, StoreError};
 use crate::totp::{self, TotpBindingInfo, TotpProfileSummary};
 
 pub use mxcat_protocol::MAX_IPC_FRAME_BYTES;
+use mxcat_protocol::{MAX_HANDSHAKE_LIMIT_MS, MAX_HEARTBEAT_MS, MAX_LEASE_TIMEOUT_MS};
 
 /// Current IPC protocol version. A daemon rejects other protocol values.
 pub const IPC_PROTOCOL_VERSION: u16 = 1;
@@ -397,6 +398,11 @@ impl IcePolicyWire {
         if self.relay_only && self.turn != TurnModeWire::Matrix {
             return Err(IpcError::invalid_request("relay_only requires turn matrix"));
         }
+        if self.relay_only && !self.stun.is_empty() {
+            return Err(IpcError::invalid_request(
+                "relay_only rejects an explicit stun list",
+            ));
+        }
         Ok(())
     }
 }
@@ -459,6 +465,21 @@ impl ListenRequest {
         {
             return Err(IpcError::invalid_request(
                 "timeout must be at least three heartbeat intervals",
+            ));
+        }
+        if self.heartbeat_ms > MAX_HEARTBEAT_MS {
+            return Err(IpcError::invalid_request(
+                "heartbeat interval exceeds the protocol maximum",
+            ));
+        }
+        if self.timeout_ms > MAX_LEASE_TIMEOUT_MS {
+            return Err(IpcError::invalid_request(
+                "lease timeout exceeds the protocol maximum",
+            ));
+        }
+        if self.handshake_timeout_ms > MAX_HANDSHAKE_LIMIT_MS {
+            return Err(IpcError::invalid_request(
+                "handshake timeout exceeds the protocol maximum",
             ));
         }
         self.ice.validate()?;
@@ -543,6 +564,11 @@ impl ConnectRequest {
             return Err(IpcError::invalid_request(
                 "discovery timeout must be positive",
             ));
+        }
+        if self.discovery_timeout_ms > MAX_DISCOVERY_TIMEOUT_MS {
+            return Err(IpcError::invalid_request(format!(
+                "discovery timeout must be at most {MAX_DISCOVERY_TIMEOUT_MS} ms"
+            )));
         }
         self.ice.validate()?;
         Ok(())
@@ -1055,7 +1081,12 @@ impl IpcRequest {
             },
             Self::Doctor { config_path, .. } => {
                 if let Some(path) = config_path {
-                    path.to_path_buf()?;
+                    let decoded = path.to_path_buf()?;
+                    if !decoded.is_absolute() {
+                        return Err(IpcError::invalid_request(
+                            "doctor config_path must be absolute",
+                        ));
+                    }
                 }
             }
             Self::Completions { shell } => {
@@ -2144,6 +2175,12 @@ impl IpcError {
     /// IPC transport failure (exit 9).
     pub fn ipc_failure(message: impl Into<String>) -> Self {
         Self::new("IPC_FAILURE", message, ExitStatus::DaemonOrStorage, true)
+    }
+
+    /// Permanent IPC path or peer-identity failure (exit 9); retrying unchanged
+    /// cannot succeed.
+    pub fn ipc_failure_permanent(message: impl Into<String>) -> Self {
+        Self::new("IPC_FAILURE", message, ExitStatus::DaemonOrStorage, false)
     }
 
     /// Numeric process exit code.
@@ -3247,7 +3284,7 @@ pub(crate) enum EventSendOutcome {
 #[derive(Debug, Clone)]
 pub struct EventSink {
     sender: mpsc::Sender<IpcEvent>,
-    critical: Option<mpsc::UnboundedSender<IpcEvent>>,
+    critical: Option<mpsc::Sender<IpcEvent>>,
 }
 
 impl EventSink {
@@ -3259,11 +3296,11 @@ impl EventSink {
         }
     }
 
-    /// Wrap a bounded sender plus a priority path for critical events when the
-    /// bounded queue is full. Used by the daemon connection loop.
+    /// Wrap a bounded sender plus a bounded priority path for critical events
+    /// when the primary queue is full. Used by the daemon connection loop.
     pub(crate) fn new_with_critical(
         sender: mpsc::Sender<IpcEvent>,
-        critical: mpsc::UnboundedSender<IpcEvent>,
+        critical: mpsc::Sender<IpcEvent>,
     ) -> Self {
         Self {
             sender,
@@ -3289,9 +3326,12 @@ impl EventSink {
     }
 
     /// Offer one event to the bounded queue. Droppable events (`Stats`) are
-    /// discarded under backpressure; important events fall back to the
-    /// critical path when available. Never blocks and never evicts a live
-    /// subscriber merely because its queue is full.
+    /// discarded under backpressure and never use the priority path. Important
+    /// events fall back to the bounded priority path when the primary queue is
+    /// full; if both bounded queues are full the caller observes `Full` and the
+    /// event is dropped rather than growing either queue without bound. Never
+    /// blocks and never evicts a live subscriber merely because its queue is
+    /// full.
     pub(crate) fn offer(&self, event: IpcEvent, droppable: bool) -> EventSendOutcome {
         match self.sender.try_send(event) {
             Ok(()) => EventSendOutcome::Sent,
@@ -3300,10 +3340,10 @@ impl EventSink {
                 if droppable {
                     EventSendOutcome::Full
                 } else if let Some(critical) = &self.critical {
-                    if critical.send(event).is_ok() {
-                        EventSendOutcome::Sent
-                    } else {
-                        EventSendOutcome::Closed
+                    match critical.try_send(event) {
+                        Ok(()) => EventSendOutcome::Sent,
+                        Err(mpsc::error::TrySendError::Full(_)) => EventSendOutcome::Full,
+                        Err(mpsc::error::TrySendError::Closed(_)) => EventSendOutcome::Closed,
                     }
                 } else {
                     EventSendOutcome::Full
@@ -3496,24 +3536,41 @@ impl IpcServer {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(IpcServerError::Io(err.kind().to_string())),
         }
-        let listener = UnixListener::bind(socket_path)
+        static NEXT_TEMP_SOCKET: AtomicU64 = AtomicU64::new(0);
+        let temp_path = parent.join(format!(
+            ".s{:x}-{:x}",
+            std::process::id(),
+            NEXT_TEMP_SOCKET.fetch_add(1, Ordering::Relaxed)
+        ));
+        let listener = UnixListener::bind(&temp_path)
             .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
-            let meta = std::fs::symlink_metadata(socket_path)
-                .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
-            if meta.file_type().is_symlink() || meta.uid() != expected_uid {
-                let _ = std::fs::remove_file(socket_path);
-                return Err(IpcServerError::UnsafeSocket);
+            let prepare = || -> Result<(), IpcServerError> {
+                std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
+                let meta = std::fs::symlink_metadata(&temp_path)
+                    .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
+                if meta.file_type().is_symlink() || meta.uid() != expected_uid {
+                    return Err(IpcServerError::UnsafeSocket);
+                }
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    return Err(IpcServerError::UnsafeSocket);
+                }
+                Ok(())
+            };
+            if let Err(error) = prepare() {
+                drop(listener);
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(error);
             }
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                let _ = std::fs::remove_file(socket_path);
-                return Err(IpcServerError::UnsafeSocket);
-            }
+        }
+        if let Err(err) = std::fs::rename(&temp_path, socket_path) {
+            drop(listener);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(IpcServerError::Io(err.kind().to_string()));
         }
         Ok(Self {
             listener,
@@ -3675,7 +3732,7 @@ async fn write_ipc_event<W: AsyncWrite + Unpin>(
     .await
 }
 
-async fn recv_critical(rx: &mut Option<mpsc::UnboundedReceiver<IpcEvent>>) -> Option<IpcEvent> {
+async fn recv_critical(rx: &mut Option<mpsc::Receiver<IpcEvent>>) -> Option<IpcEvent> {
     match rx {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
@@ -3696,13 +3753,13 @@ pub async fn serve_connection<H: IpcConnectionHandler>(
     serve_connection_inner(stream, ctx, event_rx, None, handler, config, shutdown).await;
 }
 
-/// Serve one connection with an additional priority event receiver for
-/// critical events that could not enter the bounded queue.
+/// Serve one connection with an additional bounded priority event receiver
+/// for critical events that could not enter the primary bounded queue.
 pub(crate) async fn serve_connection_with_priority<H: IpcConnectionHandler>(
     stream: UnixStream,
     ctx: ConnectionContext,
     event_rx: mpsc::Receiver<IpcEvent>,
-    priority_rx: mpsc::UnboundedReceiver<IpcEvent>,
+    priority_rx: mpsc::Receiver<IpcEvent>,
     handler: Arc<H>,
     config: IpcConnectionConfig,
     shutdown: CancellationToken,
@@ -3723,7 +3780,7 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
     stream: UnixStream,
     ctx: ConnectionContext,
     event_rx: mpsc::Receiver<IpcEvent>,
-    mut priority_rx: Option<mpsc::UnboundedReceiver<IpcEvent>>,
+    mut priority_rx: Option<mpsc::Receiver<IpcEvent>>,
     handler: Arc<H>,
     config: IpcConnectionConfig,
     shutdown: CancellationToken,
@@ -3755,22 +3812,12 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
         let events_open = !events_closed;
         let priority_open = priority_rx.is_some();
         let maybe_frame = tokio::select! {
+            biased;
             _ = shutdown.cancelled() => {
                 let _ = write_ipc_event(&mut writer, IpcEvent::DaemonShutdown).await;
                 break 'connection;
             }
             _ = ctx.disconnect.cancelled() => break 'connection,
-            maybe_event = event_rx.recv(), if events_open => {
-                match maybe_event {
-                    Some(event) => {
-                        if write_ipc_event(&mut writer, event).await.is_err() {
-                            break 'connection;
-                        }
-                    }
-                    None => events_closed = true,
-                }
-                continue 'connection;
-            }
             maybe_critical = recv_critical(&mut priority_rx), if priority_open => {
                 match maybe_critical {
                     Some(event) => {
@@ -3779,6 +3826,17 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
                         }
                     }
                     None => priority_rx = None,
+                }
+                continue 'connection;
+            }
+            maybe_event = event_rx.recv(), if events_open => {
+                match maybe_event {
+                    Some(event) => {
+                        if write_ipc_event(&mut writer, event).await.is_err() {
+                            break 'connection;
+                        }
+                    }
+                    None => events_closed = true,
                 }
                 continue 'connection;
             }
@@ -3894,6 +3952,7 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
                 let events_open = !events_closed;
                 let priority_open = priority_rx.is_some();
                 tokio::select! {
+                    biased;
                     reply = &mut handler_future => break Some(reply),
                     _ = ctx.disconnect.cancelled() => break None,
                     _ = shutdown.cancelled() => break None,
@@ -3967,13 +4026,26 @@ impl fmt::Debug for IpcClient {
 #[cfg(unix)]
 fn validate_client_private_dir(path: &Path, expected_uid: u32) -> Result<(), IpcError> {
     use std::os::unix::fs::MetadataExt;
-    crate::store::validate_private_dir(path)
-        .map_err(|error| IpcError::ipc_failure(format!("unsafe IPC runtime directory: {error}")))?;
-    let meta = std::fs::symlink_metadata(path).map_err(|err| {
-        IpcError::ipc_failure(format!("IPC runtime directory unavailable: {}", err.kind()))
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(IpcError::ipc_failure(format!(
+                "IPC runtime directory unavailable: {}",
+                err.kind()
+            )));
+        }
+        Err(err) => {
+            return Err(IpcError::ipc_failure_permanent(format!(
+                "IPC runtime directory unavailable: {}",
+                err.kind()
+            )));
+        }
+    };
+    crate::store::validate_private_dir(path).map_err(|error| {
+        IpcError::ipc_failure_permanent(format!("unsafe IPC runtime directory: {error}"))
     })?;
     if meta.uid() != expected_uid {
-        return Err(IpcError::ipc_failure(
+        return Err(IpcError::ipc_failure_permanent(
             "IPC runtime directory is owned by another user",
         ));
     }
@@ -3985,29 +4057,41 @@ fn validate_client_socket_path(path: &Path, expected_uid: u32) -> Result<(), Ipc
     use std::ffi::OsStr;
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     crate::store::validate_safe_absolute_path(path)
-        .map_err(|_| IpcError::ipc_failure("unsafe IPC socket path"))?;
+        .map_err(|_| IpcError::ipc_failure_permanent("unsafe IPC socket path"))?;
     if path.as_os_str().is_empty() {
-        return Err(IpcError::ipc_failure("unsafe IPC socket path"));
+        return Err(IpcError::ipc_failure_permanent("unsafe IPC socket path"));
     }
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|err| IpcError::ipc_failure(format!("IPC socket unavailable: {}", err.kind())))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        let message = format!("IPC socket unavailable: {}", err.kind());
+        if err.kind() == io::ErrorKind::NotFound {
+            IpcError::ipc_failure(message)
+        } else {
+            IpcError::ipc_failure_permanent(message)
+        }
+    })?;
     if meta.file_type().is_symlink() {
-        return Err(IpcError::ipc_failure("refusing symlink at IPC socket path"));
+        return Err(IpcError::ipc_failure_permanent(
+            "refusing symlink at IPC socket path",
+        ));
     }
     if !meta.file_type().is_socket() {
-        return Err(IpcError::ipc_failure("IPC path is not a socket"));
+        return Err(IpcError::ipc_failure_permanent("IPC path is not a socket"));
     }
     if meta.uid() != expected_uid {
-        return Err(IpcError::ipc_failure("IPC socket is owned by another user"));
+        return Err(IpcError::ipc_failure_permanent(
+            "IPC socket is owned by another user",
+        ));
     }
     if meta.permissions().mode() & 0o777 != 0o600 {
+        // A stale socket may briefly exist before a starting daemon replaces
+        // it with a private socket, so wait_for_ready must keep polling.
         return Err(IpcError::ipc_failure(
             "IPC socket permissions are not private",
         ));
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| IpcError::ipc_failure("IPC socket path has no parent directory"))?;
+    let parent = path.parent().ok_or_else(|| {
+        IpcError::ipc_failure_permanent("IPC socket path has no parent directory")
+    })?;
     validate_client_private_dir(parent, expected_uid)?;
     // Profile layout is <runtime_base>/mxcat/<profile>/daemon.sock. Validate
     // the profile and mxcat directories and the shared XDG runtime base so a
@@ -4025,7 +4109,7 @@ fn validate_client_socket_path(path: &Path, expected_uid: u32) -> Result<(), Ipc
 
 #[cfg(not(unix))]
 fn validate_client_socket_path(_path: &Path, _expected_uid: u32) -> Result<(), IpcError> {
-    Err(IpcError::ipc_failure(
+    Err(IpcError::ipc_failure_permanent(
         "IPC socket identity validation is unsupported on this platform",
     ))
 }
@@ -4036,7 +4120,7 @@ impl IpcClient {
     /// can be written.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, IpcError> {
         let expected_uid = crate::store::current_uid().map_err(|error| {
-            IpcError::ipc_failure(format!("cannot determine current user: {error}"))
+            IpcError::ipc_failure_permanent(format!("cannot determine current user: {error}"))
         })?;
         Self::connect_with_security(path.as_ref(), expected_uid, Arc::new(LinuxPeerUid)).await
     }
@@ -4051,13 +4135,24 @@ impl IpcClient {
     ) -> Result<Self, IpcError> {
         validate_client_socket_path(path, expected_uid)?;
         let stream = UnixStream::connect(path).await.map_err(|err| {
-            IpcError::ipc_failure(format!("daemon connection failed: {}", err.kind()))
+            let message = format!("daemon connection failed: {}", err.kind());
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::Interrupted
+                    | io::ErrorKind::WouldBlock
+            ) {
+                IpcError::ipc_failure(message)
+            } else {
+                IpcError::ipc_failure_permanent(message)
+            }
         })?;
         let peer_uid = peer_uid_source.peer_uid(&stream).map_err(|reason| {
-            IpcError::ipc_failure(format!("cannot verify IPC peer identity: {reason}"))
+            IpcError::ipc_failure_permanent(format!("cannot verify IPC peer identity: {reason}"))
         })?;
         if peer_uid != expected_uid {
-            return Err(IpcError::ipc_failure(
+            return Err(IpcError::ipc_failure_permanent(
                 "IPC peer identity does not match the expected user",
             ));
         }
@@ -4074,13 +4169,13 @@ impl IpcClient {
     pub async fn connect_if_running(path: impl AsRef<Path>) -> Result<Option<Self>, IpcError> {
         let path = path.as_ref();
         let expected_uid = crate::store::current_uid().map_err(|error| {
-            IpcError::ipc_failure(format!("cannot determine current user: {error}"))
+            IpcError::ipc_failure_permanent(format!("cannot determine current user: {error}"))
         })?;
         match std::fs::symlink_metadata(path) {
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
-                return Err(IpcError::ipc_failure(format!(
+                return Err(IpcError::ipc_failure_permanent(format!(
                     "IPC socket unavailable: {}",
                     err.kind()
                 )));
@@ -4105,17 +4200,21 @@ impl IpcClient {
                 return Ok(None);
             }
             Err(err) => {
-                return Err(IpcError::ipc_failure(format!(
-                    "daemon connection failed: {}",
-                    err.kind()
-                )));
+                let message = format!("daemon connection failed: {}", err.kind());
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) {
+                    return Err(IpcError::ipc_failure(message));
+                }
+                return Err(IpcError::ipc_failure_permanent(message));
             }
         };
         let peer_uid = LinuxPeerUid.peer_uid(&stream).map_err(|reason| {
-            IpcError::ipc_failure(format!("cannot verify IPC peer identity: {reason}"))
+            IpcError::ipc_failure_permanent(format!("cannot verify IPC peer identity: {reason}"))
         })?;
         if peer_uid != expected_uid {
-            return Err(IpcError::ipc_failure(
+            return Err(IpcError::ipc_failure_permanent(
                 "IPC peer identity does not match the expected user",
             ));
         }
@@ -4752,5 +4851,244 @@ mod tests {
             )
             .contains("SECRET-PASSPHRASE")
         );
+    }
+
+    fn minimal_listen_wire() -> ListenRequest {
+        ListenRequest {
+            name: "foo".into(),
+            target: "127.0.0.1:18080".into(),
+            mode: ListenerModeWire::Exclusive,
+            max_clients: None,
+            heartbeat_ms: 20_000,
+            timeout_ms: 120_000,
+            handshake_timeout_ms: 30_000,
+            ice: IcePolicyWire {
+                no_stun: true,
+                ..IcePolicyWire::default()
+            },
+        }
+    }
+
+    #[test]
+    fn matrix_listen_wire_rejects_timing_above_protocol_maxima() {
+        let base = minimal_listen_wire();
+        base.validate().expect("baseline request is valid");
+
+        let mut heartbeat = base.clone();
+        heartbeat.heartbeat_ms = MAX_HEARTBEAT_MS + 1;
+        heartbeat.timeout_ms = MAX_LEASE_TIMEOUT_MS;
+        assert_eq!(heartbeat.validate().unwrap_err().code, "INVALID_REQUEST");
+
+        let mut lease = base.clone();
+        lease.timeout_ms = MAX_LEASE_TIMEOUT_MS + 1;
+        assert_eq!(lease.validate().unwrap_err().code, "INVALID_REQUEST");
+
+        let mut handshake = base;
+        handshake.handshake_timeout_ms = MAX_HANDSHAKE_LIMIT_MS + 1;
+        assert_eq!(handshake.validate().unwrap_err().code, "INVALID_REQUEST");
+    }
+
+    #[test]
+    fn doctor_wire_requires_absolute_config_path() {
+        let relative = IpcRequest::Doctor {
+            network: false,
+            config_path: Some(WirePath {
+                text: "relative/config.toml".into(),
+                raw_hex: None,
+            }),
+        };
+        let error = relative.validate().expect_err("relative path must fail");
+        assert_eq!(error.code, "INVALID_REQUEST");
+
+        let absolute = IpcRequest::Doctor {
+            network: false,
+            config_path: Some(WirePath {
+                text: "/tmp/mxcat/config.toml".into(),
+                raw_hex: None,
+            }),
+        };
+        absolute.validate().expect("absolute path is accepted");
+    }
+
+    #[test]
+    fn connect_wire_caps_discovery_timeout_at_protocol_maximum() {
+        let base = ConnectRequest {
+            name: "foo".into(),
+            bind: None,
+            interface: None,
+            port: None,
+            allow_from: Vec::new(),
+            device: None,
+            wait_ms: 0,
+            discovery_timeout_ms: MAX_DISCOVERY_TIMEOUT_MS,
+            ice: IcePolicyWire {
+                no_stun: true,
+                ..IcePolicyWire::default()
+            },
+        };
+        base.validate()
+            .expect("maximum discovery timeout must be accepted");
+
+        let mut over = base.clone();
+        over.discovery_timeout_ms = MAX_DISCOVERY_TIMEOUT_MS + 1;
+        assert_eq!(over.validate().unwrap_err().code, "INVALID_REQUEST");
+
+        let mut zero = base;
+        zero.discovery_timeout_ms = 0;
+        assert_eq!(zero.validate().unwrap_err().code, "INVALID_REQUEST");
+    }
+
+    #[test]
+    fn ice_wire_rejects_relay_only_with_explicit_stun() {
+        let mut relay = IcePolicyWire {
+            stun: Vec::new(),
+            no_stun: true,
+            turn: TurnModeWire::Matrix,
+            relay_only: true,
+            ..IcePolicyWire::default()
+        };
+        relay.validate().expect("relay-only without STUN is valid");
+
+        relay.stun = vec!["stun:stun.internal.example:3478".into()];
+        relay.no_stun = false;
+        let error = relay
+            .validate()
+            .expect_err("relay-only with explicit STUN list must fail");
+        assert_eq!(error.code, "INVALID_REQUEST");
+        assert!(error.message.contains("explicit stun"));
+    }
+
+    fn job_state_event(job: &str, state: &str) -> IpcEvent {
+        IpcEvent::JobState {
+            job: job.to_owned(),
+            name: None,
+            role: None,
+            state: state.to_owned(),
+        }
+    }
+
+    fn stats_event(job: &str) -> IpcEvent {
+        IpcEvent::Stats {
+            job: job.to_owned(),
+            streams: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+        }
+    }
+
+    #[test]
+    fn event_sink_priority_fallback_is_bounded_and_preserves_droppable_full() {
+        let (normal_tx, mut normal_rx) = mpsc::channel(1);
+        let (priority_tx, mut priority_rx) = mpsc::channel(1);
+        let sink = EventSink::new_with_critical(normal_tx, priority_tx);
+
+        assert_eq!(
+            sink.offer(job_state_event("normal", "one"), false),
+            EventSendOutcome::Sent
+        );
+        assert_eq!(
+            sink.offer(stats_event("normal"), true),
+            EventSendOutcome::Full,
+            "droppable events must not use the priority fallback"
+        );
+        assert!(
+            priority_rx.try_recv().is_err(),
+            "droppable event leaked into priority queue"
+        );
+        assert_eq!(
+            sink.offer(job_state_event("priority", "one"), false),
+            EventSendOutcome::Sent
+        );
+        assert_eq!(
+            sink.offer(job_state_event("priority", "two"), false),
+            EventSendOutcome::Full,
+            "priority fallback must stay bounded"
+        );
+
+        assert!(matches!(
+            normal_rx.try_recv().unwrap(),
+            IpcEvent::JobState { job, .. } if job == "normal"
+        ));
+        assert!(matches!(
+            priority_rx.try_recv().unwrap(),
+            IpcEvent::JobState { job, state, .. } if job == "priority" && state == "one"
+        ));
+        assert!(priority_rx.try_recv().is_err());
+
+        assert_eq!(
+            sink.offer(job_state_event("normal", "two"), false),
+            EventSendOutcome::Sent
+        );
+        drop(priority_rx);
+        assert_eq!(
+            sink.offer(job_state_event("priority", "three"), false),
+            EventSendOutcome::Closed
+        );
+    }
+
+    #[tokio::test]
+    async fn priority_events_are_written_before_buffered_events() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let (normal_tx, normal_rx) = mpsc::channel(4);
+        let (priority_tx, priority_rx) = mpsc::channel(4);
+        normal_tx
+            .try_send(job_state_event("normal", "first"))
+            .unwrap();
+        normal_tx
+            .try_send(job_state_event("normal", "second"))
+            .unwrap();
+        priority_tx
+            .try_send(job_state_event("priority", "first"))
+            .unwrap();
+        priority_tx
+            .try_send(job_state_event("priority", "second"))
+            .unwrap();
+        let disconnect = CancellationToken::new();
+        let ctx = ConnectionContext {
+            connection_id: 1,
+            peer_uid: 0,
+            profile: "test".into(),
+            events: EventSink::new_with_critical(normal_tx, priority_tx),
+            disconnect,
+        };
+        let started = Arc::new(tokio::sync::Notify::new());
+        let disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler = Arc::new(PendingHandler {
+            started,
+            disconnected,
+        });
+        let shutdown = CancellationToken::new();
+        let serve = tokio::spawn(serve_connection_with_priority(
+            server_stream,
+            ctx,
+            normal_rx,
+            priority_rx,
+            handler,
+            IpcConnectionConfig::default(),
+            shutdown.clone(),
+        ));
+        let mut client = IpcClient::from_stream(client_stream);
+        for (expected_job, expected_state) in [
+            ("priority", "first"),
+            ("priority", "second"),
+            ("normal", "first"),
+            ("normal", "second"),
+        ] {
+            let event =
+                tokio::time::timeout(std::time::Duration::from_secs(2), client.next_event())
+                    .await
+                    .expect("event timeout")
+                    .expect("event delivered");
+            match event {
+                IpcEvent::JobState { job, state, .. } => {
+                    assert_eq!(job, expected_job);
+                    assert_eq!(state, expected_state);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        drop(client);
+        shutdown.cancel();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), serve).await;
     }
 }

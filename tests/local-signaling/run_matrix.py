@@ -7,9 +7,10 @@ Maps signaling.md A1/A2, L01-L24 and the B/C runbooks to PASS, FAIL or SKIP
 with explicit reasons. It records binary revision, feature set, OS and tool
 versions in sanitized JSON. Direct loopback CLI cases run when a feature-on
 mxcat binary is supplied; otherwise they SKIP with an explicit missing-feature
-reason (or FAIL under --require-cli). Privileged Runbook B/C jobs remain
-isolated and SKIP with a reason unless explicitly enabled on a capable
-disposable runner.
+reason (or FAIL under --require-cli). Privileged Runbook B/C entries are
+preflight-only in this runner: they SKIP by default, and when explicitly
+enabled they still only check prerequisites and record SKIP because operator
+lab sequence dispatch is not automated here.
 """
 
 from __future__ import annotations
@@ -400,12 +401,23 @@ def cleanup_new_daemons(root: Path, profile: str, before: set[int]) -> None:
     terminate_pids(profile_daemon_pids(root, profile) - before)
 
 
+def capture_observation(observer: Callable[[], Any] | None) -> Any:
+    if observer is None:
+        return None
+    try:
+        return observer()
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def run_profile(
     binary: Path,
     root: Path,
     profile: str,
     args: list[str],
     timeout: float = 15.0,
+    observe: Callable[[], Any] | None = None,
+    post_cleanup_observe: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     cmd = [str(binary), "--profile", profile, *args]
     existing_daemons = profile_daemon_pids(root, profile)
@@ -434,6 +446,8 @@ def run_profile(
     stdout = ""
     stderr = ""
     returncode = -1
+    pre_cleanup_observation: Any = None
+    post_cleanup_observation: Any = None
     try:
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
@@ -448,6 +462,11 @@ def run_profile(
                 stdout, stderr = proc.communicate()
             returncode = -1
     finally:
+        # Snapshot the command's own leftovers before cleanup removes them, so
+        # callers can distinguish a self-cleaning command from a leaking one
+        # that cleanup happened to hide.
+        if observe is not None:
+            pre_cleanup_observation = capture_observation(observe)
         # One-shot CLI commands may auto-start a detached daemon plus helpers
         # in this process group; terminate both so nothing outlives the command.
         cleanup_process_group(pgid)
@@ -457,13 +476,20 @@ def run_profile(
                 proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 pass
-    return {
+        if post_cleanup_observe is not None:
+            post_cleanup_observation = capture_observation(post_cleanup_observe)
+    result = {
         "command": cmd,
         "returncode": returncode,
         "stdout": stdout,
         "stderr": stderr,
         "timed_out": timed_out,
     }
+    if observe is not None:
+        result["pre_cleanup_observation"] = pre_cleanup_observation
+    if post_cleanup_observe is not None:
+        result["post_cleanup_observation"] = post_cleanup_observation
+    return result
 
 
 def first_line(text: str) -> str:
@@ -790,14 +816,43 @@ def result_for(case: dict[str, Any], status: str, reason: str, evidence: Any = N
 
 def run_fixture(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
     out = tmp / "fixture-selftest.json"
-    result = run_cmd([sys.executable, str(FIXTURE_SELFTEST), "--out", str(out)], timeout=90.0)
+    try:
+        result = run_cmd([sys.executable, str(FIXTURE_SELFTEST), "--out", str(out)], timeout=90.0)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return "FAIL", f"fixture selftest failed to run: {exc}", None
+    data: dict[str, Any] | None = None
+    report_error = ""
     if out.is_file():
         try:
-            data = json.loads(out.read_text(encoding="utf-8"))
-            return data.get("status", "FAIL"), "fixture lifecycle, mTLS ALPN and negative identities", {"checks": data.get("checks", {})}
-        except json.JSONDecodeError:
-            pass
-    return "FAIL", f"fixture selftest failed: {first_line(result.stderr or result.stdout)}", None
+            loaded = json.loads(out.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            report_error = f"fixture selftest wrote invalid JSON: {exc}"
+        else:
+            if isinstance(loaded, dict):
+                data = loaded
+            else:
+                report_error = "fixture selftest JSON result is not an object"
+    else:
+        report_error = "fixture selftest did not write a JSON result"
+    if result.returncode != 0:
+        detail = first_line(result.stderr or result.stdout)
+        checks = data.get("checks") if data is not None else None
+        evidence = {"checks": checks} if isinstance(checks, dict) else None
+        return "FAIL", f"fixture selftest exited {result.returncode}: {detail}", evidence
+    if data is None:
+        return "FAIL", report_error, None
+    if data.get("status") != "PASS":
+        checks = data.get("checks", {})
+        failed = (
+            [name for name, value in checks.items() if value != "PASS"]
+            if isinstance(checks, dict)
+            else []
+        )
+        detail = f"fixture selftest report status {data.get('status')!r}"
+        if failed:
+            detail += f"; failed checks: {', '.join(failed)}"
+        return "FAIL", detail, {"checks": checks if isinstance(checks, dict) else {}}
+    return "PASS", "fixture lifecycle, mTLS ALPN and negative identities", {"checks": data.get("checks", {})}
 
 
 def run_a1(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
@@ -876,18 +931,51 @@ def run_off1(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: 
     cmd = [sys.executable, str(FEATURE_OFF_SCRIPT), "--bin", str(args.bin_off), "--out", str(out)]
     if fixture is not None:
         cmd += ["--fixture", str(fixture)]
-    result = run_cmd(cmd, timeout=120.0)
+    try:
+        result = run_cmd(cmd, timeout=120.0)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return "FAIL", f"feature-off harness failed to run: {exc}", None
+    data: dict[str, Any] | None = None
+    report_error = ""
     if out.is_file():
         try:
-            data = json.loads(out.read_text(encoding="utf-8"))
-            status = data.get("status", "FAIL")
-            if status == "PASS":
-                return "PASS", "feature-off commands rejected before socket, credentials or Matrix state", {"cases": len(data.get("results", []))}
-            failed = [item for item in data.get("results", []) if item.get("status") != "PASS"]
-            return "FAIL", "; ".join(f"{item.get('case')}: {item.get('failures')}" for item in failed)[:500], None
-        except json.JSONDecodeError:
-            pass
-    return "FAIL", first_line(result.stderr or result.stdout), None
+            loaded = json.loads(out.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            report_error = f"feature-off harness wrote invalid JSON: {exc}"
+        else:
+            if isinstance(loaded, dict):
+                data = loaded
+            else:
+                report_error = "feature-off harness JSON result is not an object"
+    else:
+        report_error = "feature-off harness did not write a JSON result"
+    failed: list[dict[str, Any]] = []
+    if data is not None:
+        results_value = data.get("results", [])
+        if isinstance(results_value, list):
+            failed = [
+                item for item in results_value
+                if isinstance(item, dict) and item.get("status") != "PASS"
+            ]
+    if result.returncode != 0:
+        if data is not None and data.get("status") == "PASS":
+            return "FAIL", f"feature-off harness exited {result.returncode} despite a PASS report", None
+        detail = "; ".join(
+            f"{item.get('case')}: {item.get('failures')}" for item in failed
+        )[:500]
+        if not detail:
+            detail = first_line(result.stderr or result.stdout)
+        return "FAIL", detail or f"feature-off harness exited {result.returncode}", None
+    if data is None:
+        return "FAIL", report_error, None
+    if data.get("status") != "PASS":
+        detail = "; ".join(
+            f"{item.get('case')}: {item.get('failures')}" for item in failed
+        )[:500]
+        if not detail:
+            detail = f"feature-off report status {data.get('status')!r}"
+        return "FAIL", detail, None
+    return "PASS", "feature-off commands rejected before socket, credentials or Matrix state", {"cases": len(data.get("results", []))}
 
 
 def run_direct_negative_loop(
@@ -1030,8 +1118,17 @@ def run_direct_a2(binary: Path | None, fixture: Path | None, tmp: Path, require_
              "--identity-dir", str(fixture / "connector"), "--json"],
             timeout=15.0,
         )
-        if follow_up["returncode"] != 0:
+        if follow_up["timed_out"]:
+            failures.append("discovery after rejected reservation timed out")
+        elif follow_up["returncode"] != 0:
             failures.append("discovery stopped working after a rejected reservation; exclusive slot may have been reserved")
+        else:
+            if "foo" not in follow_up["stdout"] or str(target.port) not in follow_up["stdout"]:
+                failures.append("discovery after rejected reservation did not report foo and the configured service port")
+            if any(isinstance(obj, dict) and obj.get("event") == "error" for obj in json_lines(follow_up["stdout"])):
+                failures.append("discovery after rejected reservation emitted an error event")
+        if target.count != 0:
+            failures.append(f"follow-up discovery opened {target.count} target connection(s)")
         leaks = find_matrix_state_leaks(profiles)
         if leaks:
             failures.append(f"Matrix credential/approval/policy/audit state created in local mode: {leaks}")
@@ -1163,6 +1260,51 @@ def run_direct_l04(binary: Path | None, fixture: Path | None, tmp: Path, require
         target.close()
 
 
+def occupied_port_observation_failures(observation: Any, phase: str = "pre-cleanup") -> list[str]:
+    failures: list[str] = []
+    if not isinstance(observation, dict):
+        return [f"occupied signaling port {phase} observation missing"]
+    if observation.get("error"):
+        return [
+            f"occupied signaling port {phase} observation failed: {observation['error']}"
+        ]
+    required = {
+        "daemon_socket_live": bool,
+        "daemon_pids": list,
+        "matrix_state_leaks": list,
+    }
+    missing = [key for key in required if key not in observation]
+    if missing:
+        return [
+            f"occupied signaling port {phase} observation missing key(s): {', '.join(missing)}"
+        ]
+    for key, expected_type in required.items():
+        if not isinstance(observation[key], expected_type):
+            failures.append(
+                f"occupied signaling port {phase} observation has invalid {key} type"
+            )
+    if failures:
+        return failures
+    # The occupied-port listen CLI auto-starts the shared daemon before it
+    # fails to bind, and that daemon legitimately stays alive until its idle
+    # timeout. Pre-cleanup state therefore records daemon liveness instead of
+    # treating it as a leak; only post-cleanup state must show it gone.
+    if phase == "post-cleanup":
+        if observation["daemon_socket_live"]:
+            failures.append(
+                f"occupied signaling port {phase} left a live daemon behind"
+            )
+        if observation["daemon_pids"]:
+            failures.append(
+                f"occupied signaling port {phase} left daemon process(es) running: {observation['daemon_pids']}"
+            )
+    if observation["matrix_state_leaks"]:
+        failures.append(
+            f"occupied signaling port {phase} created Matrix state: {observation['matrix_state_leaks']}"
+        )
+    return failures
+
+
 def run_direct_l07(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
     ok, reason = detect_cli(binary)
     if not ok:
@@ -1229,11 +1371,21 @@ def run_direct_l07(binary: Path | None, fixture: Path | None, tmp: Path, require
         occupied.listen(1)
         occupied_port = occupied.getsockname()[1]
         occupied_root = make_profile_root(profiles, "lab-occupied")
+
+        def inspect_occupied() -> dict[str, Any]:
+            return {
+                "daemon_socket_live": daemon_socket_live(occupied_root, "lab-a"),
+                "daemon_pids": sorted(profile_daemon_pids(occupied_root, "lab-a")),
+                "matrix_state_leaks": state_leaks(occupied_root, MATRIX_STATE_NAMES),
+            }
+
         result = run_profile(
             binary, occupied_root, "lab-a",
             ["listen", "foo", "-p", str(free_loopback_port()), "--signaling", "direct",
              "--signal-bind", f"127.0.0.1:{occupied_port}", "--identity-dir", str(fixture / "listener"), "--json"],
             timeout=10.0,
+            observe=inspect_occupied,
+            post_cleanup_observe=inspect_occupied,
         )
         combined = f"{result['stdout']}\n{result['stderr']}"
         if result["timed_out"]:
@@ -1242,11 +1394,16 @@ def run_direct_l07(binary: Path | None, fixture: Path | None, tmp: Path, require
             failures.append("occupied signaling port listen succeeded unexpectedly")
         elif not re.search(r"(ADDRESS_IN_USE|LOCAL_SOCKET_FAILURE|in use|bind)", combined, re.IGNORECASE):
             failures.append(f"occupied signaling port diagnostic unclear: {first_line(combined)}")
-        if daemon_socket_live(occupied_root, "lab-a"):
-            failures.append("occupied signaling port left a live daemon behind")
-        occupied_leaks = state_leaks(occupied_root, MATRIX_STATE_NAMES)
-        if occupied_leaks:
-            failures.append(f"occupied signaling port created Matrix state: {occupied_leaks}")
+        failures.extend(
+            occupied_port_observation_failures(
+                result.get("pre_cleanup_observation"), "pre-cleanup"
+            )
+        )
+        failures.extend(
+            occupied_port_observation_failures(
+                result.get("post_cleanup_observation"), "post-cleanup"
+            )
+        )
         if target.count != 0:
             failures.append(f"occupied signaling port opened {target.count} target connection(s)")
     finally:
@@ -1381,17 +1538,33 @@ def run_runbook_b(binary: Path | None, fixture: Path | None, tmp: Path, require_
         return "SKIP", "isolated network-namespace runner not enabled; set MXCAT_RUN_LOCAL_SIGNALING_NETNS=1 on an approved disposable Linux VM/runner with sudo, iproute2 and util-linux", None
     ok, reason = runbook_prereq_b(binary)
     if not ok:
-        return "SKIP", f"Runbook B prerequisites unavailable: {reason}", None
-    existing: list[str] = []
+        return (
+            "SKIP",
+            f"Runbook B prerequisites unavailable: {reason}",
+            {"preflight": "failed", "reason": reason},
+        )
     try:
         listed = run_cmd(["ip", "netns", "list"], timeout=5.0)
-        names = {line.split()[0] for line in listed.stdout.splitlines() if line.strip()}
-        existing = sorted(names & {"mx-l", "mx-c", "mx-t", "mx-d"})
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        detail = f"cannot list network namespaces: {exc}"
+        return (
+            "SKIP",
+            f"Runbook B preflight failed: {detail}",
+            {"preflight": "failed", "error": detail},
+        )
+    if listed.returncode != 0:
+        detail = first_line(listed.stderr or listed.stdout) or f"exited {listed.returncode}"
+        detail = f"ip netns list exited {listed.returncode}: {detail}"
+        return (
+            "SKIP",
+            f"Runbook B preflight failed: {detail}",
+            {"preflight": "failed", "error": detail},
+        )
+    names = {line.split()[0] for line in listed.stdout.splitlines() if line.strip()}
+    existing = sorted(names & {"mx-l", "mx-c", "mx-t", "mx-d"})
     if existing:
-        return "SKIP", f"reserved Runbook B namespaces already exist: {', '.join(existing)}", None
-    return "SKIP", "Runbook B operator lab sequence requires the exact commands in test-matrix.json on the isolated runner; this infrastructure commit preflights and records SKIP", None
+        return "SKIP", f"reserved Runbook B namespaces already exist: {', '.join(existing)}", {"preflight": "failed", "reserved_namespaces": existing}
+    return "SKIP", "Runbook B preflight succeeded, but this runner is preflight-only and does not dispatch the isolated network-namespace lab sequence documented in test-matrix.json", {"preflight": "passed", "dispatch": "not implemented"}
 
 
 def run_runbook_c(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
@@ -1400,8 +1573,12 @@ def run_runbook_c(binary: Path | None, fixture: Path | None, tmp: Path, require_
         return "SKIP", "rootless Podman container job not enabled; set MXCAT_RUN_LOCAL_SIGNALING_PODMAN=1 with preloaded pinned image digests on an isolated runner", None
     ok, reason = runbook_prereq_c(binary)
     if not ok:
-        return "SKIP", f"Runbook C prerequisites unavailable: {reason}", None
-    return "SKIP", "Runbook C operator lab sequence requires the exact commands in test-matrix.json on the isolated runner; this infrastructure commit preflights and records SKIP", None
+        return (
+            "SKIP",
+            f"Runbook C prerequisites unavailable: {reason}",
+            {"preflight": "failed", "reason": reason},
+        )
+    return "SKIP", "Runbook C preflight succeeded, but this runner is preflight-only and does not dispatch the isolated rootless Podman lab sequence documented in test-matrix.json", {"preflight": "passed", "dispatch": "not implemented"}
 
 
 def dispatch(case: dict[str, Any], args: argparse.Namespace, fixture: Path | None, tmp: Path) -> dict[str, Any]:
