@@ -1250,15 +1250,22 @@ def occupied_port_observation_failures(observation: Any, phase: str = "pre-clean
             )
     if failures:
         return failures
-    if observation["daemon_socket_live"]:
-        failures.append("occupied signaling port left a live daemon behind")
-    if observation["daemon_pids"]:
-        failures.append(
-            f"occupied signaling port left daemon process(es) running: {observation['daemon_pids']}"
-        )
+    # The occupied-port listen CLI auto-starts the shared daemon before it
+    # fails to bind, and that daemon legitimately stays alive until its idle
+    # timeout. Pre-cleanup state therefore records daemon liveness instead of
+    # treating it as a leak; only post-cleanup state must show it gone.
+    if phase == "post-cleanup":
+        if observation["daemon_socket_live"]:
+            failures.append(
+                f"occupied signaling port {phase} left a live daemon behind"
+            )
+        if observation["daemon_pids"]:
+            failures.append(
+                f"occupied signaling port {phase} left daemon process(es) running: {observation['daemon_pids']}"
+            )
     if observation["matrix_state_leaks"]:
         failures.append(
-            f"occupied signaling port created Matrix state: {observation['matrix_state_leaks']}"
+            f"occupied signaling port {phase} created Matrix state: {observation['matrix_state_leaks']}"
         )
     return failures
 

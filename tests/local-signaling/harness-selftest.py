@@ -671,11 +671,35 @@ def test_observer_error_validation() -> list[str]:
     missing = run_matrix.occupied_port_observation_failures({"daemon_socket_live": False})
     if not any("missing key" in item for item in missing):
         errors.append(f"missing occupied-port observation keys were not rejected: {missing!r}")
-    leaked = run_matrix.occupied_port_observation_failures(
-        {"daemon_socket_live": True, "daemon_pids": [123], "matrix_state_leaks": ["audit.json"]}
-    )
-    if len(leaked) != 3:
-        errors.append(f"observed daemon/state leaks were not all reported: {leaked!r}")
+    auto_started = {
+        "daemon_socket_live": True,
+        "daemon_pids": [123],
+        "matrix_state_leaks": [],
+    }
+    if run_matrix.occupied_port_observation_failures(auto_started, "pre-cleanup"):
+        errors.append("pre-cleanup auto-started daemon state was treated as a leak")
+    pre_leak = dict(auto_started, matrix_state_leaks=["audit.json"])
+    pre_leak_failures = run_matrix.occupied_port_observation_failures(pre_leak, "pre-cleanup")
+    if len(pre_leak_failures) != 1 or not any(
+        "pre-cleanup" in item and "Matrix state" in item for item in pre_leak_failures
+    ):
+        errors.append(
+            f"pre-cleanup Matrix state leak was not reported with phase: {pre_leak_failures!r}"
+        )
+    if run_matrix.occupied_port_observation_failures(clean, "post-cleanup"):
+        errors.append("clean post-cleanup occupied-port observation was rejected")
+    post_leaks = {
+        "daemon_socket_live": True,
+        "daemon_pids": [123],
+        "matrix_state_leaks": ["audit.json"],
+    }
+    post_failures = run_matrix.occupied_port_observation_failures(post_leaks, "post-cleanup")
+    if len(post_failures) != 3 or not all(
+        "post-cleanup" in item for item in post_failures
+    ):
+        errors.append(
+            f"post-cleanup daemon/state leaks were not all reported with phase: {post_failures!r}"
+        )
 
     with tempfile.TemporaryDirectory(prefix="mxcat-observer-error-selftest-") as raw:
         tmp = Path(raw)
