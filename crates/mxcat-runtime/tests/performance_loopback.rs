@@ -156,8 +156,12 @@ impl BenchSetup {
         self.connector_cancel.cancel();
         let listener = self.listener_handle.await.unwrap().unwrap();
         let connector = self.connector_handle.await.unwrap().unwrap();
-        assert_eq!(listener.remaining_tasks, 0);
-        assert_eq!(connector.remaining_tasks, 0);
+        for (label, report) in [("listener", listener), ("connector", connector)] {
+            assert_eq!(report.remaining_tasks, 0, "{label} leaked tasks");
+            assert!(!report.shutdown_timed_out, "{label} shutdown timed out");
+            assert!(report.socket_removed, "{label} socket not removed");
+            assert!(!report.accept_error, "{label} accept loop failed");
+        }
     }
 }
 
@@ -294,43 +298,69 @@ async fn start_listener(client: &mut IpcClient, target_port: u16) {
     }
 }
 
-async fn start_connect(client: &mut IpcClient, bind_port: u16) {
-    let request = ConnectRequest {
-        name: SERVICE_NAME.into(),
-        bind: Some(format!("127.0.0.1:{bind_port}")),
-        interface: None,
-        port: None,
-        allow_from: Vec::new(),
-        device: None,
-        wait_ms: 1_000,
-        discovery_timeout_ms: 300,
-        ice: mxcat_runtime::IcePolicyWire {
-            stun: Vec::new(),
-            no_stun: true,
-            turn: mxcat_runtime::TurnModeWire::Off,
-            relay_only: false,
-            ip_family: mxcat_runtime::IpFamilyWire::Ipv4,
-            network_consent: false,
-        },
-    };
-    match client
-        .call(IpcRequest::Connect { job: request })
-        .await
-        .unwrap()
-    {
-        IpcResult::JobAccepted { .. } => {}
-        other => panic!("expected connector JobAccepted, got {other:?}"),
+async fn connect_ready_with_bind_retry(
+    client: &mut IpcClient,
+    initial_bind_port: u16,
+) -> std::net::SocketAddr {
+    const MAX_ATTEMPTS: usize = 16;
+    let mut bind_port = initial_bind_port;
+    for attempt in 0..MAX_ATTEMPTS {
+        let request = ConnectRequest {
+            name: SERVICE_NAME.into(),
+            bind: Some(format!("127.0.0.1:{bind_port}")),
+            interface: None,
+            port: None,
+            allow_from: Vec::new(),
+            device: None,
+            wait_ms: 1_000,
+            discovery_timeout_ms: 300,
+            ice: mxcat_runtime::IcePolicyWire {
+                stun: Vec::new(),
+                no_stun: true,
+                turn: mxcat_runtime::TurnModeWire::Off,
+                relay_only: false,
+                ip_family: mxcat_runtime::IpFamilyWire::Ipv4,
+                network_consent: false,
+            },
+        };
+        let job = match client
+            .call(IpcRequest::Connect { job: request })
+            .await
+            .unwrap()
+        {
+            IpcResult::JobAccepted { job, .. } => job,
+            other => panic!("expected connector JobAccepted, got {other:?}"),
+        };
+        match wait_for_connect_attempt(client, &job, Duration::from_secs(45)).await {
+            ConnectAttemptOutcome::Ready {
+                local, peer, path, ..
+            } => {
+                assert_eq!(peer.as_deref(), Some("LISTENER1"));
+                assert_eq!(path.as_deref(), Some("direct"));
+                return local
+                    .expect("local bind reported")
+                    .parse()
+                    .expect("parse local bind address");
+            }
+            ConnectAttemptOutcome::Ended {
+                job: ended_job,
+                status,
+                error,
+            } => {
+                if let Some(error) = &error
+                    && error.code == "ADDRESS_IN_USE"
+                    && attempt + 1 < MAX_ATTEMPTS
+                {
+                    bind_port = free_loopback_port().await;
+                    continue;
+                }
+                panic!(
+                    "connect job {ended_job} ended with status {status} before ready: {error:?}"
+                );
+            }
+        }
     }
-}
-
-async fn wait_connector_ready(client: &mut IpcClient) -> std::net::SocketAddr {
-    let (_job, local, peer, path) = wait_for_ready_event(client, "connect").await;
-    assert_eq!(peer.as_deref(), Some("LISTENER1"));
-    assert_eq!(path.as_deref(), Some("direct"));
-    local
-        .expect("local bind reported")
-        .parse()
-        .expect("parse local bind address")
+    unreachable!("connect bind retry attempts exhausted")
 }
 
 async fn first_byte_roundtrip(addr: std::net::SocketAddr) -> Duration {
@@ -493,8 +523,8 @@ async fn performance_loopback_baseline() {
     {
         start_listener(&mut setup.listener_client, target_port).await;
         let bind_port = free_loopback_port().await;
-        start_connect(&mut setup.connector_client, bind_port).await;
-        let local_addr = wait_connector_ready(&mut setup.connector_client).await;
+        let local_addr =
+            connect_ready_with_bind_retry(&mut setup.connector_client, bind_port).await;
         for _ in 0..THROUGHPUT_WARMUP {
             let _ = throughput_roundtrip(local_addr, &block).await;
         }
@@ -531,8 +561,7 @@ async fn performance_loopback_baseline() {
 
     start_listener(&mut setup.listener_client, target_port).await;
     let bind_port = free_loopback_port().await;
-    start_connect(&mut setup.connector_client, bind_port).await;
-    let local_addr = wait_connector_ready(&mut setup.connector_client).await;
+    let local_addr = connect_ready_with_bind_retry(&mut setup.connector_client, bind_port).await;
     let mut throughput_mib_s = Vec::with_capacity(THROUGHPUT_ITERATIONS);
     let mut throughput_wall = Duration::ZERO;
     for _ in 0..THROUGHPUT_ITERATIONS {
@@ -627,8 +656,7 @@ async fn run_cycle_measured(
     let listen_elapsed = listen_started.elapsed();
     let bind_port = free_loopback_port().await;
     let setup_started = Instant::now();
-    start_connect(connector_client, bind_port).await;
-    let local_addr = wait_connector_ready(connector_client).await;
+    let local_addr = connect_ready_with_bind_retry(connector_client, bind_port).await;
     let setup_elapsed = setup_started.elapsed();
     let first_byte_elapsed = first_byte_roundtrip(local_addr).await;
     stop_job(connector_client, SERVICE_NAME).await;

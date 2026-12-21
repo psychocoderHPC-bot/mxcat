@@ -116,12 +116,8 @@ pub fn refresh_deadline(
 pub fn retry_delay_ms(attempts: u32, policy: RefreshPolicy) -> u64 {
     let initial = policy.retry_initial_ms.max(1);
     let maximum = policy.retry_max_ms.max(initial);
-    let exponent = attempts.saturating_sub(1);
-    let delay = 1u64
-        .checked_shl(exponent)
-        .and_then(|factor| initial.checked_mul(factor))
-        .unwrap_or(u64::MAX);
-    delay.min(maximum)
+    let exponent = attempts.saturating_sub(1).min(31);
+    initial.saturating_mul(1u64 << exponent).min(maximum)
 }
 
 /// Next scheduler action for the current clock and retry state.
@@ -232,17 +228,24 @@ mod tests {
     }
 
     #[test]
-    fn retry_backoff_saturates_on_large_initial_instead_of_truncating() {
+    fn retry_backoff_saturates_large_initial_and_exponent() {
         let policy = RefreshPolicy {
-            retry_initial_ms: 1 << 63,
+            retry_initial_ms: 1u64 << 63,
             retry_max_ms: u64::MAX,
             ..short_policy()
         };
-        assert_eq!(retry_delay_ms(1, policy), 1 << 63);
+        assert_eq!(retry_delay_ms(1, policy), 1u64 << 63);
         assert_eq!(retry_delay_ms(2, policy), u64::MAX);
         assert_eq!(retry_delay_ms(3, policy), u64::MAX);
         assert_eq!(retry_delay_ms(64, policy), u64::MAX);
-        assert_eq!(retry_delay_ms(u32::MAX, policy), u64::MAX);
+
+        let max_policy = RefreshPolicy {
+            retry_initial_ms: u64::MAX,
+            retry_max_ms: u64::MAX,
+            ..short_policy()
+        };
+        assert_eq!(retry_delay_ms(2, max_policy), u64::MAX);
+        assert_eq!(retry_delay_ms(u32::MAX, max_policy), u64::MAX);
     }
 
     #[test]
