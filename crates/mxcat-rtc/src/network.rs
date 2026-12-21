@@ -70,23 +70,39 @@ fn redact_uri_userinfo_text(text: &str) -> String {
         while authority_end < bytes.len() {
             let byte = bytes[authority_end];
             // RFC 3986 userinfo may contain sub-delims such as `, ; ' ) }` and
-            // IPv6 literals contain `]`; only actual authority delimiters and
-            // double-quote/whitespace end the authority scan. A diagnostic such
-            // as `turn:user;part,pass@host:3478` must redact through the last
-            // `@` before the real delimiter.
-            if byte.is_ascii_whitespace() || matches!(byte, b'/' | b'?' | b'#' | b'"') {
+            // IPv6 literals contain `]`; only actual authority delimiters,
+            // double-quote, control and whitespace end the authority scan. A
+            // diagnostic such as `turn:user;part,pass@host:3478` must redact
+            // through the last `@` before the real delimiter.
+            if byte.is_ascii_control()
+                || byte.is_ascii_whitespace()
+                || matches!(byte, b'/' | b'?' | b'#' | b'"')
+            {
                 break;
             }
             authority_end += 1;
         }
-        if let Some(at) = bytes[authority_start..authority_end]
+        let mut last_at = bytes[authority_start..authority_end]
             .iter()
             .rposition(|byte| *byte == b'@')
+            .map(|offset| authority_start + offset);
+        // Fail closed when a delimiter appears before the end of malformed
+        // userinfo. The delimiter may itself be embedded in credentials (for
+        // example `/`, `?`, `#`, `"` or whitespace) or may follow an earlier
+        // `@`; if any `@` remains in the URI text, redact from the authority
+        // start through the last one instead of echoing credential fragments.
+        if authority_end < bytes.len()
+            && let Some(offset) = bytes[authority_end..]
+                .iter()
+                .rposition(|byte| *byte == b'@')
         {
+            let candidate = authority_end + offset;
+            last_at = Some(last_at.map_or(candidate, |at| at.max(candidate)));
+        }
+        if let Some(at) = last_at {
             out.push_str(&text[index..authority_start]);
             out.push_str("<redacted>@");
-            out.push_str(&text[authority_start + at + 1..authority_end]);
-            index = authority_end;
+            index = at + 1;
             continue;
         }
         out.push_str(&text[index..=scheme_end]);
@@ -224,14 +240,18 @@ pub struct StunServer {
 
 impl StunServer {
     /// Parse `stun:host:port` or `stun:[ipv6]:port`.
+    ///
+    /// The scheme is case-insensitive and canonicalized to lowercase in the
+    /// stored URI, matching TURN URI canonicalization.
     pub fn parse(uri: &str) -> Result<Self, PolicyError> {
         let safe_uri = redact_uri_userinfo(uri);
         validate_ascii_uri(uri, |_reason| PolicyError::InvalidStunUri(safe_uri.clone()))?;
-        let rest = if let Some(rest) = uri.strip_prefix("stun:") {
-            rest
-        } else {
+        let Some((scheme, rest)) = uri.split_once(':') else {
             return Err(PolicyError::UnsupportedStunScheme(safe_uri));
         };
+        if !scheme.eq_ignore_ascii_case("stun") {
+            return Err(PolicyError::UnsupportedStunScheme(safe_uri));
+        }
         if rest.contains('@') {
             return Err(PolicyError::StunCredentialsNotAllowed(safe_uri));
         }
@@ -247,14 +267,15 @@ impl StunServer {
             _ => PolicyError::InvalidStunHost(safe_uri.clone()),
         })?;
         let port = port.ok_or(PolicyError::StunMissingPort(safe_uri))?;
+        let canonical_host = canonical_host_text(&host);
         Ok(Self {
-            uri: uri.to_owned(),
+            uri: format!("stun:{canonical_host}:{port}"),
             host,
             port,
         })
     }
 
-    /// Original URI text, preserved unchanged.
+    /// Canonical lowercase-scheme URI with canonical host and port text.
     pub fn uri(&self) -> &str {
         &self.uri
     }
@@ -1640,6 +1661,14 @@ impl NetworkDisclosure {
     }
 }
 
+fn canonical_host_text(host: &IceHost) -> String {
+    match host {
+        IceHost::Dns(name) => name.to_ascii_lowercase(),
+        IceHost::V4(address) => address.to_string(),
+        IceHost::V6(address) => format!("[{address}]"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnScheme {
     Turn,
@@ -1688,11 +1717,7 @@ impl ParsedTurnUri {
             TurnScheme::Turn => "turn",
             TurnScheme::Turns => "turns",
         };
-        let host = match &self.host {
-            IceHost::Dns(name) => name.to_ascii_lowercase(),
-            IceHost::V4(address) => address.to_string(),
-            IceHost::V6(address) => format!("[{address}]"),
-        };
+        let host = canonical_host_text(&self.host);
         let port = match self.port {
             Some(port) => format!(":{port}"),
             None => String::new(),

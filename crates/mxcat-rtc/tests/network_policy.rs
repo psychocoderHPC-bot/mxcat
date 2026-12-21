@@ -768,6 +768,139 @@ fn uri_redaction_covers_userinfo_sub_delims_in_turn_stun_and_provider_warnings()
 }
 
 #[test]
+fn stun_uri_scheme_is_case_insensitive_and_canonicalized_lowercase() {
+    for uri in [
+        "STUN:stun.example.org:3478",
+        "StUn:stun.example.org:3478",
+        "sTuN:stun.example.org:3478",
+    ] {
+        let server = StunServer::parse(uri).unwrap();
+        assert_eq!(server.uri(), "stun:stun.example.org:3478");
+        assert_eq!(server.port(), 3478);
+        assert!(matches!(server.host(), IceHost::Dns(host) if host == "stun.example.org"));
+    }
+
+    let mixed_case_host = StunServer::parse("STUN:Stun.Example.ORG:3478").unwrap();
+    assert_eq!(mixed_case_host.uri(), "stun:stun.example.org:3478");
+    let policy = NetworkPolicy::new(
+        StunOption::replacement(["STUN:Stun.Example.ORG:3478"]),
+        TurnMode::Off,
+        false,
+        IpFamily::Any,
+    )
+    .unwrap();
+    assert_eq!(policy.stun_uris(), vec!["stun:stun.example.org:3478"]);
+    let resolved = policy.resolve_ice_servers(None).unwrap();
+    assert_eq!(
+        resolved.servers[0].urls,
+        vec!["stun:stun.example.org:3478".to_owned()]
+    );
+
+    assert!(matches!(
+        StunServer::parse("STUNS:stun.example.org:3478"),
+        Err(PolicyError::UnsupportedStunScheme(_))
+    ));
+}
+
+#[test]
+fn uri_redaction_fails_closed_when_delimiters_precede_at() {
+    let policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any).unwrap();
+    let turn_cases = [
+        "turn:turn-user/turn-pass@turn.example.org:3478?transport=udp",
+        "turn:turn-user?turn-pass@turn.example.org:3478?transport=udp",
+        "turn:turn-user#turn-pass@turn.example.org:3478?transport=udp",
+        "turn:turn-user\"turn-pass@turn.example.org:3478?transport=udp",
+        "turn:turn-user turn-pass@turn.example.org:3478?transport=udp",
+        "turn:turn-user@turn-pass/turn-tail@turn.example.org:3478?transport=udp",
+    ];
+    for uri in turn_cases {
+        for secret in ["turn-user", "turn-pass", "turn-tail"] {
+            let creds =
+                TurnCredentials::new([uri], "turn-user", "turn-secret", Duration::from_secs(60));
+            let debug = format!("{creds:?}");
+            assert!(!debug.contains(secret), "{uri}: {debug}");
+            assert!(
+                debug.contains("<redacted>@turn.example.org"),
+                "{uri}: {debug}"
+            );
+
+            let error = policy
+                .validate_turn_credentials(&creds)
+                .expect_err("malformed credential URI must be rejected");
+            let text = format!("{error} {error:?}");
+            assert!(!text.contains(secret), "{uri}: {text}");
+            assert!(!text.contains("turn-secret"), "{uri}: {text}");
+            assert!(
+                text.contains("<redacted>@turn.example.org"),
+                "{uri}: {text}"
+            );
+        }
+    }
+
+    let stun_cases = [
+        "stun:stun-user/stun-pass@stun.example.org:3478",
+        "stun:stun-user?stun-pass@stun.example.org:3478",
+        "stun:stun-user#stun-pass@stun.example.org:3478",
+        "stun:stun-user\"stun-pass@stun.example.org:3478",
+        "stun:stun-user stun-pass@stun.example.org:3478",
+        "stun:stun-user@stun-pass/stun-tail@stun.example.org:3478",
+    ];
+    for uri in stun_cases {
+        let error = NetworkPolicy::new(
+            StunOption::replacement([uri]),
+            TurnMode::Off,
+            false,
+            IpFamily::Any,
+        )
+        .expect_err("malformed STUN URI must be rejected");
+        let text = format!("{error} {error:?}");
+        for secret in ["stun-user", "stun-pass", "stun-tail"] {
+            assert!(!text.contains(secret), "{uri}: {text}");
+        }
+        assert!(
+            text.contains("<redacted>@stun.example.org"),
+            "{uri}: {text}"
+        );
+    }
+
+    let provider_cases = [
+        "relay failed for turn:prov-user/prov-pass@turn.example.org:3478?transport=udp",
+        "relay failed for turn:prov-user?prov-pass@turn.example.org:3478?transport=udp",
+        "relay failed for turn:prov-user#prov-pass@turn.example.org:3478?transport=udp",
+        "relay failed for turn:prov-user\"prov-pass@turn.example.org:3478?transport=udp",
+        "relay failed for turn:prov-user prov-pass@turn.example.org:3478?transport=udp",
+    ];
+    for message in provider_cases {
+        let provider_error = TurnProviderError::new(message);
+        let direct = format!("{provider_error} {provider_error:?}");
+        for secret in ["prov-user", "prov-pass"] {
+            assert!(!direct.contains(secret), "{message}: {direct}");
+        }
+        assert!(
+            direct.contains("<redacted>@turn.example.org"),
+            "{message}: {direct}"
+        );
+
+        let failing_provider = Arc::new(CountingProvider {
+            calls: AtomicUsize::new(0),
+            result: Err(provider_error),
+        });
+        let resolved = policy
+            .resolve_ice_servers(Some(failing_provider.as_ref()))
+            .unwrap();
+        let warning_text = format!("{:?} {:?}", resolved.warnings, resolved);
+        for secret in ["prov-user", "prov-pass"] {
+            assert!(!warning_text.contains(secret), "{message}: {warning_text}");
+        }
+        assert!(
+            warning_text.contains("<redacted>@turn.example.org"),
+            "{message}: {warning_text}"
+        );
+    }
+}
+
+#[test]
 fn disclosure_lists_configured_hosts_and_metadata_exposure() {
     let default = NetworkPolicy::default().disclosure();
     assert_eq!(default.stun_servers(), [DEFAULT_STUN_URI.to_owned()]);
