@@ -753,6 +753,71 @@ fn malformed_uris_and_identifiers_are_rejected() {
 }
 
 #[test]
+fn validation_messages_do_not_embed_error_codes() {
+    for args in [
+        vec![
+            "listen",
+            "foo",
+            "-p",
+            "4096",
+            "--stun",
+            "stun:bad*host:3478",
+        ],
+        vec!["login", "-u", "@rene:example.org/path"],
+        vec![
+            "login",
+            "-u",
+            "@rene:example.org",
+            "--homeserver",
+            "https://exa*mple.org",
+        ],
+    ] {
+        let ParseError::Validation(error) = parse_err(&args) else {
+            panic!("expected validation error for {args:?}");
+        };
+        assert!(
+            !error.message().contains("INVALID_"),
+            "validation message embeds a code for {args:?}: {}",
+            error.message()
+        );
+        assert_eq!(
+            error.message(),
+            error
+                .to_string()
+                .strip_prefix(&format!("{}: ", error.code()))
+                .unwrap(),
+            "message must match Display without its code prefix for {args:?}"
+        );
+    }
+}
+
+#[test]
+fn reserved_totp_identifiers_are_rejected_as_service_names() {
+    for reserved in ["2fa", "totp-v1", "--2fa", "--2fa-stdin"] {
+        let error = mxcat_cli::ServiceName::new(reserved)
+            .expect_err("reserved TOTP identifier must not be a service name");
+        assert_eq!(error.code(), INVALID_ARGUMENT);
+        assert!(
+            !error.message().contains("INVALID_"),
+            "reserved-name message embeds a code: {}",
+            error.message()
+        );
+        assert!(
+            error.message().contains(reserved),
+            "reserved-name message must name {reserved:?}: {}",
+            error.message()
+        );
+    }
+    for args in [
+        vec!["listen", "2fa", "-p", "4096"],
+        vec!["connect", "totp-v1", "-p", "8080"],
+        vec!["stop", "-n", "2fa"],
+    ] {
+        assert_invalid(&args, INVALID_ARGUMENT);
+    }
+}
+
+#[test]
 fn conflicting_and_duplicate_singletons_are_rejected() {
     for args in [
         vec!["listen", "foo", "-p", "4096", "-m", "--exclusive"],
