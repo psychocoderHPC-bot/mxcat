@@ -859,12 +859,38 @@ impl AuthState {
                 if key.full_fingerprint() != approval.key_fingerprint {
                     continue;
                 }
-                if !record.approval.is_approved()
-                    && adapter
-                        .trust_device(&device_id, &key, approval.approved_at_ms.max(now))
-                        .is_ok()
-                {
-                    changed = true;
+                if !record.approval.is_approved() {
+                    let applied = if let Some(approver) = &approval.delegated_by {
+                        let Ok(approver_device) = MatrixDeviceId::parse(approver) else {
+                            continue;
+                        };
+                        let mut hasher = Sha256::new();
+                        hasher.update(b"mxcat-persisted-delegated-approval");
+                        hasher.update(approval.device_id.as_bytes());
+                        hasher.update(approval.key_fingerprint.as_bytes());
+                        hasher.update(approver.as_bytes());
+                        hasher.update(approval.approved_at_ms.to_be_bytes());
+                        let digest = hasher.finalize();
+                        let mut request_bytes = [0u8; 16];
+                        request_bytes.copy_from_slice(&digest[..16]);
+                        adapter
+                            .directory
+                            .apply_delegated_grant(
+                                &device_id,
+                                &key,
+                                approver_device,
+                                MatrixRequestId::from_bytes(request_bytes),
+                                approval.approved_at_ms.max(now),
+                            )
+                            .is_ok()
+                    } else {
+                        adapter
+                            .trust_device(&device_id, &key, approval.approved_at_ms.max(now))
+                            .is_ok()
+                    };
+                    if applied {
+                        changed = true;
+                    }
                 }
             }
             for approver in &approvers {
@@ -1540,8 +1566,26 @@ impl AuthState {
         self.approvals
             .approved_devices
             .retain(|device| device.delegated_by.as_deref() != Some(device_id));
-        self.pending_requests
-            .retain(|_, request| request.approver_device != device_id);
+        let cancelled_pending: Vec<String> = self
+            .pending_requests
+            .iter()
+            .filter(|(_, request)| request.approver_device == device_id)
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+        for request_id in cancelled_pending {
+            self.pending_requests.remove(&request_id);
+            self.mark_closed(&request_id, "cancelled");
+        }
+        let cancelled_prompts: Vec<String> = self
+            .requester_prompts
+            .iter()
+            .filter(|(_, prompt)| prompt.approver_device == device_id)
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+        for request_id in cancelled_prompts {
+            self.requester_prompts.remove(&request_id);
+            self.mark_closed(&request_id, "cancelled");
+        }
         if let Some(adapter) = self.adapter.as_mut()
             && let Ok(approver) = MatrixDeviceId::parse(device_id)
         {
@@ -1597,15 +1641,6 @@ fn confirmation_phrase(
     )
 }
 
-/// Enforce the design section 4.2 approval provenance chain.
-///
-/// An approver must be a locally directly approved (non-delegated) root whose
-/// pinned fingerprint matches both its direct approval and the supplied live
-/// device check. A delegated grant survives only when its `delegated_by`
-/// approver is such an active root approver. Invalid approver records, their
-/// own approvals, and all grants derived from them are removed so approver
-/// authority can never be transitive. Returns every affected device id so
-/// callers can persist, sync and revoke the sanitized result.
 fn map_policy_error(err: crate::store::StoreError) -> EngineError {
     if matches!(err, crate::store::StoreError::UnsupportedPolicy) {
         EngineError::AuthUnsupported(
@@ -1616,6 +1651,15 @@ fn map_policy_error(err: crate::store::StoreError) -> EngineError {
     }
 }
 
+/// Enforce the design section 4.2 approval provenance chain.
+///
+/// An approver must be a locally directly approved (non-delegated) root whose
+/// pinned fingerprint matches both its direct approval and the supplied live
+/// device check. A delegated grant survives only when its `delegated_by`
+/// approver is such an active root approver. Invalid approver records, their
+/// own approvals, and all grants derived from them are removed so approver
+/// authority can never be transitive. Returns every affected device id so
+/// callers can persist, sync and revoke the sanitized result.
 pub(crate) fn sanitize_approval_provenance(
     approvals: &mut ApprovalState,
     mut device_ok: impl FnMut(&str, &str) -> bool,
@@ -1943,6 +1987,84 @@ mod tests {
             verified,
             cross_signed_by_owner: false,
         }
+    }
+
+    #[test]
+    fn sync_devices_preserves_delegated_approval_provenance() {
+        let admin_key = DeviceKey::parse("curve-key-admin").unwrap();
+        let peer_key = DeviceKey::parse("curve-key-peer").unwrap();
+        let mut state = state_with_own_identity();
+        state.approvals = ApprovalState {
+            schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
+            approved_devices: vec![
+                ApprovedDevice {
+                    device_id: "ADMIN".into(),
+                    key_fingerprint: admin_key.full_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 10,
+                },
+                ApprovedDevice {
+                    device_id: "PEER".into(),
+                    key_fingerprint: peer_key.full_fingerprint(),
+                    delegated_by: Some("ADMIN".into()),
+                    approved_at_ms: 20,
+                },
+            ],
+            approvers: vec![ApproverRecord {
+                device_id: "ADMIN".into(),
+                key_fingerprint: admin_key.full_fingerprint(),
+                granted_at_ms: 10,
+            }],
+        };
+        state
+            .sync_devices(
+                &[
+                    directory_device("ADMIN", &admin_key, true),
+                    directory_device("PEER", &peer_key, true),
+                ],
+                30,
+            )
+            .unwrap();
+        let peer_id = MatrixDeviceId::parse("PEER").unwrap();
+        let approval = state
+            .adapter
+            .as_ref()
+            .expect("adapter")
+            .directory
+            .get(&peer_id)
+            .expect("peer record")
+            .approval
+            .clone();
+        assert!(matches!(
+            approval,
+            mxcat_matrix::identity::ApprovalState::DelegatedApproved {
+                approver_device,
+                ..
+            } if approver_device.as_str() == "ADMIN"
+        ));
+    }
+
+    #[test]
+    fn remove_approver_marks_cancelled_pending_requests_terminal() {
+        let mut state = state_with_own_identity();
+        state.approvals.approvers.push(ApproverRecord {
+            device_id: "ADMIN".into(),
+            key_fingerprint: "ADMIN-fp".into(),
+            granted_at_ms: 1,
+        });
+        let mut request = pending("REQ");
+        request.request_id = "pending-admin".into();
+        state
+            .pending_requests
+            .insert("pending-admin".into(), request);
+        let mut keep = pending("KEEP");
+        keep.request_id = "pending-keep".into();
+        keep.approver_device = "OTHER".into();
+        state.pending_requests.insert("pending-keep".into(), keep);
+        state.remove_approver("ADMIN", 100).unwrap();
+        assert!(!state.pending_requests.contains_key("pending-admin"));
+        assert_eq!(state.closed_state("pending-admin"), Some("cancelled"));
+        assert!(state.pending_requests.contains_key("pending-keep"));
     }
 
     #[test]

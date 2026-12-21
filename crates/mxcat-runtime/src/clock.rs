@@ -272,8 +272,8 @@ mod tests {
         use std::cell::Cell;
 
         let source = OnceLock::new();
-        let available = Cell::new(true);
-        let probe = || available.get().then_some(5_000);
+        let reading = Cell::new(Some(5_000));
+        let probe = || reading.get();
         assert_eq!(sample_system_clock(&source, probe), 5_000);
         assert!(matches!(
             source.get(),
@@ -282,7 +282,7 @@ mod tests {
 
         // A transient failure after selecting boottime keeps the boottime
         // origin and its last observed value instead of switching to Instant.
-        available.set(false);
+        reading.set(None);
         assert_eq!(sample_system_clock(&source, probe), 5_000);
         assert!(matches!(
             source.get(),
@@ -290,7 +290,7 @@ mod tests {
         ));
 
         // A later backward system reading cannot move the latched clock back.
-        available.set(true);
+        reading.set(Some(4_000));
         assert_eq!(sample_system_clock(&source, probe), 5_000);
 
         let portable = OnceLock::new();

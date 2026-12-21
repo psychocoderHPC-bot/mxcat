@@ -2218,6 +2218,7 @@ async fn revoke(
         let pending_before: Vec<PendingApproval> = if was_approver {
             auth.pending_requests
                 .values()
+                .chain(auth.requester_prompts.values())
                 .filter(|request| request.approver_device == device)
                 .cloned()
                 .collect()
@@ -2792,6 +2793,7 @@ async fn approver_remove(
         let pending_before: Vec<PendingApproval> = auth
             .pending_requests
             .values()
+            .chain(auth.requester_prompts.values())
             .filter(|request| request.approver_device == device)
             .cloned()
             .collect();
@@ -2924,11 +2926,15 @@ async fn request_access(
     let now = proto::now_ms();
     let message = proto::enrollment_request(device, &own_device, own_key.as_str(), device, now)?;
     let request_id = message.id.as_str().to_owned();
-    inner.backend.send_enrollment(device, message).await?;
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.outgoing_requests
             .insert(request_id.clone(), device.to_owned());
+    }
+    if let Err(error) = inner.backend.send_enrollment(device, message).await {
+        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.outgoing_requests.remove(&request_id);
+        return Err(error);
     }
     Ok(IpcResult::AccessRequested {
         request: request_id,

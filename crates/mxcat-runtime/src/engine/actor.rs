@@ -9,7 +9,6 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use zeroize::Zeroize;
 
 use mxcat_core::{
     self as core, AuthorizedSession, BindSpec, CancelReason, ChallengeHandle, ChallengeId,
@@ -447,6 +446,7 @@ struct SessionEntry {
 
 struct PendingDiscovery {
     connection_id: u64,
+    service: Option<core::ServiceName>,
     offers: BTreeMap<(String, String), IpcDiscoveryOffer>,
     reply: oneshot::Sender<Result<IpcResult, EngineError>>,
     deadline: Tick,
@@ -2855,6 +2855,9 @@ impl Actor {
                     {
                         authorizer.cancel(&session_id);
                     }
+                    if entry.role == SessionRoleKind::Listener {
+                        self.update_listener_stats_after_remove(&entry.daemon_job_id);
+                    }
                 }
                 tracing::debug!(%session_id, %peer, "peer teardown");
             }
@@ -4000,6 +4003,7 @@ impl Actor {
             request_id.as_str().to_owned(),
             PendingDiscovery {
                 connection_id,
+                service: service_core,
                 offers: BTreeMap::new(),
                 reply,
                 deadline,
@@ -4847,34 +4851,54 @@ impl Actor {
             message.availability,
             Some(mxcat_protocol::Availability::Available)
         );
-        if let Some(pending) = self.pending_discoveries.get_mut(request_id.as_str()) {
-            let mode_text = match mode {
-                CoreMode::Exclusive => "exclusive",
-                CoreMode::Multi { .. } => "multi",
-            };
-            let availability = if available { "available" } else { "busy" };
-            pending.offers.insert(
-                (service.as_str().to_owned(), peer.device_id().to_string()),
-                IpcDiscoveryOffer {
-                    service: service.as_str().to_owned(),
-                    device: peer.device_id().to_string(),
-                    principal_kind: None,
-                    principal_fingerprint: None,
-                    port: port.get(),
-                    mode: mode_text.to_owned(),
-                    availability: availability.to_owned(),
-                },
-            );
-        }
         let offer = core::DiscoveryOffer::new(
             service,
-            request_id,
+            request_id.clone(),
             generation,
             peer.clone(),
             port,
             mode,
             available,
         );
+        if offer.validate().is_err() {
+            log_inbound_protocol_drop(message, peer_device, "invalid_discovery_offer");
+            return;
+        }
+        if let Some(pending) = self.pending_discoveries.get_mut(request_id.as_str()) {
+            if pending
+                .service
+                .as_ref()
+                .is_some_and(|wanted| wanted != offer.service())
+            {
+                log_inbound_protocol_drop(message, peer_device, "discovery_service_mismatch");
+                return;
+            }
+            let mode_text = match mode {
+                CoreMode::Exclusive => "exclusive",
+                CoreMode::Multi { .. } => "multi",
+            };
+            let availability = if available { "available" } else { "busy" };
+            let key = (
+                offer.service().as_str().to_owned(),
+                peer.device_id().to_string(),
+            );
+            if pending.offers.contains_key(&key)
+                || pending.offers.len() < mxcat_core::MAX_DISCOVERY_OFFERS
+            {
+                pending.offers.insert(
+                    key,
+                    IpcDiscoveryOffer {
+                        service: offer.service().as_str().to_owned(),
+                        device: peer.device_id().to_string(),
+                        principal_kind: None,
+                        principal_fingerprint: None,
+                        port: port.get(),
+                        mode: mode_text.to_owned(),
+                        availability: availability.to_owned(),
+                    },
+                );
+            }
+        }
         self.apply_input(Input::Event(CoreEvent::DiscoveryOffer { offer }), None);
         log_inbound_protocol_outcome(message, peer_device, "dispatched_offer_reply");
     }
@@ -6015,12 +6039,12 @@ impl Actor {
                 return;
             }
             let mut auth = self.auth.lock().expect("auth mutex poisoned");
-            if !auth
+            if auth
                 .outgoing_requests
-                .values()
-                .any(|target| target == &inbound.sender_device)
+                .get(request_id.as_str())
+                .is_none_or(|target| target != &inbound.sender_device)
             {
-                tracing::debug!("ignoring unsolicited enrollment challenge");
+                tracing::debug!("ignoring unsolicited or mismatched enrollment challenge");
                 return;
             }
             let prompt = PendingApproval {
@@ -9094,19 +9118,17 @@ async fn run_listener_driver(
                             }
                             ControlMessage::AuthResponse {
                                 challenge,
-                                mut code,
+                                code,
                                 ..
                             } => {
-                                let parsed = match TotpCode::parse(&code) {
+                                let parsed = match TotpCode::parse(code.expose()) {
                                     Ok(code) => code,
                                     Err(_) => {
-                                        code.zeroize();
                                         fail(&tx, session_id.clone(), "invalid AUTH_RESPONSE code".into()).await;
                                         let _ = peer.close().await;
                                         return;
                                     }
                                 };
-                                code.zeroize();
                                 let _ = tx
                                     .send(SessionMsg::AuthResponse {
                                         session_id: session_id.clone(),
@@ -9797,6 +9819,104 @@ mod tests {
             device: device.to_owned(),
             status: VerificationStatus::Requested,
         }
+    }
+
+    #[tokio::test]
+    async fn enrollment_challenge_requires_matching_outgoing_request_and_sender() {
+        let auth = Arc::new(Mutex::new(AuthState::new()));
+        let listener_key = mxcat_matrix::identity::DeviceKey::parse("curve-key-LISTENER").unwrap();
+        let listener_fp = listener_key.full_fingerprint();
+        {
+            let mut state = auth.lock().unwrap();
+            state.own_identity = Some(crate::OwnIdentity {
+                user_id: "@alice:example.org".to_owned(),
+                device_id: "WORK".to_owned(),
+                device_key: Some("curve-key-WORK".to_owned()),
+            });
+            state.boot_generation = 7;
+            state.approvals = ApprovalState {
+                schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
+                approved_devices: vec![crate::store::ApprovedDevice {
+                    device_id: "LISTENER".into(),
+                    key_fingerprint: listener_fp.clone(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                }],
+                approvers: Vec::new(),
+            };
+        }
+        let (tx, _rx) = mpsc::channel(8);
+        let mut actor = verification_test_actor(auth.clone(), tx);
+        let now = proto::now_ms();
+        let request_id = "0123456789abcdef0123456789abcdef";
+        let message = proto::enrollment_challenge(
+            "WORK",
+            request_id,
+            7,
+            "fedcba9876543210fedcba9876543210",
+            "WORK",
+            "curve-key-WORK",
+            "ADMIN",
+            "ABCD-EF01-2345-6789",
+            now,
+        )
+        .expect("challenge message");
+        let inbound = InboundEnrollment {
+            sender_device: "LISTENER".into(),
+            sender_key: "curve-key-LISTENER".into(),
+            sender_key_fingerprint: listener_fp,
+            verified: true,
+            message,
+        };
+        actor.handle_enrollment_challenge(inbound.clone(), "WORK", now);
+        assert!(
+            !auth
+                .lock()
+                .unwrap()
+                .requester_prompts
+                .contains_key(request_id)
+        );
+
+        auth.lock()
+            .unwrap()
+            .outgoing_requests
+            .insert("11111111111111111111111111111111".into(), "LISTENER".into());
+        actor.handle_enrollment_challenge(inbound.clone(), "WORK", now);
+        assert!(
+            !auth
+                .lock()
+                .unwrap()
+                .requester_prompts
+                .contains_key(request_id),
+            "challenge must match the exact outgoing request id"
+        );
+
+        auth.lock()
+            .unwrap()
+            .outgoing_requests
+            .insert(request_id.into(), "OTHER".into());
+        actor.handle_enrollment_challenge(inbound.clone(), "WORK", now);
+        assert!(
+            !auth
+                .lock()
+                .unwrap()
+                .requester_prompts
+                .contains_key(request_id),
+            "challenge sender must match the recorded target"
+        );
+
+        auth.lock()
+            .unwrap()
+            .outgoing_requests
+            .insert(request_id.into(), "LISTENER".into());
+        actor.handle_enrollment_challenge(inbound, "WORK", now);
+        assert!(
+            auth.lock()
+                .unwrap()
+                .requester_prompts
+                .contains_key(request_id),
+            "matching request id and sender must create the requester prompt"
+        );
     }
 
     #[tokio::test]

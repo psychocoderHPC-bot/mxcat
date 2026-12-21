@@ -274,6 +274,7 @@ pub struct RtcStreamTransport {
     limits: NegotiatedLimits,
     closed: CancellationToken,
     tasks: TaskTracker,
+    tasks_lock: Mutex<()>,
 }
 
 impl RtcStreamTransport {
@@ -285,6 +286,7 @@ impl RtcStreamTransport {
             limits: rtc_negotiated_limits(),
             closed: CancellationToken::new(),
             tasks: TaskTracker::new(),
+            tasks_lock: Mutex::new(()),
         }
     }
 
@@ -298,6 +300,13 @@ impl RtcStreamTransport {
         channel: Arc<dyn RtcChannel>,
         id: u64,
     ) -> Result<StreamChannel, TransportError> {
+        let _tasks_guard = self
+            .tasks_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.closed.is_cancelled() {
+            return Err(TransportError::Closed);
+        }
         if parse_stream_label(channel.label()) != Some(id) {
             return Err(TransportError::InvalidLabel {
                 label: channel.label().to_owned(),
@@ -324,11 +333,10 @@ impl RtcStreamTransport {
                             None => break,
                         },
                     };
-                    if let Frame::Data(payload) = &frame {
-                        stats_out
-                            .bytes_out
-                            .fetch_add(payload.len() as u64, Ordering::Relaxed);
-                    }
+                    let payload_len = match &frame {
+                        Frame::Data(payload) => Some(payload.len() as u64),
+                        _ => None,
+                    };
                     let bytes = match frame.encode(&limits) {
                         Ok(bytes) => bytes,
                         Err(_) => break,
@@ -340,6 +348,11 @@ impl RtcStreamTransport {
                     };
                     if !sent {
                         break;
+                    }
+                    if let Some(payload_len) = payload_len {
+                        stats_out
+                            .bytes_out
+                            .fetch_add(payload_len, Ordering::Relaxed);
                     }
                 }
                 closed.cancel();
@@ -365,11 +378,10 @@ impl RtcStreamTransport {
                         Ok(frame) => frame,
                         Err(_) => break,
                     };
-                    if let Frame::Data(payload) = &frame {
-                        stats_in
-                            .bytes_in
-                            .fetch_add(payload.len() as u64, Ordering::Relaxed);
-                    }
+                    let payload_len = match &frame {
+                        Frame::Data(payload) => Some(payload.len() as u64),
+                        _ => None,
+                    };
                     let delivered = tokio::select! {
                         biased;
                         () = closed.cancelled() => false,
@@ -378,12 +390,16 @@ impl RtcStreamTransport {
                     if !delivered {
                         break;
                     }
+                    if let Some(payload_len) = payload_len {
+                        stats_in.bytes_in.fetch_add(payload_len, Ordering::Relaxed);
+                    }
                 }
                 closed.cancel();
                 let _ = channel.close().await;
             });
         }
 
+        drop(_tasks_guard);
         Ok(StreamChannel::new(id, label, out_tx, in_rx, closed))
     }
 }
@@ -421,7 +437,11 @@ impl StreamTransport for RtcStreamTransport {
                     label: channel.label().to_owned(),
                 }
             })?;
-            self.bridge_channel(channel, id).map(Some)
+            match self.bridge_channel(channel, id) {
+                Ok(channel) => Ok(Some(channel)),
+                Err(TransportError::Closed) => Ok(None),
+                Err(error) => Err(error),
+            }
         })
     }
 
@@ -429,7 +449,13 @@ impl StreamTransport for RtcStreamTransport {
         Box::pin(async move {
             self.closed.cancel();
             let _ = self.peer.close().await;
-            self.tasks.close();
+            {
+                let _tasks_guard = self
+                    .tasks_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.tasks.close();
+            }
             self.tasks.wait().await;
         })
     }
@@ -1177,6 +1203,16 @@ mod tests {
         assert_eq!(
             state.max_sent_len.load(Ordering::SeqCst),
             mxcat_rtc::DEFAULT_MAX_FRAME_BYTES
+        );
+        assert_eq!(
+            connector_stats.bytes_out(),
+            payload_len,
+            "oversized rejected frame must not count as sent bytes"
+        );
+        assert_eq!(
+            listener_stats.bytes_in(),
+            payload_len,
+            "peer must not count undelivered rejected frame"
         );
     }
 }

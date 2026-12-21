@@ -327,6 +327,59 @@ async fn short_idle_timeout_keeps_daemon_alive_while_connection_active() {
     assert!(!paths.socket_path.exists());
 }
 
+#[tokio::test(start_paused = true)]
+async fn idle_shutdown_gate_does_not_race_queued_connection_acceptance() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let engine = Arc::new(MockEngine::new());
+    let config = DaemonConfig::new(paths.clone())
+        .unwrap()
+        .with_idle_timeout(Duration::from_millis(100));
+    let cancel = CancellationToken::new();
+    let handle = spawn_daemon(config, engine, env.store(&paths), cancel.clone()).await;
+    let mut ready = false;
+    for _ in 0..1000 {
+        if paths.socket_path.exists() {
+            ready = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(ready, "daemon socket must become ready");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    // Queue one accepted connection in the listener backlog without yielding
+    // to the accept task, then advance to the idle deadline.
+    let queued = std::os::unix::net::UnixStream::connect(&paths.socket_path)
+        .expect("queue connection in listener backlog");
+    tokio::time::advance(Duration::from_millis(100)).await;
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !handle.is_finished(),
+        "idle shutdown must lose the race to an accepted queued connection"
+    );
+    drop(queued);
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_millis(100)).await;
+    for _ in 0..256 {
+        if handle.is_finished() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    if !handle.is_finished() {
+        tokio::time::advance(Duration::from_millis(100)).await;
+    }
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.reason, DaemonExitReason::IdleTimeout);
+    assert_eq!(report.remaining_tasks, 0);
+}
+
 #[tokio::test]
 async fn restart_restores_approvals_and_credentials_but_not_sessions() {
     let env = TestEnv::new();

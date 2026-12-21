@@ -5104,6 +5104,48 @@ async fn restore_time_refresh_identity_mismatch_fails_closed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_restore_rotation_persist_failure_fails_closed() {
+    let env = EngineEnv::new("restore-refresh-persist-fail");
+    let paths = env.paths("default");
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store_impl = ProfileStateStore::open(&paths, provider).expect("open store");
+    store_impl.unlock("passphrase").expect("unlock store");
+    store_impl
+        .save_credentials(&refreshed_credentials("OLD-RESTORE-TOKEN", 10))
+        .expect("seed credentials");
+    let base: Arc<dyn StateStore> = Arc::new(store_impl);
+    let controlled = ControlledStore::new(base);
+    controlled.set_fail_credentials_save(true);
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    backend.fail_next_restore_network_with_refreshed(
+        "transient failure after refresh",
+        refreshed_credentials("ROTATED-UNPERSISTED-TOKEN", 20),
+    );
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    engine.attach_store(controlled.clone());
+    let state = controlled.load_restored().expect("restored state");
+    let error = engine
+        .restore(state)
+        .await
+        .expect_err("failed rotated credential persistence must fail restore closed");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert!(
+        controlled
+            .load_credentials()
+            .expect("load credentials")
+            .is_none(),
+        "failed rotated credential persistence must clear the stale session"
+    );
+    assert!(backend.live_session().is_none());
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_relogin_preserves_seeded_session_on_denial_and_mismatch() {
     let mut fx = start_seeded_fixture("relogin-preserve", ApprovalState::empty(), Vec::new()).await;
     assert_eq!(
