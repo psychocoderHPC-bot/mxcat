@@ -2430,7 +2430,7 @@ impl Daemon {
                     Ok(stream) => {
                         let connection_id = state.connection_counter.fetch_add(1, Ordering::Relaxed);
                         let (event_tx, event_rx) = mpsc::channel(self.config.event_buffer);
-                        let (critical_tx, critical_rx) = mpsc::unbounded_channel();
+                        let (critical_tx, critical_rx) = mpsc::channel(self.config.event_buffer);
                         let ctx = ConnectionContext {
                             connection_id,
                             peer_uid: self.config.expected_uid,
@@ -2832,7 +2832,7 @@ mod tests {
     fn critical_events_use_priority_and_fail_when_undeliverable() {
         let mut registry = JobRegistry::new();
         let (owner_tx, _owner_rx) = mpsc::channel(1);
-        let (critical_tx, mut critical_rx) = mpsc::unbounded_channel();
+        let (critical_tx, mut critical_rx) = mpsc::channel(4);
         let mut subscribers = BTreeMap::new();
         subscribers.insert(7, EventSink::new_with_critical(owner_tx, critical_tx));
         let spec = LocalJobSpec::Listen(minimal_local_listen("critical"));

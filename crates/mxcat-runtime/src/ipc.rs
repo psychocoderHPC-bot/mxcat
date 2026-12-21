@@ -398,6 +398,11 @@ impl IcePolicyWire {
         if self.relay_only && self.turn != TurnModeWire::Matrix {
             return Err(IpcError::invalid_request("relay_only requires turn matrix"));
         }
+        if self.relay_only && !self.stun.is_empty() {
+            return Err(IpcError::invalid_request(
+                "relay_only rejects an explicit stun list",
+            ));
+        }
         Ok(())
     }
 }
@@ -559,6 +564,11 @@ impl ConnectRequest {
             return Err(IpcError::invalid_request(
                 "discovery timeout must be positive",
             ));
+        }
+        if self.discovery_timeout_ms > MAX_DISCOVERY_TIMEOUT_MS {
+            return Err(IpcError::invalid_request(format!(
+                "discovery timeout must be at most {MAX_DISCOVERY_TIMEOUT_MS} ms"
+            )));
         }
         self.ice.validate()?;
         Ok(())
@@ -3274,7 +3284,7 @@ pub(crate) enum EventSendOutcome {
 #[derive(Debug, Clone)]
 pub struct EventSink {
     sender: mpsc::Sender<IpcEvent>,
-    critical: Option<mpsc::UnboundedSender<IpcEvent>>,
+    critical: Option<mpsc::Sender<IpcEvent>>,
 }
 
 impl EventSink {
@@ -3286,11 +3296,11 @@ impl EventSink {
         }
     }
 
-    /// Wrap a bounded sender plus a priority path for critical events when the
-    /// bounded queue is full. Used by the daemon connection loop.
+    /// Wrap a bounded sender plus a bounded priority path for critical events
+    /// when the primary queue is full. Used by the daemon connection loop.
     pub(crate) fn new_with_critical(
         sender: mpsc::Sender<IpcEvent>,
-        critical: mpsc::UnboundedSender<IpcEvent>,
+        critical: mpsc::Sender<IpcEvent>,
     ) -> Self {
         Self {
             sender,
@@ -3316,9 +3326,12 @@ impl EventSink {
     }
 
     /// Offer one event to the bounded queue. Droppable events (`Stats`) are
-    /// discarded under backpressure; important events fall back to the
-    /// critical path when available. Never blocks and never evicts a live
-    /// subscriber merely because its queue is full.
+    /// discarded under backpressure and never use the priority path. Important
+    /// events fall back to the bounded priority path when the primary queue is
+    /// full; if both bounded queues are full the caller observes `Full` and the
+    /// event is dropped rather than growing either queue without bound. Never
+    /// blocks and never evicts a live subscriber merely because its queue is
+    /// full.
     pub(crate) fn offer(&self, event: IpcEvent, droppable: bool) -> EventSendOutcome {
         match self.sender.try_send(event) {
             Ok(()) => EventSendOutcome::Sent,
@@ -3327,10 +3340,10 @@ impl EventSink {
                 if droppable {
                     EventSendOutcome::Full
                 } else if let Some(critical) = &self.critical {
-                    if critical.send(event).is_ok() {
-                        EventSendOutcome::Sent
-                    } else {
-                        EventSendOutcome::Closed
+                    match critical.try_send(event) {
+                        Ok(()) => EventSendOutcome::Sent,
+                        Err(mpsc::error::TrySendError::Full(_)) => EventSendOutcome::Full,
+                        Err(mpsc::error::TrySendError::Closed(_)) => EventSendOutcome::Closed,
                     }
                 } else {
                     EventSendOutcome::Full
@@ -3502,7 +3515,7 @@ impl IpcServer {
         }
         static NEXT_TEMP_SOCKET: AtomicU64 = AtomicU64::new(0);
         let temp_path = parent.join(format!(
-            ".mxcat-sock-{}-{}",
+            ".s{:x}-{:x}",
             std::process::id(),
             NEXT_TEMP_SOCKET.fetch_add(1, Ordering::Relaxed)
         ));
@@ -3675,7 +3688,7 @@ async fn write_ipc_event<W: AsyncWrite + Unpin>(
     .await
 }
 
-async fn recv_critical(rx: &mut Option<mpsc::UnboundedReceiver<IpcEvent>>) -> Option<IpcEvent> {
+async fn recv_critical(rx: &mut Option<mpsc::Receiver<IpcEvent>>) -> Option<IpcEvent> {
     match rx {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
@@ -3696,13 +3709,13 @@ pub async fn serve_connection<H: IpcConnectionHandler>(
     serve_connection_inner(stream, ctx, event_rx, None, handler, config, shutdown).await;
 }
 
-/// Serve one connection with an additional priority event receiver for
-/// critical events that could not enter the bounded queue.
+/// Serve one connection with an additional bounded priority event receiver
+/// for critical events that could not enter the primary bounded queue.
 pub(crate) async fn serve_connection_with_priority<H: IpcConnectionHandler>(
     stream: UnixStream,
     ctx: ConnectionContext,
     event_rx: mpsc::Receiver<IpcEvent>,
-    priority_rx: mpsc::UnboundedReceiver<IpcEvent>,
+    priority_rx: mpsc::Receiver<IpcEvent>,
     handler: Arc<H>,
     config: IpcConnectionConfig,
     shutdown: CancellationToken,
@@ -3723,7 +3736,7 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
     stream: UnixStream,
     ctx: ConnectionContext,
     event_rx: mpsc::Receiver<IpcEvent>,
-    mut priority_rx: Option<mpsc::UnboundedReceiver<IpcEvent>>,
+    mut priority_rx: Option<mpsc::Receiver<IpcEvent>>,
     handler: Arc<H>,
     config: IpcConnectionConfig,
     shutdown: CancellationToken,
@@ -3755,22 +3768,12 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
         let events_open = !events_closed;
         let priority_open = priority_rx.is_some();
         let maybe_frame = tokio::select! {
+            biased;
             _ = shutdown.cancelled() => {
                 let _ = write_ipc_event(&mut writer, IpcEvent::DaemonShutdown).await;
                 break 'connection;
             }
             _ = ctx.disconnect.cancelled() => break 'connection,
-            maybe_event = event_rx.recv(), if events_open => {
-                match maybe_event {
-                    Some(event) => {
-                        if write_ipc_event(&mut writer, event).await.is_err() {
-                            break 'connection;
-                        }
-                    }
-                    None => events_closed = true,
-                }
-                continue 'connection;
-            }
             maybe_critical = recv_critical(&mut priority_rx), if priority_open => {
                 match maybe_critical {
                     Some(event) => {
@@ -3779,6 +3782,17 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
                         }
                     }
                     None => priority_rx = None,
+                }
+                continue 'connection;
+            }
+            maybe_event = event_rx.recv(), if events_open => {
+                match maybe_event {
+                    Some(event) => {
+                        if write_ipc_event(&mut writer, event).await.is_err() {
+                            break 'connection;
+                        }
+                    }
+                    None => events_closed = true,
                 }
                 continue 'connection;
             }
@@ -3894,6 +3908,7 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
                 let events_open = !events_closed;
                 let priority_open = priority_rx.is_some();
                 tokio::select! {
+                    biased;
                     reply = &mut handler_future => break Some(reply),
                     _ = ctx.disconnect.cancelled() => break None,
                     _ = shutdown.cancelled() => break None,
@@ -4079,7 +4094,10 @@ impl IpcClient {
             let message = format!("daemon connection failed: {}", err.kind());
             if matches!(
                 err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::Interrupted
+                    | io::ErrorKind::WouldBlock
             ) {
                 IpcError::ipc_failure(message)
             } else {
@@ -4138,10 +4156,14 @@ impl IpcClient {
                 return Ok(None);
             }
             Err(err) => {
-                return Err(IpcError::ipc_failure_permanent(format!(
-                    "daemon connection failed: {}",
-                    err.kind()
-                )));
+                let message = format!("daemon connection failed: {}", err.kind());
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) {
+                    return Err(IpcError::ipc_failure(message));
+                }
+                return Err(IpcError::ipc_failure_permanent(message));
             }
         };
         let peer_uid = LinuxPeerUid.peer_uid(&stream).map_err(|reason| {
@@ -4796,5 +4818,187 @@ mod tests {
             }),
         };
         absolute.validate().expect("absolute path is accepted");
+    }
+
+    #[test]
+    fn connect_wire_caps_discovery_timeout_at_protocol_maximum() {
+        let base = ConnectRequest {
+            name: "foo".into(),
+            bind: None,
+            interface: None,
+            port: None,
+            allow_from: Vec::new(),
+            device: None,
+            wait_ms: 0,
+            discovery_timeout_ms: MAX_DISCOVERY_TIMEOUT_MS,
+            ice: IcePolicyWire {
+                no_stun: true,
+                ..IcePolicyWire::default()
+            },
+        };
+        base.validate()
+            .expect("maximum discovery timeout must be accepted");
+
+        let mut over = base.clone();
+        over.discovery_timeout_ms = MAX_DISCOVERY_TIMEOUT_MS + 1;
+        assert_eq!(over.validate().unwrap_err().code, "INVALID_REQUEST");
+
+        let mut zero = base;
+        zero.discovery_timeout_ms = 0;
+        assert_eq!(zero.validate().unwrap_err().code, "INVALID_REQUEST");
+    }
+
+    #[test]
+    fn ice_wire_rejects_relay_only_with_explicit_stun() {
+        let mut relay = IcePolicyWire {
+            stun: Vec::new(),
+            no_stun: true,
+            turn: TurnModeWire::Matrix,
+            relay_only: true,
+            ..IcePolicyWire::default()
+        };
+        relay.validate().expect("relay-only without STUN is valid");
+
+        relay.stun = vec!["stun:stun.internal.example:3478".into()];
+        relay.no_stun = false;
+        let error = relay
+            .validate()
+            .expect_err("relay-only with explicit STUN list must fail");
+        assert_eq!(error.code, "INVALID_REQUEST");
+        assert!(error.message.contains("explicit stun"));
+    }
+
+    fn job_state_event(job: &str, state: &str) -> IpcEvent {
+        IpcEvent::JobState {
+            job: job.to_owned(),
+            name: None,
+            role: None,
+            state: state.to_owned(),
+        }
+    }
+
+    fn stats_event(job: &str) -> IpcEvent {
+        IpcEvent::Stats {
+            job: job.to_owned(),
+            streams: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+        }
+    }
+
+    #[test]
+    fn event_sink_priority_fallback_is_bounded_and_preserves_droppable_full() {
+        let (normal_tx, mut normal_rx) = mpsc::channel(1);
+        let (priority_tx, mut priority_rx) = mpsc::channel(1);
+        let sink = EventSink::new_with_critical(normal_tx, priority_tx);
+
+        assert_eq!(
+            sink.offer(job_state_event("normal", "one"), false),
+            EventSendOutcome::Sent
+        );
+        assert_eq!(
+            sink.offer(stats_event("normal"), true),
+            EventSendOutcome::Full,
+            "droppable events must not use the priority fallback"
+        );
+        assert!(
+            priority_rx.try_recv().is_err(),
+            "droppable event leaked into priority queue"
+        );
+        assert_eq!(
+            sink.offer(job_state_event("priority", "one"), false),
+            EventSendOutcome::Sent
+        );
+        assert_eq!(
+            sink.offer(job_state_event("priority", "two"), false),
+            EventSendOutcome::Full,
+            "priority fallback must stay bounded"
+        );
+
+        assert!(matches!(
+            normal_rx.try_recv().unwrap(),
+            IpcEvent::JobState { job, .. } if job == "normal"
+        ));
+        assert!(matches!(
+            priority_rx.try_recv().unwrap(),
+            IpcEvent::JobState { job, state, .. } if job == "priority" && state == "one"
+        ));
+        assert!(priority_rx.try_recv().is_err());
+
+        assert_eq!(
+            sink.offer(job_state_event("normal", "two"), false),
+            EventSendOutcome::Sent
+        );
+        drop(priority_rx);
+        assert_eq!(
+            sink.offer(job_state_event("priority", "three"), false),
+            EventSendOutcome::Closed
+        );
+    }
+
+    #[tokio::test]
+    async fn priority_events_are_written_before_buffered_events() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let (normal_tx, normal_rx) = mpsc::channel(4);
+        let (priority_tx, priority_rx) = mpsc::channel(4);
+        normal_tx
+            .try_send(job_state_event("normal", "first"))
+            .unwrap();
+        normal_tx
+            .try_send(job_state_event("normal", "second"))
+            .unwrap();
+        priority_tx
+            .try_send(job_state_event("priority", "first"))
+            .unwrap();
+        priority_tx
+            .try_send(job_state_event("priority", "second"))
+            .unwrap();
+        let disconnect = CancellationToken::new();
+        let ctx = ConnectionContext {
+            connection_id: 1,
+            peer_uid: 0,
+            profile: "test".into(),
+            events: EventSink::new_with_critical(normal_tx, priority_tx),
+            disconnect,
+        };
+        let started = Arc::new(tokio::sync::Notify::new());
+        let disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler = Arc::new(PendingHandler {
+            started,
+            disconnected,
+        });
+        let shutdown = CancellationToken::new();
+        let serve = tokio::spawn(serve_connection_with_priority(
+            server_stream,
+            ctx,
+            normal_rx,
+            priority_rx,
+            handler,
+            IpcConnectionConfig::default(),
+            shutdown.clone(),
+        ));
+        let mut client = IpcClient::from_stream(client_stream);
+        for (expected_job, expected_state) in [
+            ("priority", "first"),
+            ("priority", "second"),
+            ("normal", "first"),
+            ("normal", "second"),
+        ] {
+            let event =
+                tokio::time::timeout(std::time::Duration::from_secs(2), client.next_event())
+                    .await
+                    .expect("event timeout")
+                    .expect("event delivered");
+            match event {
+                IpcEvent::JobState { job, state, .. } => {
+                    assert_eq!(job, expected_job);
+                    assert_eq!(state, expected_state);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        drop(client);
+        shutdown.cancel();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), serve).await;
     }
 }

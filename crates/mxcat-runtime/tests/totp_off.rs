@@ -77,6 +77,18 @@ fn feature_off_totp_service_fails_closed() {
     let listing = service.list(&mxcat_runtime::ServicePolicyState::empty(), 0);
     assert_eq!(listing.vault_state, "unsupported");
     assert_eq!(listing.backend, "unavailable");
+
+    let mut policies = mxcat_runtime::ServicePolicyState::empty();
+    policies.policies.push(mxcat_runtime::ServicePolicyRecord {
+        schema_version: 1,
+        service: "sticky".into(),
+        required_method: "totp-v1".into(),
+        require_verified_device: true,
+    });
+    let listing = service.list(&policies, 0);
+    assert_eq!(listing.vault_state, "unsupported");
+    assert_eq!(listing.bindings.len(), 1);
+    assert_eq!(listing.bindings[0].state, "unsupported");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
