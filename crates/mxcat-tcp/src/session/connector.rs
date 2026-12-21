@@ -423,7 +423,15 @@ async fn run_connector_stream(
         receive_credit: rt.config.stream.initial_receive_window,
     };
     open_frame.validate(&rt.limits)?;
-    match send_handshake(&channel, open_frame, deadline, &rt.cancel).await {
+    match send_handshake(
+        &channel,
+        open_frame,
+        deadline,
+        &rt.cancel,
+        rt.expiry.as_deref(),
+    )
+    .await
+    {
         Ok(()) => {}
         Err(HandshakeError::Timeout) => {
             let _ = channel.close().await;
@@ -433,13 +441,19 @@ async fn run_connector_stream(
             let _ = channel.close().await;
             return Err(SessionError::Cancelled);
         }
+        Err(HandshakeError::Expired) => {
+            let _ = channel.close().await;
+            rt.stop.request(SessionStopReason::SessionLost);
+            return Err(SessionError::Unauthorized);
+        }
         Err(HandshakeError::Transport(error)) => {
             let _ = channel.close().await;
             return Err(SessionError::Transport(error));
         }
     }
 
-    let reply = match recv_handshake(&mut channel, deadline, &rt.cancel).await {
+    let reply = match recv_handshake(&mut channel, deadline, &rt.cancel, rt.expiry.as_deref()).await
+    {
         Ok(reply) => reply,
         Err(HandshakeError::Timeout) => {
             let _ = channel.close().await;
@@ -448,6 +462,11 @@ async fn run_connector_stream(
         Err(HandshakeError::Cancelled) => {
             let _ = channel.close().await;
             return Err(SessionError::Cancelled);
+        }
+        Err(HandshakeError::Expired) => {
+            let _ = channel.close().await;
+            rt.stop.request(SessionStopReason::SessionLost);
+            return Err(SessionError::Unauthorized);
         }
         Err(HandshakeError::Transport(error)) => {
             let _ = channel.close().await;
