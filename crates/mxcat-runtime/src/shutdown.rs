@@ -29,6 +29,10 @@ pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum buffered bytes for one redacted log line.
 pub const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
 
+/// Maximum raw bytes captured for one log line before switching to a bounded
+/// overflow placeholder.
+const MAX_RAW_LOG_LINE_BYTES: usize = MAX_LOG_LINE_BYTES * 4;
+
 /// Cancellation token and task tracker for one runtime owner.
 #[derive(Debug, Clone)]
 pub struct Shutdown {
@@ -607,7 +611,7 @@ fn redact_ipv6(line: &str) -> String {
     let mut result = Vec::new();
     let mut start = 0;
     for (position, byte) in candidate.bytes().enumerate() {
-        if byte.is_ascii_whitespace() || matches!(byte, b',' | b';' | b'"' | b'(' | b')') {
+        if byte.is_ascii() && !is_ipv6_token_byte(byte) {
             result.extend_from_slice(redact_ipv6_token(&candidate[start..position]).as_bytes());
             result.push(byte);
             start = position + 1;
@@ -617,6 +621,10 @@ fn redact_ipv6(line: &str) -> String {
         result.extend_from_slice(redact_ipv6_token(&candidate[start..]).as_bytes());
     }
     String::from_utf8_lossy(&result).into_owned()
+}
+
+fn is_ipv6_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'.' | b'%' | b'_' | b'-')
 }
 
 fn redact_ipv6_token(token: &str) -> String {
@@ -709,6 +717,7 @@ pub struct RedactingWriter {
     sink: LogSink,
     line: Vec<u8>,
     truncated: bool,
+    overflowed: bool,
 }
 
 impl Write for RedactingWriter {
@@ -716,10 +725,18 @@ impl Write for RedactingWriter {
         for &byte in buf {
             if byte == b'\n' {
                 self.emit_line();
-            } else if self.line.len() < MAX_LOG_LINE_BYTES {
+            } else if self.overflowed {
+                continue;
+            } else if self.line.len() < MAX_RAW_LOG_LINE_BYTES {
                 self.line.push(byte);
+                if self.line.len() > MAX_LOG_LINE_BYTES {
+                    self.truncated = true;
+                }
             } else {
+                self.overflowed = true;
                 self.truncated = true;
+                self.line.clear();
+                self.line.shrink_to_fit();
             }
         }
         Ok(buf.len())
@@ -733,7 +750,7 @@ impl Write for RedactingWriter {
 
 impl Drop for RedactingWriter {
     fn drop(&mut self) {
-        if !self.line.is_empty() || self.truncated {
+        if self.overflowed || !self.line.is_empty() || self.truncated {
             self.emit_line();
         }
     }
@@ -741,8 +758,23 @@ impl Drop for RedactingWriter {
 
 impl RedactingWriter {
     fn emit_line(&mut self) {
+        if self.overflowed {
+            self.sink.write_line("<redacted-long-line> [truncated]");
+            self.line.clear();
+            self.truncated = false;
+            self.overflowed = false;
+            return;
+        }
         let raw = String::from_utf8_lossy(&self.line);
         let mut redacted = redact_log_line(&raw);
+        if redacted.len() > MAX_LOG_LINE_BYTES {
+            let mut boundary = MAX_LOG_LINE_BYTES;
+            while !redacted.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
+            redacted.truncate(boundary);
+            self.truncated = true;
+        }
         if self.truncated {
             redacted.push_str(" [truncated]");
         }
@@ -766,6 +798,7 @@ impl<'a> MakeWriter<'a> for RedactingMakeWriter {
             sink: self.sink.clone(),
             line: Vec::new(),
             truncated: false,
+            overflowed: false,
         }
     }
 }

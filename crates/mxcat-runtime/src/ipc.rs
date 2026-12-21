@@ -3384,8 +3384,8 @@ pub enum IpcServerError {
     /// Socket path is a symlink.
     #[error("refusing symlink at socket path")]
     Symlink,
-    /// Socket path exists and is not a Unix socket.
-    #[error("socket path already exists and is not a socket")]
+    /// Socket path exists and is not a replaceable stale Unix socket.
+    #[error("socket path already exists")]
     ExistingPath,
     /// Socket filesystem operation failed.
     #[error("socket I/O error: {0}")]
@@ -3467,8 +3467,31 @@ impl IpcServer {
                         return Err(IpcServerError::UnsafeSocket);
                     }
                 }
-                std::fs::remove_file(socket_path)
-                    .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
+                // A same-UID socket may still be served by a live daemon. Probe
+                // it and fail closed instead of unlinking a live endpoint. Only
+                // a socket that refuses connections is treated as stale.
+                let probe = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    UnixStream::connect(socket_path),
+                )
+                .await;
+                match probe {
+                    Ok(Ok(stream)) => {
+                        drop(stream);
+                        return Err(IpcServerError::ExistingPath);
+                    }
+                    Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                    Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(Err(err)) => {
+                        return Err(IpcServerError::Io(err.kind().to_string()));
+                    }
+                    Err(_) => return Err(IpcServerError::ExistingPath),
+                }
+                match std::fs::remove_file(socket_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(IpcServerError::Io(err.kind().to_string())),
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(IpcServerError::Io(err.kind().to_string())),
