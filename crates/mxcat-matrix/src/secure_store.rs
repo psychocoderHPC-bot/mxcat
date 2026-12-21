@@ -139,8 +139,39 @@ impl fmt::Debug for SecretString {
 /// a per-entry salt. Fail-closed implementations return an error when no
 /// protected key material is available.
 pub trait KeyProvider: Send + Sync {
-    /// Derive encryption and authentication key material.
+    /// Derive encryption and authentication key material using the provider's
+    /// current defaults.
     fn derive_keys(&self, salt: &[u8], out: &mut [u8; 64]) -> Result<(), StoreError>;
+
+    /// PBKDF2 iteration count to record in newly written envelopes.
+    ///
+    /// Providers whose derivation is not parameterized by an iteration count
+    /// return `None`; such envelopes record the legacy `0` marker.
+    fn kdf_iterations(&self) -> Option<u32> {
+        None
+    }
+
+    /// Derive keys for an envelope carrying an optional stored iteration count.
+    ///
+    /// `None` denotes a legacy envelope written before iteration counts were
+    /// recorded and derives with the provider's current defaults. Providers
+    /// that support multiple recorded counts override this method and use the
+    /// stored value so changing their configured cost does not orphan existing
+    /// envelopes.
+    fn derive_keys_with_iterations(
+        &self,
+        salt: &[u8],
+        iterations: Option<u32>,
+        out: &mut [u8; 64],
+    ) -> Result<(), StoreError> {
+        if let Some(iterations) = iterations
+            && let Some(current) = self.kdf_iterations()
+            && current != iterations
+        {
+            return Err(StoreError::InvalidIterations);
+        }
+        self.derive_keys(salt, out)
+    }
 }
 
 /// Passphrase-backed key provider using PBKDF2-HMAC-SHA256.
@@ -176,10 +207,27 @@ impl PassphraseKeyProvider {
 
 impl KeyProvider for PassphraseKeyProvider {
     fn derive_keys(&self, salt: &[u8], out: &mut [u8; 64]) -> Result<(), StoreError> {
+        self.derive_keys_with_iterations(salt, Some(self.iterations), out)
+    }
+
+    fn kdf_iterations(&self) -> Option<u32> {
+        Some(self.iterations)
+    }
+
+    fn derive_keys_with_iterations(
+        &self,
+        salt: &[u8],
+        iterations: Option<u32>,
+        out: &mut [u8; 64],
+    ) -> Result<(), StoreError> {
         if salt.len() != SALT_LEN {
             return Err(StoreError::Corrupt);
         }
-        pbkdf2_hmac_sha256(self.passphrase.expose(), salt, self.iterations, out);
+        let iterations = match iterations {
+            Some(0) | None => self.iterations,
+            Some(count) => count,
+        };
+        pbkdf2_hmac_sha256(self.passphrase.expose(), salt, iterations, out);
         Ok(())
     }
 }
@@ -286,20 +334,16 @@ fn encrypt_envelope(
         Vec::with_capacity(4 + 1 + 4 + SALT_LEN + NONCE_LEN + ciphertext.len() + TAG_LEN);
     envelope.extend_from_slice(MAGIC);
     envelope.push(ENVELOPE_VERSION);
-    let iterations = key_provider_iterations_hint();
-    // The iteration count is carried only for diagnostics; key derivation is
-    // controlled by the provider. Keep the field stable and bounded.
+    let iterations = key_provider.kdf_iterations().unwrap_or(0);
     envelope.extend_from_slice(&iterations.to_be_bytes());
     envelope.extend_from_slice(&salt);
     envelope.extend_from_slice(&nonce);
     envelope.extend_from_slice(&ciphertext);
+    // The tag covers the complete header (including the iteration field), the
+    // salt, the nonce and the ciphertext.
     let tag = hmac_sha256(&keys[..32], &envelope);
     envelope.extend_from_slice(&tag);
     Ok(envelope)
-}
-
-fn key_provider_iterations_hint() -> u32 {
-    0
 }
 
 fn decrypt_envelope(
@@ -313,12 +357,17 @@ fn decrypt_envelope(
     if &envelope[..4] != MAGIC || envelope[4] != ENVELOPE_VERSION {
         return Err(StoreError::Corrupt);
     }
+    let recorded_iterations =
+        u32::from_be_bytes([envelope[5], envelope[6], envelope[7], envelope[8]]);
+    // `0` is the legacy marker for envelopes written before the iteration
+    // count was recorded. Such envelopes derive with the provider defaults.
+    let iterations = (recorded_iterations != 0).then_some(recorded_iterations);
     let salt = &envelope[9..9 + SALT_LEN];
     let nonce = &envelope[9 + SALT_LEN..header_len];
     let (body, tag) = envelope.split_at(envelope.len() - TAG_LEN);
     let ciphertext = &body[header_len..];
     let mut keys = [0u8; 64];
-    key_provider.derive_keys(salt, &mut keys)?;
+    key_provider.derive_keys_with_iterations(salt, iterations, &mut keys)?;
     let expected_tag = hmac_sha256(&keys[..32], body);
     if !constant_time_eq(&expected_tag, tag) {
         return Err(StoreError::Corrupt);
@@ -412,10 +461,7 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
             return Err(StoreError::Symlink);
         }
         let envelope = encrypt_envelope(&self.key_provider, bytes)?;
-        match atomic_private_write(&self.root, &path, &envelope) {
-            Ok(()) | Err(StoreError::CommittedAfterSyncFailure(_)) => Ok(()),
-            Err(error) => Err(error),
-        }
+        atomic_private_write(&self.root, &path, &envelope)
     }
 
     fn delete(&self, name: &str) -> Result<(), StoreError> {
@@ -438,11 +484,18 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
 fn current_uid() -> Option<u32> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+        #[cfg(test)]
+        if let Some(uid) = test_hooks::current_uid_override() {
+            return Some(uid);
+        }
+        Some(nix::unistd::geteuid().as_raw())
     }
     #[cfg(not(unix))]
     {
+        #[cfg(test)]
+        if let Some(uid) = test_hooks::current_uid_override() {
+            return Some(uid);
+        }
         None
     }
 }
@@ -772,14 +825,18 @@ pub(crate) fn atomic_replace_private_file_with_policy(
             ))
         }
         PostRenameSyncPolicy::Rollback => {
-            let rollback_result = match &backup_path {
-                Some(backup) => fs::rename(backup, target),
-                None => match fs::remove_file(target) {
-                    Ok(()) => Ok(()),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(err) => Err(err),
-                },
-            };
+            let rollback_result = (|| -> std::io::Result<()> {
+                #[cfg(test)]
+                test_hooks::before_rollback()?;
+                match &backup_path {
+                    Some(backup) => fs::rename(backup, target),
+                    None => match fs::remove_file(target) {
+                        Ok(()) => Ok(()),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(err) => Err(err),
+                    },
+                }
+            })();
             if rollback_result.is_ok() {
                 let _ = sync_dir(parent);
                 if let Some(backup) = &backup_path {
@@ -810,6 +867,8 @@ pub(crate) mod test_hooks {
     thread_local! {
         static FAIL_DIR_SYNCS: Cell<usize> = const { Cell::new(0) };
         static DIR_SYNC_CALLS: Cell<usize> = const { Cell::new(0) };
+        static FAIL_ROLLBACKS: Cell<usize> = const { Cell::new(0) };
+        static UID_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
     }
 
     pub(crate) fn fail_next_dir_syncs(count: usize) {
@@ -831,6 +890,27 @@ pub(crate) mod test_hooks {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn fail_next_rollbacks(count: usize) {
+        FAIL_ROLLBACKS.with(|value| value.set(count));
+    }
+
+    pub(crate) fn before_rollback() -> std::io::Result<()> {
+        let remaining = FAIL_ROLLBACKS.with(Cell::get);
+        if remaining > 0 {
+            FAIL_ROLLBACKS.with(|value| value.set(remaining - 1));
+            return Err(std::io::Error::other("injected rollback failure"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn override_current_uid(uid: Option<u32>) {
+        UID_OVERRIDE.with(|value| value.set(uid));
+    }
+
+    pub(crate) fn current_uid_override() -> Option<u32> {
+        UID_OVERRIDE.with(Cell::get)
     }
 }
 
@@ -1089,6 +1169,208 @@ mod tests {
             leftovers.is_empty(),
             "temporary files leaked: {leftovers:?}"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_propagates_committed_after_sync_and_rollback_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-save-committed-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+        let provider = PassphraseKeyProvider::with_iterations("committed-pass", 1000).unwrap();
+        let store = EncryptedFileStore::open(&base, provider).unwrap();
+        store.save("credentials", b"old-secret").unwrap();
+
+        test_hooks::fail_next_dir_syncs(1_000);
+        test_hooks::fail_next_rollbacks(1);
+        let error = store.save("credentials", b"new-secret").unwrap_err();
+        test_hooks::fail_next_dir_syncs(0);
+        test_hooks::fail_next_rollbacks(0);
+        assert!(
+            matches!(error, StoreError::CommittedAfterSyncFailure(_)),
+            "save must propagate committed sync/rollback failure, got {error:?}"
+        );
+        assert_eq!(
+            store.load("credentials").unwrap().unwrap(),
+            b"new-secret",
+            "committed entry remains visible after failed rollback"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary files leaked: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn write_legacy_zero_iteration_envelope(
+        root: &Path,
+        name: &str,
+        provider: &PassphraseKeyProvider,
+        plaintext: &[u8],
+    ) {
+        let mut salt = [0u8; SALT_LEN];
+        let mut nonce = [0u8; NONCE_LEN];
+        getrandom::fill(&mut salt).unwrap();
+        getrandom::fill(&mut nonce).unwrap();
+        let mut keys = [0u8; 64];
+        provider.derive_keys(&salt, &mut keys).unwrap();
+        let mut ciphertext = plaintext.to_vec();
+        keystream_xor(&keys[32..], &nonce, &mut ciphertext);
+        let mut envelope = Vec::new();
+        envelope.extend_from_slice(MAGIC);
+        envelope.push(ENVELOPE_VERSION);
+        envelope.extend_from_slice(&0u32.to_be_bytes());
+        envelope.extend_from_slice(&salt);
+        envelope.extend_from_slice(&nonce);
+        envelope.extend_from_slice(&ciphertext);
+        let tag = hmac_sha256(&keys[..32], &envelope);
+        envelope.extend_from_slice(&tag);
+        let path = root.join(format!("{name}.enc"));
+        fs::write(&path, envelope).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    #[test]
+    fn envelope_records_and_uses_kdf_iterations_across_provider_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-store-iterations-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        let old_provider = PassphraseKeyProvider::with_iterations("iteration-pass", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, old_provider).unwrap();
+        store.save("session", b"token-value").unwrap();
+        let raw = fs::read(root.join("session.enc")).unwrap();
+        assert_eq!(u32::from_be_bytes(raw[5..9].try_into().unwrap()), 1000);
+
+        // Raising the configured iteration count must not brick existing
+        // envelopes: decrypt uses the count recorded in the envelope.
+        let new_provider = PassphraseKeyProvider::with_iterations("iteration-pass", 2000).unwrap();
+        let new_store = EncryptedFileStore::open(&root, new_provider).unwrap();
+        assert_eq!(new_store.load("session").unwrap().unwrap(), b"token-value");
+        new_store.save("session", b"token-two").unwrap();
+        let raw = fs::read(root.join("session.enc")).unwrap();
+        assert_eq!(u32::from_be_bytes(raw[5..9].try_into().unwrap()), 2000);
+        assert_eq!(new_store.load("session").unwrap().unwrap(), b"token-two");
+
+        // Lowering the configured count again still decrypts the envelope
+        // written with 2000 iterations via its recorded count.
+        let lower_provider =
+            PassphraseKeyProvider::with_iterations("iteration-pass", 1000).unwrap();
+        let lower_store = EncryptedFileStore::open(&root, lower_provider).unwrap();
+        assert_eq!(lower_store.load("session").unwrap().unwrap(), b"token-two");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn envelope_iteration_field_is_mac_protected() {
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-store-iteration-mac-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        let provider = PassphraseKeyProvider::with_iterations("mac-pass", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        store.save("session", b"token-value").unwrap();
+
+        // Rewriting the recorded count to the legacy 0 marker keeps the same
+        // PBKDF2 cost when the provider defaults to 1000 iterations, so the
+        // only difference is the authenticated header bytes: the old MAC must
+        // reject it.
+        let path = root.join("session.enc");
+        let mut raw = fs::read(&path).unwrap();
+        raw[5..9].copy_from_slice(&0u32.to_be_bytes());
+        fs::write(&path, raw).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let check = PassphraseKeyProvider::with_iterations("mac-pass", 1000).unwrap();
+        let check_store = EncryptedFileStore::open(&root, check).unwrap();
+        assert!(matches!(
+            check_store.load("session"),
+            Err(StoreError::Corrupt)
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_zero_iteration_envelope_still_decrypts() {
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-store-legacy-envelope-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&root).unwrap();
+        let provider = PassphraseKeyProvider::with_iterations("legacy-pass", 1000).unwrap();
+        write_legacy_zero_iteration_envelope(&root, "legacy", &provider, b"legacy-secret");
+        let raw = fs::read(root.join("legacy.enc")).unwrap();
+        assert_eq!(u32::from_be_bytes(raw[5..9].try_into().unwrap()), 0);
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        assert_eq!(
+            store.load("legacy").unwrap().unwrap(),
+            b"legacy-secret",
+            "legacy envelopes with no recorded iteration count use provider defaults"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ownership_checks_use_effective_uid_and_reject_foreign_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-owner-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+        let real_uid = nix::unistd::geteuid().as_raw();
+        assert_eq!(current_uid(), Some(real_uid));
+        let entry = base.join("entry.enc");
+        fs::write(&entry, b"x").unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).unwrap();
+        let entry_meta = fs::symlink_metadata(&entry).unwrap();
+        assert_eq!(validate_private_file(&entry, &entry_meta), Ok(()));
+        validate_private_tree(&base).unwrap();
+
+        test_hooks::override_current_uid(Some(real_uid.wrapping_add(1)));
+        let dir_meta = fs::symlink_metadata(&base).unwrap();
+        assert_eq!(
+            ensure_private_directory(&base),
+            Err(StoreError::UnsafeOwner)
+        );
+        assert_eq!(
+            validate_private_directory_meta(&dir_meta),
+            Err(StoreError::UnsafeOwner)
+        );
+        assert_eq!(
+            validate_private_file(&entry, &entry_meta),
+            Err(StoreError::UnsafeOwner)
+        );
+        assert_eq!(validate_private_tree(&base), Err(StoreError::UnsafeOwner));
+        let provider = PassphraseKeyProvider::with_iterations("owner-pass", 1000).unwrap();
+        assert!(matches!(
+            EncryptedFileStore::open(&base, provider),
+            Err(StoreError::UnsafeOwner)
+        ));
+        test_hooks::override_current_uid(None);
+
+        ensure_private_directory(&base).unwrap();
+        validate_private_tree(&base).unwrap();
         let _ = fs::remove_dir_all(&base);
     }
 }
