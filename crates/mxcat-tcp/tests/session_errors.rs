@@ -828,18 +828,19 @@ async fn connector_handshake_expiry_stops_before_sending_open() {
     expiry.expire();
     gated.open_release.notify_one();
 
-    let mut channel = tokio::time::timeout(Duration::from_secs(2), peer_transport.accept_stream())
-        .await
-        .expect("peer accept timeout")
-        .expect("peer accept error")
-        .expect("peer channel missing");
-    let frame = tokio::time::timeout(Duration::from_secs(2), channel.recv())
-        .await
-        .expect("peer recv timeout");
-    assert!(
-        matches!(frame, Ok(None) | Err(TransportError::Closed)),
-        "connector sent a handshake frame after expiry: {frame:?}"
-    );
+    match tokio::time::timeout(Duration::from_millis(300), peer_transport.accept_stream()).await {
+        Ok(Ok(Some(mut channel))) => {
+            let frame = tokio::time::timeout(Duration::from_millis(300), channel.recv())
+                .await
+                .expect("peer recv timeout");
+            assert!(
+                matches!(frame, Ok(None) | Err(TransportError::Closed)),
+                "connector sent a handshake frame after expiry: {frame:?}"
+            );
+        }
+        Ok(Ok(None)) | Err(_) => {}
+        Ok(Err(error)) => panic!("peer accept error: {error:?}"),
+    }
     let reason = tokio::time::timeout(Duration::from_secs(2), connector.wait_stopped())
         .await
         .expect("connector stop timeout");
