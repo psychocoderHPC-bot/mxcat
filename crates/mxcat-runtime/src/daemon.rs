@@ -2861,8 +2861,7 @@ mod tests {
 
         let error = registry
             .insert_job(&minimal_connect("late"), 8, BTreeMap::new())
-            .err()
-            .expect("closed registry must reject inserts");
+            .expect_err("closed registry must reject inserts");
         assert_eq!(error.code, "DAEMON_FAILURE");
         let spec = LocalJobSpec::Listen(minimal_local_listen("late-local"));
         let error = registry
@@ -2873,8 +2872,7 @@ mod tests {
                 BTreeMap::new(),
                 LocalJobStatus::new(mxcat_core::SignalingMode::Direct),
             )
-            .err()
-            .expect("closed registry must reject local inserts");
+            .expect_err("closed registry must reject local inserts");
         assert_eq!(error.code, "DAEMON_FAILURE");
         assert!(registry.is_empty());
     }
