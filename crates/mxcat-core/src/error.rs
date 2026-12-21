@@ -218,7 +218,7 @@ impl ErrorCode {
                 retryable: false,
             },
             Self::AuthUnsupported => RecoveryAction {
-                action: "Use the supported `device-v1` method; reserved TOTP options do not work in v1.",
+                action: "Rebuild mxcat with the `totp-v1` Cargo feature for TOTP, or use Matrix signaling; local signaling only supports `local-mtls-v1` and never weakens required TOTP.",
                 retryable: false,
             },
             Self::LocalPolicyUnsupported => RecoveryAction {
