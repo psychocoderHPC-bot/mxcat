@@ -100,6 +100,23 @@ if ! grep -q 'invalid CLK_TCK value' "$work/clk-invalid.out"; then
     exit 1
 fi
 
+for oversized in 1000001 18446744073709551616; do
+    if env -u MXCAT_BENCH_CLK_TCK PATH="$work/bin:$PATH" TMPDIR="$work/tmp" \
+        MXCAT_BENCH_CLK_TCK="$oversized" bash "$bench_script" --dry-run \
+        >"$work/clk-oversized.out" 2>&1; then
+        printf 'bench-loopback selftest: oversized MXCAT_BENCH_CLK_TCK %s was accepted\n' \
+            "$oversized" >&2
+        cat "$work/clk-oversized.out" >&2
+        exit 1
+    fi
+    if ! grep -q 'exceeds supported maximum' "$work/clk-oversized.out"; then
+        printf 'bench-loopback selftest: oversized CLK_TCK %s lacked diagnostic\n' \
+            "$oversized" >&2
+        cat "$work/clk-oversized.out" >&2
+        exit 1
+    fi
+done
+
 run_bench "$work/run1.out" &
 pid1=$!
 run_bench "$work/run2.out" &

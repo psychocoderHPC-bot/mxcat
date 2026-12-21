@@ -195,7 +195,11 @@ def analyze_ci(ci_path: Path) -> tuple[list[str], list[str]]:
             continue
         base_indent = len(match.group("indent"))
         value = match.group("value").strip()
-        if value and value not in ("|", ">", "|-", ">-"):
+        if value.startswith(("|", ">")):
+            unresolved.add(value)
+            index += 1
+            continue
+        if value:
             parsed = parse_inline_values(value)
             if parsed is None:
                 unresolved.add(value)

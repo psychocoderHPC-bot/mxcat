@@ -134,6 +134,20 @@ jobs:
         unresolved_contains="<missing>",
     )
 
+    for indicator in ("|", ">", "|-", ">-"):
+        expect_fail(
+            f"unsupported targets block scalar {indicator} fails closed",
+            f"""\
+jobs:
+  check:
+    steps:
+      - with:
+          targets: {indicator}
+            aarch64-linux-android
+""",
+            unresolved_contains=indicator,
+        )
+
     expect_fail(
         "empty target set fails closed",
         """\
