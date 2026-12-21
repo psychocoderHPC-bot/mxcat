@@ -1125,6 +1125,67 @@ async fn peeked_byte_waits_for_credit_without_losing_eof_or_order() {
     assert!(result.is_ok(), "forwarder failed: {result:?}");
 }
 
+#[tokio::test]
+async fn short_first_read_byte_is_delivered_once_after_credit_and_fin_order() {
+    let config = StreamConfig {
+        initial_receive_window: 1,
+        ..StreamConfig::default()
+    };
+    let (mut fwd, client_io) = spawn_single_with_duplex(config, 1, 8).await;
+    let writer = tokio::spawn(async move {
+        let (_client_read, mut client_write) = tokio::io::split(client_io);
+        client_write
+            .write_all(&[0x00, 0x81])
+            .await
+            .expect("write request");
+        client_write
+            .shutdown()
+            .await
+            .expect("shutdown client write half");
+    });
+
+    assert_eq!(
+        recv_frame(&mut fwd.peer_rx).await,
+        Frame::Data(vec![0x00]),
+        "first truncated byte must be forwarded"
+    );
+    expect_no_frame(&mut fwd.peer_rx, Duration::from_millis(150)).await;
+
+    fwd.peer_tx
+        .send(Frame::WindowUpdate { increment: 1 })
+        .await
+        .expect("send window update");
+    let mut received = Vec::new();
+    let mut saw_fin = false;
+    while !saw_fin {
+        match recv_frame(&mut fwd.peer_rx).await {
+            Frame::Data(data) => {
+                assert!(!data.is_empty());
+                assert!(received.len() + data.len() <= 2);
+                received.extend_from_slice(&data);
+            }
+            Frame::Fin => saw_fin = true,
+            other => panic!("unexpected frame after window update: {other:?}"),
+        }
+    }
+    assert_eq!(
+        received,
+        vec![0x81],
+        "peeked byte must follow the first byte"
+    );
+
+    finish_fin_handshake(&mut fwd).await;
+    let result = tokio::time::timeout(Duration::from_secs(2), fwd.handle)
+        .await
+        .expect("forwarder timed out")
+        .expect("forwarder task panicked");
+    assert!(result.is_ok(), "forwarder failed: {result:?}");
+    tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .expect("writer timed out")
+        .expect("writer task panicked");
+}
+
 async fn wait_queued_frames(rx: &mpsc::Receiver<Frame>, expected: usize, what: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {

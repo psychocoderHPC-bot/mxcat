@@ -187,6 +187,87 @@ pub struct MdnsCandidate {
     pub endpoint: SocketAddr,
 }
 
+const MAX_DNS_LABEL_BYTES: usize = 63;
+const MAX_DNS_NAME_BYTES: usize = 255;
+
+/// Extract the single unescaped instance label from a fullname for
+/// [`SERVICE_TYPE`]. Names with no instance label, a missing label separator
+/// or additional labels before the service type are rejected.
+fn parse_instance_fullname(fullname: &str) -> Option<String> {
+    let label = fullname.strip_suffix(SERVICE_TYPE)?.strip_suffix('.')?;
+    if label.is_empty() || label.contains('.') {
+        return None;
+    }
+    let unescaped = mdns_sd::instance_name_unescaped(fullname);
+    if unescaped.is_empty() || unescaped.len() > MAX_DNS_LABEL_BYTES || unescaped.contains('.') {
+        return None;
+    }
+    Some(unescaped)
+}
+
+fn valid_host_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= MAX_DNS_LABEL_BYTES
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Validate a DNS-SD host name: escaped-dot-aware label splitting, nonempty
+/// LDH labels of at most 63 bytes, total wire length of at most 255 bytes and
+/// a real (unescaped) `local.` suffix.
+fn validate_hostname(hostname: &str) -> bool {
+    if hostname.is_empty() || hostname.len() > MAX_DNS_NAME_BYTES {
+        return false;
+    }
+    let Some(body) = hostname.strip_suffix('.') else {
+        return false;
+    };
+    if body.is_empty() {
+        return false;
+    }
+    let mut labels: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut wire_bytes = 1usize; // root label terminator
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let Some(&next) = chars.peek() else {
+                    return false;
+                };
+                if next != '.' && next != '\\' {
+                    return false;
+                }
+                chars.next();
+                current.push(next);
+            }
+            '.' => {
+                if !valid_host_label(&current) {
+                    return false;
+                }
+                wire_bytes += current.len() + 1;
+                if wire_bytes > MAX_DNS_NAME_BYTES {
+                    return false;
+                }
+                labels.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !valid_host_label(&current) {
+        return false;
+    }
+    wire_bytes += current.len() + 1;
+    if wire_bytes > MAX_DNS_NAME_BYTES {
+        return false;
+    }
+    labels.push(current);
+    labels.len() >= 2 && labels.last().is_some_and(|label| label == "local")
+}
+
 /// Parse a DNS-SD announcement into bounded untrusted endpoint candidates.
 ///
 /// Requires TXT `v=1`, a nonzero service port, and at least one private or
@@ -196,17 +277,11 @@ pub fn parse_candidates(announcement: &MdnsAnnouncement) -> Result<Vec<MdnsCandi
         return Err(MdnsError::InvalidMetadata);
     }
     let port = Port::new(announcement.port).map_err(|_| MdnsError::InvalidMetadata)?;
-    if announcement.fullname.is_empty()
-        || !announcement.fullname.ends_with(SERVICE_TYPE)
-        || announcement.hostname.is_empty()
-        || !announcement.hostname.ends_with(".local.")
-    {
+    if announcement.hostname.is_empty() || !announcement.hostname.ends_with(".local.") {
         return Err(MdnsError::InvalidMetadata);
     }
-    let instance_label = mdns_sd::instance_name_unescaped(&announcement.fullname);
-    if instance_label.is_empty() || instance_label.len() > 63 || instance_label.contains('.') {
-        return Err(MdnsError::InvalidMetadata);
-    }
+    let instance_label =
+        parse_instance_fullname(&announcement.fullname).ok_or(MdnsError::InvalidMetadata)?;
     let mut addresses = announcement
         .addresses
         .iter()
@@ -656,10 +731,9 @@ pub fn build_service_info(
 ) -> Result<ServiceInfo, MdnsError> {
     if interface.is_empty()
         || instance_label.is_empty()
-        || instance_label.len() > 63
+        || instance_label.len() > MAX_DNS_LABEL_BYTES
         || instance_label.contains('.')
-        || hostname.is_empty()
-        || !hostname.ends_with(".local.")
+        || !validate_hostname(hostname)
     {
         return Err(MdnsError::InvalidMetadata);
     }
@@ -687,6 +761,7 @@ pub struct MdnsAdvertiser {
     interface: String,
     interface_ipv4: Ipv4Addr,
     service_port: Port,
+    require_membership: bool,
     shutdown_done: bool,
 }
 
@@ -793,6 +868,7 @@ impl MdnsAdvertiser {
             interface: interface.to_owned(),
             interface_ipv4,
             service_port,
+            require_membership,
             shutdown_done: false,
         })
     }
@@ -850,6 +926,7 @@ impl MdnsAdvertiser {
             interface: interface.to_owned(),
             interface_ipv4,
             service_port,
+            require_membership,
             shutdown_done: false,
         })
     }
@@ -885,7 +962,12 @@ impl MdnsAdvertiser {
             .daemon
             .as_ref()
             .ok_or(MdnsError::Unavailable("advertiser shut down"))?;
-        daemon_status(daemon.daemon(), &self.interface, self.interface_ipv4, true)
+        daemon_status(
+            daemon.daemon(),
+            &self.interface,
+            self.interface_ipv4,
+            self.require_membership,
+        )
     }
 
     fn shutdown_internal(&mut self) {
@@ -1115,9 +1197,11 @@ pub async fn discover_mdns_scoped_cancellable(
         }
     }
     // Stop accepting new announcements, then drain admitted candidates while
-    // bounded permits are available. Cancellation stops promptly without
-    // waiting for daemon acknowledgement; the drain itself is time-bounded.
-    let drain_outcome = {
+    // bounded permits are available. Each probe owns its independent TLS
+    // handshake timeout, so queued probes are not clipped by one shared drain
+    // timeout. Cancellation aborts probing promptly and stops the browser
+    // without waiting for daemon acknowledgement.
+    let drain_cancelled = {
         let drain = async {
             loop {
                 spawn_pending_probes(
@@ -1138,34 +1222,22 @@ pub async fn discover_mdns_scoped_cancellable(
         tokio::pin!(drain);
         tokio::select! {
             biased;
-            () = cancel.cancelled() => 1u8,
-            result = tokio::time::timeout(crate::tls::TLS_HANDSHAKE_TIMEOUT, &mut drain) => {
-                if result.is_ok() { 0u8 } else { 2u8 }
-            }
+            () = cancel.cancelled() => true,
+            () = &mut drain => false,
         }
     };
-    match drain_outcome {
-        0 => {
-            if !browser.shutdown_internal(cancel).await {
-                return Err(MdnsError::Cancelled);
-            }
-            select_single_trusted(matches)
-        }
-        1 => {
-            probes.abort_all();
-            while probes.join_next().await.is_some() {}
-            browser.shutdown_prompt();
-            Err(MdnsError::Cancelled)
-        }
-        _ => {
-            probes.abort_all();
-            while probes.join_next().await.is_some() {}
-            if !browser.shutdown_internal(cancel).await {
-                return Err(MdnsError::Cancelled);
-            }
-            select_single_trusted(matches)
-        }
+    if drain_cancelled {
+        probes.abort_all();
+        while probes.join_next().await.is_some() {}
+        browser.shutdown_prompt();
+        return Err(MdnsError::Cancelled);
     }
+    // Race cancellation against the final daemon shutdown acknowledgement so
+    // a token fired at the end of discovery still returns promptly.
+    if !browser.shutdown_internal(cancel).await {
+        return Err(MdnsError::Cancelled);
+    }
+    select_single_trusted(matches)
 }
 
 fn spawn_pending_probes(
@@ -1368,5 +1440,72 @@ mod tests {
         let narrow = MdnsIpv4Subnet::new(Ipv4Addr::new(10, 77, 1, 0), 30).unwrap();
         assert!(narrow.contains(Ipv4Addr::new(10, 77, 1, 1)));
         assert!(!narrow.contains(Ipv4Addr::new(10, 77, 1, 4)));
+    }
+
+    fn fixture_announcement(fullname: &str) -> MdnsAnnouncement {
+        MdnsAnnouncement {
+            fullname: fullname.to_owned(),
+            hostname: "host.local.".to_owned(),
+            port: 19000,
+            txt_version: Some(TXT_VERSION_VALUE.to_owned()),
+            addresses: vec![Ipv4Addr::new(10, 77, 0, 1)],
+        }
+    }
+
+    #[test]
+    fn fullname_requires_single_instance_label() {
+        let valid = fixture_announcement("mxcat-a._mxcat._tcp.local.");
+        assert!(parse_candidates(&valid).is_ok());
+
+        let overlong = format!("{}._mxcat._tcp.local.", "a".repeat(64));
+        for fullname in [
+            "_mxcat._tcp.local.",
+            "a.b._mxcat._tcp.local.",
+            "a_mxcat._tcp.local.",
+            "._mxcat._tcp.local.",
+            r"a\.b._mxcat._tcp.local.",
+            overlong.as_str(),
+        ] {
+            assert_eq!(
+                parse_candidates(&fixture_announcement(fullname)),
+                Err(MdnsError::InvalidMetadata),
+                "{fullname}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_service_info_validates_dns_sd_hostname() {
+        let port = Port::new(19000).unwrap();
+        let ip = Ipv4Addr::new(10, 77, 0, 1);
+        assert!(build_service_info("eth0", ip, port, "label", "host.local.").is_ok());
+
+        let long_label = format!("{}.local.", "a".repeat(64));
+        let long_total = format!(
+            "{}.{}.{}.{}.local.",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        );
+        for hostname in [
+            ".local.",
+            "bad..local.",
+            "host.example",
+            r"host\.local.",
+            r"host\q.local.",
+            "bad host.local.",
+            "bad_host.local.",
+            "host-.local.",
+            "-host.local.",
+            long_label.as_str(),
+            long_total.as_str(),
+        ] {
+            assert_eq!(
+                build_service_info("eth0", ip, port, "label", hostname).err(),
+                Some(MdnsError::InvalidMetadata),
+                "{hostname}"
+            );
+        }
     }
 }

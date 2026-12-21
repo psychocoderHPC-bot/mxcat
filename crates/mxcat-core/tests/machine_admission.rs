@@ -2122,6 +2122,190 @@ fn rejected_grant_due_to_control_plane_gate_invalidates_capability() {
 }
 
 #[test]
+fn duplicate_grant_on_active_admission_preserves_live_capability() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, _) = reserve_session(
+        &mut machine,
+        tick(100),
+        &service,
+        generation,
+        request(1),
+        peer_a.clone(),
+    );
+    let begin = start_authorization(
+        &mut machine,
+        tick(100),
+        &session_id,
+        generation,
+        peer_a.clone(),
+    );
+    let context = context_from_begin(&begin);
+    let decision = AuthorizerDecision::from_admission(authorizer.begin(context.clone()));
+    let stored = match &decision {
+        AuthorizerDecision::Granted(capability) => capability.clone(),
+        _ => panic!("expected immediate grant"),
+    };
+    let ready = decide(
+        &mut machine,
+        tick(100),
+        &session_id,
+        generation,
+        None,
+        decision.clone(),
+    );
+    assert!(ready_before_streams(&ready));
+    assert!(stored.is_live());
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Active)
+    );
+
+    let duplicate = decide(
+        &mut machine,
+        tick(110),
+        &session_id,
+        generation,
+        None,
+        decision,
+    );
+    assert!(duplicate.is_empty());
+    assert!(stored.is_live());
+    let admission = machine.admission(&session_id).expect("admission");
+    assert!(admission.is_authorized());
+    assert_eq!(admission.lease_state(), Some(LeaseState::Active));
+    assert!(stored.permit_stream(&session_id, generation).is_ok());
+    let opened = stream_open(&mut machine, tick(111), &session_id, generation, 1, 1024);
+    assert!(matches!(
+        opened.as_slice(),
+        [Effect::AcceptStream { stream_id: 1, .. }]
+    ));
+
+    let mut duplicate_authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let orphan_decision = AuthorizerDecision::from_admission(duplicate_authorizer.begin(context));
+    let orphan = match &orphan_decision {
+        AuthorizerDecision::Granted(capability) => capability.clone(),
+        _ => panic!("expected orphan grant"),
+    };
+    assert!(orphan.is_live());
+    let orphaned = decide(
+        &mut machine,
+        tick(112),
+        &session_id,
+        generation,
+        None,
+        orphan_decision,
+    );
+    assert!(orphaned.is_empty());
+    assert!(!orphan.is_live());
+    assert!(stored.is_live());
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Active)
+    );
+    assert!(
+        machine
+            .admission(&session_id)
+            .expect("admission")
+            .is_authorized()
+    );
+}
+
+#[test]
+fn stream_close_and_failure_require_live_authorization() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen_multi("svc", 2));
+    let peer_a = peer("HOME");
+    let peer_b = peer("WORK");
+    let mut authorizer = authorizer_for(&[peer_a.clone(), peer_b.clone()]);
+    let (close_session, _) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        tick(100),
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+    let (failure_session, _) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        tick(100),
+        &service,
+        generation,
+        request(2),
+        peer_b,
+    );
+    for session_id in [&close_session, &failure_session] {
+        let opened = stream_open(&mut machine, tick(101), session_id, generation, 1, 1024);
+        assert!(matches!(
+            opened.as_slice(),
+            [Effect::AcceptStream { stream_id: 1, .. }]
+        ));
+    }
+
+    machine
+        .admission(&close_session)
+        .expect("admission")
+        .authorized_session()
+        .expect("live capability")
+        .invalidate();
+    let closed = machine.step(
+        tick(120),
+        Input::Event(Event::StreamClose {
+            session_id: close_session.clone(),
+            generation,
+            stream_id: 1,
+        }),
+    );
+    assert_eq!(count_release(&closed), 1);
+    assert!(closed.iter().any(|effect| matches!(
+        effect,
+        Effect::CloseSession {
+            session_id,
+            reason: CloseReason::AuthorizationDenied,
+            ..
+        } if *session_id == close_session
+    )));
+    assert_eq!(
+        machine.closed_reason(&close_session),
+        Some(CloseReason::AuthorizationDenied)
+    );
+
+    machine
+        .admission(&failure_session)
+        .expect("admission")
+        .authorized_session()
+        .expect("live capability")
+        .invalidate();
+    let failed = machine.step(
+        tick(121),
+        Input::Event(Event::StreamFailure {
+            session_id: failure_session.clone(),
+            generation,
+            stream_id: 1,
+        }),
+    );
+    assert_eq!(count_release(&failed), 1);
+    assert!(failed.iter().any(|effect| matches!(
+        effect,
+        Effect::CloseSession {
+            session_id,
+            reason: CloseReason::AuthorizationDenied,
+            ..
+        } if *session_id == failure_session
+    )));
+    assert_eq!(
+        machine.closed_reason(&failure_session),
+        Some(CloseReason::AuthorizationDenied)
+    );
+}
+
+#[test]
 fn expired_duplicate_reservation_is_closed_and_not_regranted() {
     let mut machine = SessionMachine::new();
     let service = name("svc");
@@ -2311,5 +2495,211 @@ fn late_pending_decision_does_not_extend_authorization_deadline() {
     assert_eq!(
         machine.closed_reason(&session_id),
         Some(CloseReason::AuthorizationTimeout)
+    );
+}
+
+#[test]
+fn duplicate_grant_completion_preserves_active_session_capability() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, ready) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        tick(100),
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+    assert!(ready_before_streams(&ready));
+    let capability = machine
+        .admission(&session_id)
+        .expect("active admission")
+        .authorized_session()
+        .expect("active capability")
+        .clone();
+    assert!(capability.is_live());
+
+    let duplicate = decide(
+        &mut machine,
+        tick(101),
+        &session_id,
+        generation,
+        None,
+        AuthorizerDecision::Granted(capability.clone()),
+    );
+    assert!(duplicate.is_empty());
+    assert!(capability.is_live());
+    let stale_tag = decide(
+        &mut machine,
+        tick(102),
+        &session_id,
+        gen_id(generation.get() + 1),
+        None,
+        AuthorizerDecision::Granted(capability.clone()),
+    );
+    assert!(stale_tag.is_empty());
+    assert!(capability.is_live());
+    let admission = machine.admission(&session_id).expect("active admission");
+    assert!(admission.is_authorized());
+    assert_eq!(admission.state(), AdmissionState::Active);
+    assert!(admission.authorized_session().is_some());
+}
+
+fn mint_authorizing_capability(
+    machine: &mut SessionMachine,
+    authorizer: &mut DeviceV1Authorizer,
+    now: Tick,
+    service: &ServiceName,
+    generation: Generation,
+    request_id: RequestId,
+    peer: VerifiedPeer,
+) -> (SessionId, mxcat_core::AuthorizedSession) {
+    let (session_id, _) =
+        reserve_session(machine, now, service, generation, request_id, peer.clone());
+    let begin = start_authorization(machine, now, &session_id, generation, peer);
+    let capability = match authorizer.begin(context_from_begin(&begin)) {
+        Admission::Granted(capability) => capability,
+        other => panic!("expected immediate grant, got {other:?}"),
+    };
+    assert!(capability.is_live());
+    (session_id, capability)
+}
+
+#[test]
+fn late_grant_after_close_invalidates_capability() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, capability) = mint_authorizing_capability(
+        &mut machine,
+        &mut authorizer,
+        tick(100),
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+    assert_eq!(authorizer.live_session_count(), 1);
+
+    let closed = machine.step(
+        tick(110),
+        Input::Event(Event::ExplicitClose {
+            session_id: session_id.clone(),
+            generation,
+        }),
+    );
+    assert!(closed.iter().any(|effect| matches!(
+        effect,
+        Effect::CancelAuthorization { session_id: id, .. } if *id == session_id
+    )));
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Closed)
+    );
+    assert!(capability.is_live());
+
+    let late = decide(
+        &mut machine,
+        tick(120),
+        &session_id,
+        generation,
+        None,
+        AuthorizerDecision::Granted(capability.clone()),
+    );
+    assert!(late.is_empty());
+    assert!(!capability.is_live());
+    assert_eq!(authorizer.live_session_count(), 0);
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Closed)
+    );
+}
+
+#[test]
+fn late_grant_after_authorization_timeout_invalidates_capability() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, capability) = mint_authorizing_capability(
+        &mut machine,
+        &mut authorizer,
+        tick(100),
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+    assert_eq!(authorizer.live_session_count(), 1);
+
+    let expired = machine.step(tick(30_100), Input::Timer(TimerTick::Tick));
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Closed)
+    );
+    assert_eq!(
+        machine.closed_reason(&session_id),
+        Some(CloseReason::AuthorizationTimeout)
+    );
+    assert!(
+        expired
+            .iter()
+            .any(|effect| matches!(effect, Effect::ReleaseSlot { .. }))
+    );
+    assert!(capability.is_live());
+
+    let late = decide(
+        &mut machine,
+        tick(30_200),
+        &session_id,
+        generation,
+        None,
+        AuthorizerDecision::Granted(capability.clone()),
+    );
+    assert!(late.is_empty());
+    assert!(!capability.is_live());
+    assert_eq!(authorizer.live_session_count(), 0);
+}
+
+#[test]
+fn stale_generation_grant_rejected_and_invalidated() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, capability) = mint_authorizing_capability(
+        &mut machine,
+        &mut authorizer,
+        tick(100),
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+    assert_eq!(authorizer.live_session_count(), 1);
+
+    let stale_generation = gen_id(generation.get() + 1);
+    let rejected = decide(
+        &mut machine,
+        tick(110),
+        &session_id,
+        stale_generation,
+        None,
+        AuthorizerDecision::Granted(capability.clone()),
+    );
+    assert!(rejected.is_empty());
+    assert!(!capability.is_live());
+    assert_eq!(authorizer.live_session_count(), 0);
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Authorizing)
     );
 }

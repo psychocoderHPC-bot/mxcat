@@ -538,6 +538,8 @@ impl CredentialLock {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.waiters() > 0 {
                 return true;
             }
@@ -914,7 +916,23 @@ impl EngineInner {
         if let Ok(guard) = self.actor_tx.lock()
             && let Some(tx) = guard.as_ref()
         {
-            let _ = tx.try_send(actor::ActorMsg::ApprovalPersistenceFailed { detail });
+            let message = actor::ActorMsg::ApprovalPersistenceFailed { detail };
+            match tx.try_send(message) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(message)) => {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let tx = tx.clone();
+                        handle.spawn(async move {
+                            let _ = tx.send(message).await;
+                        });
+                    } else {
+                        tracing::error!(
+                            "actor queue full and no runtime available; approval failure admission stop dropped"
+                        );
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
         }
     }
 
@@ -1688,9 +1706,9 @@ impl EngineHandler for RuntimeEngine {
             } else {
                 None
             };
-            let (approvals, approvals_changed, credentials, snapshot) = {
+            let (approvals, approvals_changed, credentials, snapshot, operation) = {
                 let _credential = self.inner.credential_lock.lock().await;
-                let _operation = self
+                let operation = self
                     .inner
                     .approval_gate
                     .lock()
@@ -1746,14 +1764,9 @@ impl EngineHandler for RuntimeEngine {
                     auth.approvals != approvals_before,
                     credentials,
                     snapshot,
+                    operation,
                 )
             };
-            let _operation = self
-                .inner
-                .approval_gate
-                .lock()
-                .await
-                .map_err(|err| err.to_ipc_error())?;
             if approvals_changed
                 && let Err(error) = approval::persist_approvals(
                     &self.inner.approval_gate,
@@ -1761,7 +1774,7 @@ impl EngineHandler for RuntimeEngine {
                     &approvals,
                 )
             {
-                drop(_operation);
+                drop(operation);
                 return Err(error.to_ipc_error());
             }
             if let Err(error) = approval::sync_approvals(
@@ -1772,9 +1785,10 @@ impl EngineHandler for RuntimeEngine {
             )
             .await
             {
+                drop(operation);
                 return Err(error.to_ipc_error());
             }
-            drop(_operation);
+            drop(operation);
             if let Some(credentials) = credentials {
                 let _restore = self.inner.session_restore_lock.lock().await;
                 {
@@ -1821,10 +1835,13 @@ impl EngineHandler for RuntimeEngine {
                             )
                             .await
                         {
-                            tracing::debug!(
-                                %persist_error,
-                                "failed to persist rotated restore credentials"
-                            );
+                            if let Some(store_ref) = store.as_deref() {
+                                let _ = self
+                                    .inner
+                                    .clear_session_if_unchanged(store_ref, &snapshot)
+                                    .await;
+                            }
+                            return Err(persist_error.to_ipc_error());
                         }
                         tracing::debug!(%error, "stored Matrix session not attached during restore");
                         RestoreOutcome::empty()
@@ -2124,3 +2141,23 @@ impl EngineHandler for RuntimeEngine {
 // Keep pin import used by aliases in generated documentation.
 #[allow(dead_code)]
 type _EngineBoxedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn credential_lock_wait_until_waiting_reports_queued_waiter() {
+        let lock = Arc::new(CredentialLock::new());
+        let guard = lock.lock().await;
+        let waiter_lock = Arc::clone(&lock);
+        let waiter = tokio::spawn(async move {
+            let _guard = waiter_lock.lock().await;
+        });
+        assert!(lock.wait_until_waiting(Duration::from_secs(1)).await);
+        assert_eq!(lock.waiters(), 1);
+        drop(guard);
+        waiter.await.expect("waiter join");
+        assert_eq!(lock.waiters(), 0);
+    }
+}

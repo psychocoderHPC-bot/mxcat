@@ -40,15 +40,23 @@ use thiserror::Error;
 
 /// Minimum PBKDF2 iteration count accepted by the production constructor.
 pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
+/// Maximum PBKDF2 iteration count accepted from providers and stored
+/// envelopes. Bounds attacker-controlled header fields so a corrupt envelope
+/// cannot trigger unbounded key-derivation CPU work before MAC verification.
+pub const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 16;
 const TAG_LEN: usize = 32;
+const HEADER_LEN: usize = 4 + 1 + 4 + SALT_LEN + NONCE_LEN;
 const MAGIC: &[u8; 4] = b"MXC1";
 const ENVELOPE_VERSION: u8 = 1;
 const ENTRY_SUFFIX: &str = ".enc";
 /// Maximum entry name length so `"{name}.enc"` stays within the 128-byte
 /// target filename limit enforced by the atomic replacement helper.
 const MAX_ENTRY_NAME_BYTES: usize = 128 - ENTRY_SUFFIX.len();
+/// Maximum plaintext size accepted for a single encrypted store entry.
+pub const MAX_STORE_VALUE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ENVELOPE_BYTES: usize = HEADER_LEN + MAX_STORE_VALUE_BYTES + TAG_LEN;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Storage errors. Messages never include secret material.
@@ -72,7 +80,7 @@ pub enum StoreError {
     Corrupt,
     #[error("passphrase must not be empty")]
     EmptyPassphrase,
-    #[error("PBKDF2 iteration count is too low")]
+    #[error("PBKDF2 iteration count is out of range")]
     InvalidIterations,
     #[error("randomness source failed")]
     Randomness,
@@ -143,8 +151,39 @@ impl fmt::Debug for SecretString {
 /// a per-entry salt. Fail-closed implementations return an error when no
 /// protected key material is available.
 pub trait KeyProvider: Send + Sync {
-    /// Derive encryption and authentication key material.
+    /// Derive encryption and authentication key material using the provider's
+    /// current defaults.
     fn derive_keys(&self, salt: &[u8], out: &mut [u8; 64]) -> Result<(), StoreError>;
+
+    /// PBKDF2 iteration count to record in newly written envelopes.
+    ///
+    /// Providers whose derivation is not parameterized by an iteration count
+    /// return `None`; such envelopes record the legacy `0` marker.
+    fn kdf_iterations(&self) -> Option<u32> {
+        None
+    }
+
+    /// Derive keys for an envelope carrying an optional stored iteration count.
+    ///
+    /// `None` denotes a legacy envelope written before iteration counts were
+    /// recorded and derives with the provider's current defaults. Providers
+    /// that support multiple recorded counts override this method and use the
+    /// stored value so changing their configured cost does not orphan existing
+    /// envelopes.
+    fn derive_keys_with_iterations(
+        &self,
+        salt: &[u8],
+        iterations: Option<u32>,
+        out: &mut [u8; 64],
+    ) -> Result<(), StoreError> {
+        if let Some(iterations) = iterations
+            && let Some(current) = self.kdf_iterations()
+            && current != iterations
+        {
+            return Err(StoreError::InvalidIterations);
+        }
+        self.derive_keys(salt, out)
+    }
 }
 
 /// Passphrase-backed key provider using PBKDF2-HMAC-SHA256.
@@ -162,13 +201,14 @@ impl PassphraseKeyProvider {
     /// Creates a provider with an explicit iteration count.
     ///
     /// Counts below [`MIN_PBKDF2_ITERATIONS`] are only intended for
-    /// deterministic tests and are rejected by [`Self::new`].
+    /// deterministic tests and are rejected by [`Self::new`]. Counts above
+    /// [`MAX_PBKDF2_ITERATIONS`] are always rejected.
     #[doc(hidden)]
     pub fn with_iterations(passphrase: &str, iterations: u32) -> Result<Self, StoreError> {
         if passphrase.is_empty() {
             return Err(StoreError::EmptyPassphrase);
         }
-        if iterations == 0 {
+        if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
             return Err(StoreError::InvalidIterations);
         }
         Ok(Self {
@@ -180,10 +220,30 @@ impl PassphraseKeyProvider {
 
 impl KeyProvider for PassphraseKeyProvider {
     fn derive_keys(&self, salt: &[u8], out: &mut [u8; 64]) -> Result<(), StoreError> {
+        self.derive_keys_with_iterations(salt, Some(self.iterations), out)
+    }
+
+    fn kdf_iterations(&self) -> Option<u32> {
+        Some(self.iterations)
+    }
+
+    fn derive_keys_with_iterations(
+        &self,
+        salt: &[u8],
+        iterations: Option<u32>,
+        out: &mut [u8; 64],
+    ) -> Result<(), StoreError> {
         if salt.len() != SALT_LEN {
             return Err(StoreError::Corrupt);
         }
-        pbkdf2_hmac_sha256(self.passphrase.expose(), salt, self.iterations, out);
+        let iterations = match iterations {
+            Some(0) | None => self.iterations,
+            Some(count) => count,
+        };
+        if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
+            return Err(StoreError::InvalidIterations);
+        }
+        pbkdf2_hmac_sha256(self.passphrase.expose(), salt, iterations, out);
         Ok(())
     }
 }
@@ -278,6 +338,9 @@ fn encrypt_envelope(
     key_provider: &dyn KeyProvider,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, StoreError> {
+    if plaintext.len() > MAX_STORE_VALUE_BYTES {
+        return Err(StoreError::Corrupt);
+    }
     let mut salt = [0u8; SALT_LEN];
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut salt).map_err(|_| StoreError::Randomness)?;
@@ -286,43 +349,48 @@ fn encrypt_envelope(
     key_provider.derive_keys(&salt, &mut keys)?;
     let mut ciphertext = plaintext.to_vec();
     keystream_xor(&keys[32..], &nonce, &mut ciphertext);
-    let mut envelope =
-        Vec::with_capacity(4 + 1 + 4 + SALT_LEN + NONCE_LEN + ciphertext.len() + TAG_LEN);
+    let mut envelope = Vec::with_capacity(HEADER_LEN + ciphertext.len() + TAG_LEN);
     envelope.extend_from_slice(MAGIC);
     envelope.push(ENVELOPE_VERSION);
-    let iterations = key_provider_iterations_hint();
-    // The iteration count is carried only for diagnostics; key derivation is
-    // controlled by the provider. Keep the field stable and bounded.
+    let iterations = key_provider.kdf_iterations().unwrap_or(0);
     envelope.extend_from_slice(&iterations.to_be_bytes());
     envelope.extend_from_slice(&salt);
     envelope.extend_from_slice(&nonce);
     envelope.extend_from_slice(&ciphertext);
+    // The tag covers the complete header (including the iteration field), the
+    // salt, the nonce and the ciphertext.
     let tag = hmac_sha256(&keys[..32], &envelope);
     envelope.extend_from_slice(&tag);
     Ok(envelope)
-}
-
-fn key_provider_iterations_hint() -> u32 {
-    0
 }
 
 fn decrypt_envelope(
     key_provider: &dyn KeyProvider,
     envelope: &[u8],
 ) -> Result<Vec<u8>, StoreError> {
-    let header_len = 4 + 1 + 4 + SALT_LEN + NONCE_LEN;
-    if envelope.len() < header_len + TAG_LEN {
+    if envelope.len() > MAX_ENVELOPE_BYTES || envelope.len() < HEADER_LEN + TAG_LEN {
         return Err(StoreError::Corrupt);
     }
+    let header_len = HEADER_LEN;
     if &envelope[..4] != MAGIC || envelope[4] != ENVELOPE_VERSION {
         return Err(StoreError::Corrupt);
     }
+    let recorded_iterations =
+        u32::from_be_bytes([envelope[5], envelope[6], envelope[7], envelope[8]]);
+    // Reject unbounded attacker-controlled iteration fields before any key
+    // derivation work; the MAC cannot be checked until keys are derived.
+    if recorded_iterations > MAX_PBKDF2_ITERATIONS {
+        return Err(StoreError::InvalidIterations);
+    }
+    // `0` is the legacy marker for envelopes written before the iteration
+    // count was recorded. Such envelopes derive with the provider defaults.
+    let iterations = (recorded_iterations != 0).then_some(recorded_iterations);
     let salt = &envelope[9..9 + SALT_LEN];
     let nonce = &envelope[9 + SALT_LEN..header_len];
     let (body, tag) = envelope.split_at(envelope.len() - TAG_LEN);
     let ciphertext = &body[header_len..];
     let mut keys = [0u8; 64];
-    key_provider.derive_keys(salt, &mut keys)?;
+    key_provider.derive_keys_with_iterations(salt, iterations, &mut keys)?;
     let expected_tag = hmac_sha256(&keys[..32], body);
     if !constant_time_eq(&expected_tag, tag) {
         return Err(StoreError::Corrupt);
@@ -391,21 +459,69 @@ impl<K: KeyProvider + fmt::Debug> fmt::Debug for EncryptedFileStore<K> {
 impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
     fn load(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let path = self.entry_path(name)?;
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        validate_private_file(&path, &meta)?;
-        let mut file = match File::open(&path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        let mut envelope = Vec::new();
-        file.read_to_end(&mut envelope)?;
-        let plaintext = decrypt_envelope(&self.key_provider, &envelope)?;
-        Ok(Some(plaintext))
+        #[cfg(unix)]
+        {
+            use nix::errno::Errno;
+            use nix::fcntl::{OFlag, openat};
+            use nix::sys::stat::Mode;
+
+            let Some(root_file) = open_private_root_dir(&self.root)? else {
+                return Ok(None);
+            };
+            let entry_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(StoreError::InvalidName)?;
+            let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+            let fd = match openat(&root_file, entry_name, flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::ENOENT) => return Ok(None),
+                Err(Errno::ELOOP) => return Err(StoreError::Symlink),
+                Err(errno) => return Err(StoreError::Io(errno.to_string())),
+            };
+            let file = File::from(fd);
+            let meta = file.metadata()?;
+            validate_private_file(&path, &meta)?;
+            if meta.len() > MAX_ENVELOPE_BYTES as u64 {
+                return Err(StoreError::Corrupt);
+            }
+            let mut envelope = Vec::with_capacity(meta.len() as usize);
+            file.take(MAX_ENVELOPE_BYTES as u64 + 1)
+                .read_to_end(&mut envelope)?;
+            if envelope.len() > MAX_ENVELOPE_BYTES {
+                return Err(StoreError::Corrupt);
+            }
+            let plaintext = decrypt_envelope(&self.key_provider, &envelope)?;
+            Ok(Some(plaintext))
+        }
+        #[cfg(not(unix))]
+        {
+            if !validate_non_unix_root(&self.root)? {
+                return Ok(None);
+            }
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            validate_private_file(&path, &meta)?;
+            if meta.len() > MAX_ENVELOPE_BYTES as u64 {
+                return Err(StoreError::Corrupt);
+            }
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            let mut envelope = Vec::with_capacity(meta.len() as usize);
+            file.take(MAX_ENVELOPE_BYTES as u64 + 1)
+                .read_to_end(&mut envelope)?;
+            if envelope.len() > MAX_ENVELOPE_BYTES {
+                return Err(StoreError::Corrupt);
+            }
+            let plaintext = decrypt_envelope(&self.key_provider, &envelope)?;
+            Ok(Some(plaintext))
+        }
     }
 
     fn save(&self, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
@@ -416,37 +532,200 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
             return Err(StoreError::Symlink);
         }
         let envelope = encrypt_envelope(&self.key_provider, bytes)?;
-        match atomic_private_write(&self.root, &path, &envelope) {
-            Ok(()) | Err(StoreError::CommittedAfterSyncFailure(_)) => Ok(()),
-            Err(error) => Err(error),
-        }
+        atomic_private_write(&self.root, &path, &envelope)
     }
 
     fn delete(&self, name: &str) -> Result<(), StoreError> {
         let path = self.entry_path(name)?;
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(StoreError::Symlink);
+        #[cfg(unix)]
+        {
+            use nix::errno::Errno;
+            use nix::fcntl::{OFlag, openat};
+            use nix::sys::stat::Mode;
+            use nix::unistd::{UnlinkatFlags, unlinkat};
+
+            let Some(root_file) = open_private_root_dir(&self.root)? else {
+                return Ok(());
+            };
+            let entry_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(StoreError::InvalidName)?;
+            let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+            let fd = match openat(&root_file, entry_name, flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::ENOENT) => return Ok(()),
+                Err(Errno::ELOOP) => return Err(StoreError::Symlink),
+                Err(errno) => return Err(StoreError::Io(errno.to_string())),
+            };
+            let file = File::from(fd);
+            let meta = file.metadata()?;
+            validate_private_file(&path, &meta)?;
+            use nix::fcntl::{AtFlags, renameat};
+            use nix::sys::stat::fstatat;
+            use std::os::unix::fs::MetadataExt;
+            let named = match fstatat(&root_file, entry_name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::ENOENT) => {
+                    return Err(StoreError::Unavailable(
+                        "store entry disappeared before delete".into(),
+                    ));
                 }
-                fs::remove_file(&path)?;
-                sync_dir(&self.root)?;
-                Ok(())
+                Err(Errno::ELOOP) => return Err(StoreError::Symlink),
+                Err(errno) => return Err(StoreError::Io(errno.to_string())),
+            };
+            if named.st_dev as u64 != meta.dev() || named.st_ino as u64 != meta.ino() {
+                return Err(StoreError::Unavailable(
+                    "store entry changed before delete".into(),
+                ));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err.into()),
+            #[cfg(test)]
+            test_hooks::before_delete_unlink(&path)?;
+            // Atomically isolate the directory entry, then prove the captured
+            // entry is the validated descriptor before unlinking it.
+            let tombstone = unique_temp_name(".delete")?;
+            match renameat(&root_file, entry_name, &root_file, tombstone.as_str()) {
+                Ok(()) => {}
+                Err(Errno::ENOENT) => {
+                    return Err(StoreError::Unavailable(
+                        "store entry disappeared during delete".into(),
+                    ));
+                }
+                Err(errno) => return Err(StoreError::Io(errno.to_string())),
+            }
+            let captured =
+                match fstatat(&root_file, tombstone.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+                    Ok(stat) => stat,
+                    Err(errno) => return Err(StoreError::Io(errno.to_string())),
+                };
+            if captured.st_dev as u64 != meta.dev() || captured.st_ino as u64 != meta.ino() {
+                return Err(StoreError::Unavailable(
+                    "store entry changed during delete".into(),
+                ));
+            }
+            match unlinkat(&root_file, tombstone.as_str(), UnlinkatFlags::NoRemoveDir) {
+                Ok(()) => {}
+                Err(errno) => return Err(StoreError::Io(errno.to_string())),
+            }
+            drop(file);
+            sync_dir_handle(&root_file)?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            if !validate_non_unix_root(&self.root)? {
+                return Ok(());
+            }
+            match fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(StoreError::Symlink);
+                    }
+                    fs::remove_file(&path)?;
+                    sync_dir(&self.root)?;
+                    Ok(())
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err.into()),
+            }
         }
     }
+}
+
+#[cfg(not(unix))]
+fn validate_non_unix_root(root: &Path) -> Result<bool, StoreError> {
+    check_ancestors_no_symlink(root)?;
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            validate_private_directory_meta(&meta)?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Opens the store root by walking each path component with
+/// `O_DIRECTORY|O_NOFOLLOW`, so neither a symlinked root nor a swapped
+/// ancestor can redirect entry operations.
+#[cfg(unix)]
+fn open_private_root_dir(root: &Path) -> Result<Option<File>, StoreError> {
+    use std::path::Component;
+
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, open, openat};
+    use nix::sys::stat::Mode;
+
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let start = if root.is_absolute() {
+        Path::new("/")
+    } else {
+        Path::new(".")
+    };
+    let fd = open(start, flags, Mode::empty()).map_err(|errno| match errno {
+        Errno::ELOOP => StoreError::Symlink,
+        Errno::ENOTDIR => StoreError::Unavailable("store root is not a directory".into()),
+        _ => StoreError::Io(errno.to_string()),
+    })?;
+    let mut current = File::from(fd);
+    for component in root.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(StoreError::Unavailable(
+                    "store root must not contain parent traversal".into(),
+                ));
+            }
+            Component::Normal(name) => {
+                let next = match openat(&current, name, flags, Mode::empty()) {
+                    Ok(fd) => File::from(fd),
+                    Err(Errno::ENOENT) => return Ok(None),
+                    Err(Errno::ELOOP) => return Err(StoreError::Symlink),
+                    Err(Errno::ENOTDIR) => {
+                        use nix::fcntl::AtFlags;
+                        use nix::sys::stat::{SFlag, fstatat};
+                        let is_symlink = fstatat(&current, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+                            .ok()
+                            .is_some_and(|stat| {
+                                SFlag::from_bits_truncate(stat.st_mode).contains(SFlag::S_IFLNK)
+                            });
+                        if is_symlink {
+                            return Err(StoreError::Symlink);
+                        }
+                        return Err(StoreError::Unavailable(
+                            "store ancestor is not a directory".into(),
+                        ));
+                    }
+                    Err(errno) => return Err(StoreError::Io(errno.to_string())),
+                };
+                current = next;
+            }
+            Component::Prefix(_) => {
+                return Err(StoreError::Unavailable(
+                    "store root has an unsupported prefix".into(),
+                ));
+            }
+        }
+    }
+    validate_private_directory_meta(&current.metadata()?)?;
+    Ok(Some(current))
 }
 
 fn current_uid() -> Option<u32> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+        #[cfg(test)]
+        if let Some(uid) = test_hooks::current_uid_override() {
+            return Some(uid);
+        }
+        Some(nix::unistd::geteuid().as_raw())
     }
     #[cfg(not(unix))]
     {
+        #[cfg(test)]
+        if let Some(uid) = test_hooks::current_uid_override() {
+            return Some(uid);
+        }
         None
     }
 }
@@ -589,6 +868,10 @@ pub(crate) fn validate_private_tree(root: &Path) -> Result<(), StoreError> {
 /// unsupported file types.
 pub fn harden_private_tree(root: &Path) -> Result<(), StoreError> {
     check_ancestors_no_symlink(root)?;
+    harden_private_tree_inner(root)
+}
+
+fn harden_private_tree_inner(root: &Path) -> Result<(), StoreError> {
     let meta = fs::symlink_metadata(root)?;
     if meta.file_type().is_symlink() {
         return Err(StoreError::Symlink);
@@ -603,7 +886,7 @@ pub fn harden_private_tree(root: &Path) -> Result<(), StoreError> {
         }
         for entry in fs::read_dir(root)? {
             let entry = entry?;
-            harden_private_tree(&entry.path())?;
+            harden_private_tree_inner(&entry.path())?;
         }
     } else if meta.is_file() {
         #[cfg(unix)]
@@ -646,10 +929,10 @@ fn validate_private_file(path: &Path, meta: &fs::Metadata) -> Result<(), StoreEr
         ));
     }
     enforce_owner(meta)?;
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = path;
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 || mode & 0o111 != 0 {
             return Err(StoreError::UnsafePermissions);
@@ -669,10 +952,27 @@ pub(crate) enum PostRenameSyncPolicy {
     KeepCommitted,
 }
 
+fn rollback_committed_target(backup_path: &Option<PathBuf>, target: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    test_hooks::before_rollback()?;
+    match backup_path {
+        Some(backup) => fs::rename(backup, target),
+        None => match fs::remove_file(target) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+    }
+}
+
 fn sync_dir(path: &Path) -> Result<(), StoreError> {
+    let dir = File::open(path)?;
+    sync_dir_handle(&dir)
+}
+
+fn sync_dir_handle(dir: &File) -> Result<(), StoreError> {
     #[cfg(test)]
     test_hooks::before_dir_sync()?;
-    let dir = File::open(path)?;
     dir.sync_all()?;
     Ok(())
 }
@@ -777,14 +1077,7 @@ pub(crate) fn atomic_replace_private_file_with_policy(
             ))
         }
         PostRenameSyncPolicy::Rollback => {
-            let rollback_result = match &backup_path {
-                Some(backup) => fs::rename(backup, target),
-                None => match fs::remove_file(target) {
-                    Ok(()) => Ok(()),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(err) => Err(err),
-                },
-            };
+            let rollback_result = rollback_committed_target(&backup_path, target);
             if rollback_result.is_ok() {
                 let _ = sync_dir(parent);
                 if let Some(backup) = &backup_path {
@@ -810,11 +1103,29 @@ fn atomic_private_write(root: &Path, target: &Path, bytes: &[u8]) -> Result<(), 
 
 #[cfg(test)]
 pub(crate) mod test_hooks {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::path::{Path, PathBuf};
 
     thread_local! {
         static FAIL_DIR_SYNCS: Cell<usize> = const { Cell::new(0) };
         static DIR_SYNC_CALLS: Cell<usize> = const { Cell::new(0) };
+        static BEFORE_DELETE_SWAP: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static FAIL_ROLLBACKS: Cell<usize> = const { Cell::new(0) };
+        static UID_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn swap_entry_before_delete_unlink(replacement: PathBuf) {
+        BEFORE_DELETE_SWAP.with(|slot| *slot.borrow_mut() = Some(replacement));
+    }
+
+    pub(crate) fn before_delete_unlink(entry: &Path) -> Result<(), super::StoreError> {
+        let replacement = BEFORE_DELETE_SWAP.with(|slot| slot.borrow_mut().take());
+        if let Some(replacement) = replacement {
+            let moved = entry.with_extension("moved-by-test");
+            std::fs::rename(entry, &moved).map_err(super::StoreError::from)?;
+            std::fs::rename(&replacement, entry).map_err(super::StoreError::from)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn fail_next_dir_syncs(count: usize) {
@@ -836,6 +1147,27 @@ pub(crate) mod test_hooks {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn fail_next_rollbacks(count: usize) {
+        FAIL_ROLLBACKS.with(|value| value.set(count));
+    }
+
+    pub(crate) fn before_rollback() -> std::io::Result<()> {
+        let remaining = FAIL_ROLLBACKS.with(Cell::get);
+        if remaining > 0 {
+            FAIL_ROLLBACKS.with(|value| value.set(remaining - 1));
+            return Err(std::io::Error::other("injected rollback failure"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn override_current_uid(uid: Option<u32>) {
+        UID_OVERRIDE.with(|value| value.set(uid));
+    }
+
+    pub(crate) fn current_uid_override() -> Option<u32> {
+        UID_OVERRIDE.with(Cell::get)
     }
 }
 
@@ -925,6 +1257,53 @@ mod tests {
             good_store.load("session"),
             Err(StoreError::Corrupt)
         ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    struct PanicKeyProvider;
+
+    impl KeyProvider for PanicKeyProvider {
+        fn derive_keys(&self, _salt: &[u8], _out: &mut [u8; 64]) -> Result<(), StoreError> {
+            panic!("key derivation must not run for oversized encrypted entries");
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_entries_before_reading_or_authenticating() {
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-store-oversized-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        let provider = PassphraseKeyProvider::with_iterations("p", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+
+        let oversized = vec![0u8; MAX_STORE_VALUE_BYTES + 1];
+        assert_eq!(
+            store.save("too-large", &oversized),
+            Err(StoreError::Corrupt)
+        );
+        assert!(!root.join("too-large.enc").exists());
+
+        let path = root.join("oversized-file.enc");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(0o600);
+            let file = options.open(&path).unwrap();
+            file.set_len(MAX_ENVELOPE_BYTES as u64 + 1).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let file = options.open(&path).unwrap();
+            file.set_len(MAX_ENVELOPE_BYTES as u64 + 1).unwrap();
+        }
+        assert_eq!(store.load("oversized-file"), Err(StoreError::Corrupt));
+        let spy_store = EncryptedFileStore::open(&root, PanicKeyProvider).unwrap();
+        assert_eq!(spy_store.load("oversized-file"), Err(StoreError::Corrupt));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1100,6 +1479,109 @@ mod tests {
     }
 
     #[test]
+    fn store_load_and_delete_reject_symlinked_ancestor_without_touching_target() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-ancestor-safety-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+        let real_parent = base.join("real");
+        ensure_private_directory(&real_parent).unwrap();
+        let root = real_parent.join("store");
+        let provider = PassphraseKeyProvider::with_iterations("p", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        store.save("credentials", b"secret").unwrap();
+
+        let moved = base.join("moved");
+        fs::rename(&real_parent, &moved).unwrap();
+        symlink(&moved, &real_parent).unwrap();
+        assert_eq!(store.load("credentials"), Err(StoreError::Symlink));
+        assert_eq!(store.delete("credentials"), Err(StoreError::Symlink));
+        assert!(
+            !fs::read(moved.join("store").join("credentials.enc"))
+                .unwrap()
+                .is_empty(),
+            "rejected delete must not touch the symlink target"
+        );
+        let _ = fs::remove_file(&real_parent);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn store_load_and_delete_reject_fifo_without_blocking() {
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-fifo-safety-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+        let root = base.join("store");
+        let provider = PassphraseKeyProvider::with_iterations("p", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        mkfifo(&root.join("credentials.enc"), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        assert_eq!(
+            store.load("credentials"),
+            Err(StoreError::Unavailable(
+                "entry is not a regular file".into()
+            ))
+        );
+        assert_eq!(
+            store.delete("credentials"),
+            Err(StoreError::Unavailable(
+                "entry is not a regular file".into()
+            ))
+        );
+        assert!(root.join("credentials.enc").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn store_delete_fails_closed_when_entry_is_swapped_after_identity_check() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-delete-race-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+        let root = base.join("store");
+        let provider = PassphraseKeyProvider::with_iterations("p", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        store.save("credentials", b"original").unwrap();
+        let original = fs::read(root.join("credentials.enc")).unwrap();
+        let replacement = base.join("replacement");
+        fs::write(&replacement, b"replacement").unwrap();
+        test_hooks::swap_entry_before_delete_unlink(replacement);
+        assert_eq!(
+            store.delete("credentials"),
+            Err(StoreError::Unavailable(
+                "store entry changed during delete".into()
+            ))
+        );
+        assert_eq!(
+            fs::read(root.join("credentials.moved-by-test")).unwrap(),
+            original,
+            "validated descriptor must still refer to the original entry"
+        );
+        let captured: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".delete-"))
+            })
+            .collect();
+        assert_eq!(captured.len(), 1, "unchecked replacement must be retained");
+        assert_eq!(fs::read(&captured[0]).unwrap(), b"replacement");
+        assert!(!root.join("credentials.enc").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn atomic_replace_retries_rolls_back_and_reports_committed_failure() {
         let base = std::env::temp_dir().join(format!(
             "mxcat-store-atomic-safety-{}-{}",
@@ -1147,6 +1629,250 @@ mod tests {
             leftovers.is_empty(),
             "temporary files leaked: {leftovers:?}"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_propagates_committed_after_sync_and_rollback_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-save-committed-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+        let provider = PassphraseKeyProvider::with_iterations("committed-pass", 1000).unwrap();
+        let store = EncryptedFileStore::open(&base, provider).unwrap();
+        store.save("credentials", b"old-secret").unwrap();
+
+        test_hooks::fail_next_dir_syncs(1_000);
+        test_hooks::fail_next_rollbacks(1);
+        let error = store.save("credentials", b"new-secret").unwrap_err();
+        test_hooks::fail_next_dir_syncs(0);
+        test_hooks::fail_next_rollbacks(0);
+        assert!(
+            matches!(error, StoreError::CommittedAfterSyncFailure(_)),
+            "save must propagate committed sync/rollback failure, got {error:?}"
+        );
+        assert_eq!(
+            store.load("credentials").unwrap().unwrap(),
+            b"new-secret",
+            "committed entry remains visible after failed rollback"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary files leaked: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn write_legacy_zero_iteration_envelope(
+        root: &Path,
+        name: &str,
+        provider: &PassphraseKeyProvider,
+        plaintext: &[u8],
+    ) {
+        let mut salt = [0u8; SALT_LEN];
+        let mut nonce = [0u8; NONCE_LEN];
+        getrandom::fill(&mut salt).unwrap();
+        getrandom::fill(&mut nonce).unwrap();
+        let mut keys = [0u8; 64];
+        provider.derive_keys(&salt, &mut keys).unwrap();
+        let mut ciphertext = plaintext.to_vec();
+        keystream_xor(&keys[32..], &nonce, &mut ciphertext);
+        let mut envelope = Vec::new();
+        envelope.extend_from_slice(MAGIC);
+        envelope.push(ENVELOPE_VERSION);
+        envelope.extend_from_slice(&0u32.to_be_bytes());
+        envelope.extend_from_slice(&salt);
+        envelope.extend_from_slice(&nonce);
+        envelope.extend_from_slice(&ciphertext);
+        let tag = hmac_sha256(&keys[..32], &envelope);
+        envelope.extend_from_slice(&tag);
+        let path = root.join(format!("{name}.enc"));
+        fs::write(&path, envelope).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    #[test]
+    fn envelope_records_and_uses_kdf_iterations_across_provider_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-store-iterations-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        let old_provider = PassphraseKeyProvider::with_iterations("iteration-pass", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, old_provider).unwrap();
+        store.save("session", b"token-value").unwrap();
+        let raw = fs::read(root.join("session.enc")).unwrap();
+        assert_eq!(u32::from_be_bytes(raw[5..9].try_into().unwrap()), 1000);
+
+        // Raising the configured iteration count must not brick existing
+        // envelopes: decrypt uses the count recorded in the envelope.
+        let new_provider = PassphraseKeyProvider::with_iterations("iteration-pass", 2000).unwrap();
+        let new_store = EncryptedFileStore::open(&root, new_provider).unwrap();
+        assert_eq!(new_store.load("session").unwrap().unwrap(), b"token-value");
+        new_store.save("session", b"token-two").unwrap();
+        let raw = fs::read(root.join("session.enc")).unwrap();
+        assert_eq!(u32::from_be_bytes(raw[5..9].try_into().unwrap()), 2000);
+        assert_eq!(new_store.load("session").unwrap().unwrap(), b"token-two");
+
+        // Lowering the configured count again still decrypts the envelope
+        // written with 2000 iterations via its recorded count.
+        let lower_provider =
+            PassphraseKeyProvider::with_iterations("iteration-pass", 1000).unwrap();
+        let lower_store = EncryptedFileStore::open(&root, lower_provider).unwrap();
+        assert_eq!(lower_store.load("session").unwrap().unwrap(), b"token-two");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn envelope_iteration_field_is_mac_protected() {
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-store-iteration-mac-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        let provider = PassphraseKeyProvider::with_iterations("mac-pass", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        store.save("session", b"token-value").unwrap();
+
+        // Rewriting the recorded count to the legacy 0 marker keeps the same
+        // PBKDF2 cost when the provider defaults to 1000 iterations, so the
+        // only difference is the authenticated header bytes: the old MAC must
+        // reject it.
+        let path = root.join("session.enc");
+        let mut raw = fs::read(&path).unwrap();
+        raw[5..9].copy_from_slice(&0u32.to_be_bytes());
+        fs::write(&path, raw).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let check = PassphraseKeyProvider::with_iterations("mac-pass", 1000).unwrap();
+        let check_store = EncryptedFileStore::open(&root, check).unwrap();
+        assert!(matches!(
+            check_store.load("session"),
+            Err(StoreError::Corrupt)
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_zero_iteration_envelope_still_decrypts() {
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-store-legacy-envelope-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&root).unwrap();
+        let provider = PassphraseKeyProvider::with_iterations("legacy-pass", 1000).unwrap();
+        write_legacy_zero_iteration_envelope(&root, "legacy", &provider, b"legacy-secret");
+        let raw = fs::read(root.join("legacy.enc")).unwrap();
+        assert_eq!(u32::from_be_bytes(raw[5..9].try_into().unwrap()), 0);
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        assert_eq!(
+            store.load("legacy").unwrap().unwrap(),
+            b"legacy-secret",
+            "legacy envelopes with no recorded iteration count use provider defaults"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_iteration_field_is_rejected_before_pbkdf2() {
+        assert!(matches!(
+            PassphraseKeyProvider::with_iterations(
+                "oversized-pass",
+                MAX_PBKDF2_ITERATIONS.saturating_add(1),
+            ),
+            Err(StoreError::InvalidIterations)
+        ));
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-store-oversized-iterations-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        let provider = PassphraseKeyProvider::with_iterations("oversized-pass", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        store.save("session", b"token-value").unwrap();
+        let path = root.join("session.enc");
+        let original = fs::read(&path).unwrap();
+
+        for oversized in [MAX_PBKDF2_ITERATIONS.saturating_add(1), u32::MAX] {
+            let mut raw = original.clone();
+            raw[5..9].copy_from_slice(&oversized.to_be_bytes());
+            fs::write(&path, raw).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let check = PassphraseKeyProvider::with_iterations("oversized-pass", 1000).unwrap();
+            let check_store = EncryptedFileStore::open(&root, check).unwrap();
+            assert!(
+                matches!(
+                    check_store.load("session"),
+                    Err(StoreError::InvalidIterations)
+                ),
+                "oversized header iteration field {oversized} must fail before MAC/derivation"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ownership_checks_use_effective_uid_and_reject_foreign_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-owner-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+        let real_uid = nix::unistd::geteuid().as_raw();
+        assert_eq!(current_uid(), Some(real_uid));
+        let entry = base.join("entry.enc");
+        fs::write(&entry, b"x").unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).unwrap();
+        let entry_meta = fs::symlink_metadata(&entry).unwrap();
+        assert_eq!(validate_private_file(&entry, &entry_meta), Ok(()));
+        validate_private_tree(&base).unwrap();
+
+        test_hooks::override_current_uid(Some(real_uid.wrapping_add(1)));
+        let dir_meta = fs::symlink_metadata(&base).unwrap();
+        assert_eq!(
+            ensure_private_directory(&base),
+            Err(StoreError::UnsafeOwner)
+        );
+        assert_eq!(
+            validate_private_directory_meta(&dir_meta),
+            Err(StoreError::UnsafeOwner)
+        );
+        assert_eq!(
+            validate_private_file(&entry, &entry_meta),
+            Err(StoreError::UnsafeOwner)
+        );
+        assert_eq!(validate_private_tree(&base), Err(StoreError::UnsafeOwner));
+        let provider = PassphraseKeyProvider::with_iterations("owner-pass", 1000).unwrap();
+        assert!(matches!(
+            EncryptedFileStore::open(&base, provider),
+            Err(StoreError::UnsafeOwner)
+        ));
+        test_hooks::override_current_uid(None);
+
+        ensure_private_directory(&base).unwrap();
+        validate_private_tree(&base).unwrap();
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1794,6 +1794,21 @@ fn double_dash_and_option_values_do_not_enable_json_error_output() {
     assert_eq!(events.len(), 1, "stderr: {stderr}");
     assert_eq!(events[0]["event"].as_str(), Some("error"));
     assert_eq!(events[0]["code"].as_str(), Some("INVALID_ARGUMENT"));
+
+    for args in [
+        &["status", "--bind", "--json"][..],
+        &["status", "-p", "--json"][..],
+        &["2fa", "list", "--name", "--json"][..],
+    ] {
+        let out = env.run(args);
+        assert_eq!(out.status.code(), Some(2), "args: {args:?}");
+        let (stdout, stderr) = output_text(&out);
+        assert!(stdout.is_empty(), "stdout for {args:?}: {stdout}");
+        let events = json_lines(&stderr);
+        assert_eq!(events.len(), 1, "stderr for {args:?}: {stderr}");
+        assert_eq!(events[0]["event"].as_str(), Some("error"));
+        assert_eq!(events[0]["code"].as_str(), Some("INVALID_ARGUMENT"));
+    }
 }
 
 #[test]

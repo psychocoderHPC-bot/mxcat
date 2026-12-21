@@ -418,6 +418,27 @@ if [[ "$build_mode" == 1 ]]; then
     read -r actual_binary_sha _ < <(sha256sum "$binary_input")
 fi
 
+python3 - "$binary_input" "$target" <<'PY'
+import struct
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+target = sys.argv[2]
+arch = target.split("-", 1)[0]
+data = path.read_bytes()[:64]
+if len(data) < 64 or data[:4] != b"\x7fELF":
+    raise SystemExit(f"package-release: error: {path} is not an ELF binary")
+if data[4] != 2 or data[5] != 1:
+    raise SystemExit(f"package-release: error: {path} is not a 64-bit little-endian ELF binary")
+machine = struct.unpack_from("<H", data, 18)[0]
+expected = {"x86_64": 62, "aarch64": 183}.get(arch)
+if expected is None or machine != expected:
+    raise SystemExit(
+        f"package-release: error: {path} ELF machine {machine} does not match target {target}"
+    )
+PY
+
 output_abs="$output_dir"
 if [[ -d "$output_dir" ]]; then
     output_abs="$(cd "$output_dir" && pwd)"
@@ -438,27 +459,6 @@ mkdir -p "$work/bin" "$work/home"
 install -m 0755 "$binary_input" "$work/bin/mxcat"
 read -r packaged_binary_sha _ < <(sha256sum "$work/bin/mxcat")
 [[ "$packaged_binary_sha" == "$actual_binary_sha" ]] || die "copied binary SHA-256 changed unexpectedly"
-
-python3 - "$work/bin/mxcat" "$target" <<'PY'
-import struct
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-target = sys.argv[2]
-arch = target.split("-", 1)[0]
-data = path.read_bytes()[:64]
-if len(data) < 64 or data[:4] != b"\x7fELF":
-    raise SystemExit(f"package-release: error: {path} is not an ELF binary")
-if data[4] != 2 or data[5] != 1:
-    raise SystemExit(f"package-release: error: {path} is not a 64-bit little-endian ELF binary")
-machine = struct.unpack_from("<H", data, 18)[0]
-expected = {"x86_64": 62, "aarch64": 183}.get(arch)
-if expected is None or machine != expected:
-    raise SystemExit(
-        f"package-release: error: {path} ELF machine {machine} does not match target {target}"
-    )
-PY
 
 if [[ ${#runner_cmd[@]} -gt 0 ]]; then
     binary_version="$(cd "$work" && env -u MXCAT_CONFIG -u MXCAT_PROFILE "${runner_cmd[@]}" ./bin/mxcat --version)"
@@ -907,6 +907,9 @@ forbidden_names = {".env", "id_rsa", "id_ed25519"}
 
 def archive_tree(stage_root, output):
     entries = sorted(p for p in stage_root.iterdir() if p.name != ".DS_Store")
+    for entry in entries:
+        if entry.is_symlink():
+            raise SystemExit(f"package-release: error: refusing symlink in archive: {entry}")
     top_dirs = [p for p in entries if p.is_dir()]
     if len(top_dirs) != 1 or len(entries) != 1:
         raise SystemExit(f"package-release: error: unexpected staging layout: {stage_root}")
@@ -916,6 +919,10 @@ def archive_tree(stage_root, output):
         dirnames.sort()
         filenames.sort()
         current_path = Path(current)
+        for dirname in dirnames:
+            dir_path = current_path / dirname
+            if dir_path.is_symlink():
+                raise SystemExit(f"package-release: error: refusing symlink in archive: {dir_path}")
         rel_dir = current_path.relative_to(stage_root)
         items.append((rel_dir.as_posix(), "dir", current_path))
         for filename in filenames:

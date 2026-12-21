@@ -108,7 +108,7 @@ pub struct GrantTiming {
 pub struct ListenerConfig {
     /// Identity directory path.
     pub identity_dir: PathBuf,
-    /// Numeric loopback or private/link-local bind endpoint.
+    /// Numeric loopback, private or IPv4 link-local bind endpoint.
     pub bind: SocketAddr,
     /// Single registered service.
     pub service: ServiceConfig,

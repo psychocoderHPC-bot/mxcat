@@ -162,7 +162,7 @@ fn local_signaling_args_normalize_by_role_and_mode() {
 }
 
 #[test]
-fn local_direct_signaling_accepts_link_local_bind_and_peer() {
+fn local_direct_signaling_accepts_ipv4_link_local_and_rejects_ipv6_link_local() {
     let bind = parse(&[
         "listen",
         "foo",
@@ -197,23 +197,52 @@ fn local_direct_signaling_accepts_link_local_bind_and_peer() {
         Some("169.254.10.20:19000")
     );
 
-    let peer_v6 = parse(&[
-        "connect",
-        "foo",
-        "--signaling",
-        "direct",
-        "--peer",
+    for peer in [
         "[fe80::1]:19000",
-        "--identity-dir",
-        "/tmp/mxcat-connector",
-    ]);
-    assert_eq!(
-        signaling_of(&peer_v6).peer.as_deref(),
-        Some("[fe80::1]:19000")
-    );
+        "[fe80::1%1]:19000",
+        "[fe80::1%eth0]:19000",
+    ] {
+        assert_validation_error(
+            &[
+                "connect",
+                "foo",
+                "--signaling",
+                "direct",
+                "--peer",
+                peer,
+                "--identity-dir",
+                "/tmp/mxcat-connector",
+            ],
+            INVALID_ENDPOINT,
+            2,
+        );
+    }
+    for bind in ["[fe80::1]:19000", "[fe80::1%1]:19000"] {
+        assert_validation_error(
+            &[
+                "listen",
+                "foo",
+                "-p",
+                "18080",
+                "--signaling",
+                "direct",
+                "--signal-bind",
+                bind,
+                "--identity-dir",
+                "/tmp/mxcat-listener",
+                "--ice-interface",
+                "eth0",
+            ],
+            INVALID_ENDPOINT,
+            2,
+        );
+    }
 
     assert!(signal_ip_is_permitted("169.254.1.1".parse().unwrap()));
-    assert!(signal_ip_is_permitted("fe80::1".parse().unwrap()));
+    assert!(signal_ip_is_permitted(
+        "::ffff:169.254.1.1".parse().unwrap()
+    ));
+    assert!(!signal_ip_is_permitted("fe80::1".parse().unwrap()));
     assert!(signal_ip_is_permitted("192.168.1.1".parse().unwrap()));
     assert!(!signal_ip_is_permitted("8.8.8.8".parse().unwrap()));
     assert!(!signal_ip_is_permitted("0.0.0.0".parse().unwrap()));

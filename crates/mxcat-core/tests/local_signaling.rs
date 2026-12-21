@@ -19,9 +19,9 @@ use mxcat_core::model::{
 };
 use mxcat_core::signaling::{
     DEFAULT_LOCAL_STARTUP_TIMEOUT, DirectSpec, LOCAL_RETRY_BACKOFF_MAX, LOCAL_RETRY_BACKOFF_MIN,
-    LOCAL_TLS_HANDSHAKE_TIMEOUT, MDNS_DEFAULT_SIGNAL_PORT, MDNS_SERVICE_TYPE, MDNS_TXT_VERSION,
-    MatrixSpec, MdnsSignalPort, MdnsSpec, PeerEndpoint, SIGNALING_ALPN, SignalBind, SignalingMode,
-    SignalingRole, SignalingSpec, validate_signal_addr,
+    LOCAL_TLS_HANDSHAKE_TIMEOUT, MAX_PENDING_LOCAL_HANDSHAKES, MDNS_DEFAULT_SIGNAL_PORT,
+    MDNS_SERVICE_TYPE, MDNS_TXT_VERSION, MatrixSpec, MdnsSignalPort, MdnsSpec, PeerEndpoint,
+    SIGNALING_ALPN, SignalBind, SignalingMode, SignalingRole, SignalingSpec, validate_signal_addr,
 };
 use mxcat_core::{CoreError, ErrorCode};
 
@@ -140,6 +140,66 @@ fn matrix_is_default_and_local_modes_are_explicit() {
 }
 
 #[test]
+fn local_signal_endpoints_accept_loopback_private_ula_and_ipv4_link_local() {
+    for good in [
+        "127.0.0.1:19000",
+        "10.77.0.1:19000",
+        "172.16.5.4:19000",
+        "192.168.1.9:19000",
+        "169.254.10.20:19000",
+        "[::1]:19000",
+        "[fd00::1]:19000",
+    ] {
+        let bind = SignalBind::parse(good).expect(good);
+        assert!(bind.validate().is_ok(), "{good}");
+        let peer = PeerEndpoint::parse(good).expect(good);
+        assert!(peer.validate().is_ok(), "{good}");
+    }
+
+    for bad in [
+        "0.0.0.0:19000",
+        "255.255.255.255:19000",
+        "224.0.0.1:19000",
+        "8.8.8.8:19000",
+        "2001:db8::1:19000",
+        "[::]:19000",
+        "[fe80::1]:19000",
+        "[ff02::1]:19000",
+        "[2001:db8::1]:19000",
+        "[::ffff:8.8.8.8]:19000",
+    ] {
+        assert!(SignalBind::parse(bad).is_err(), "{bad}");
+        assert!(PeerEndpoint::parse(bad).is_err(), "{bad}");
+    }
+
+    // IPv4-mapped IPv6 normalizes before policy checks.
+    let mapped_private = SignalBind::parse("[::ffff:10.1.2.3]:19000").expect("mapped private");
+    assert_eq!(mapped_private.ip().to_string(), "10.1.2.3");
+    let mapped_link_local =
+        PeerEndpoint::parse("[::ffff:169.254.3.4]:19000").expect("mapped link-local");
+    assert_eq!(mapped_link_local.ip().to_string(), "169.254.3.4");
+    assert!(matches!(
+        SignalBind::from_socket_addr("[::ffff:10.1.2.3]:19000".parse().unwrap()),
+        Ok(bind) if bind.ip().to_string() == "10.1.2.3"
+    ));
+    assert!(
+        validate_signal_addr("fe80::1".parse().unwrap()).is_err(),
+        "IPv6 link-local is rejected"
+    );
+
+    // Application target validation stays loopback/private/ULA only.
+    assert!(validate_application_addr("169.254.1.1".parse().unwrap()).is_err());
+    assert!(validate_application_addr("fe80::1".parse().unwrap()).is_err());
+    assert!(validate_application_addr("fd00::1".parse().unwrap()).is_ok());
+    assert!(validate_application_addr("192.168.1.1".parse().unwrap()).is_ok());
+}
+
+#[test]
+fn pending_local_handshake_cap_matches_local_signing_policy() {
+    assert_eq!(MAX_PENDING_LOCAL_HANDSHAKES, 16);
+}
+
+#[test]
 fn direct_spec_validation_enforces_bind_peer_interface_and_startup_semantics() {
     let dir = IdentityDir::new("/tmp/lab/listener").expect("dir");
     assert_eq!(dir.ca_path().to_string_lossy(), "/tmp/lab/listener/ca.pem");
@@ -167,6 +227,17 @@ fn direct_spec_validation_enforces_bind_peer_interface_and_startup_semantics() {
     assert_eq!(private_bind.ip().to_string(), "10.77.0.1");
     let v6_bind = SignalBind::parse("[fd00::1]:19000").expect("ULA bind");
     assert!(v6_bind.validate().is_ok());
+    let link_local_v4 = SignalBind::parse("169.254.10.20:19000").expect("link-local IPv4 bind");
+    assert_eq!(link_local_v4.ip().to_string(), "169.254.10.20");
+    assert!(link_local_v4.validate().is_ok());
+    let scoped_link_local = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+        "fe80::1".parse().expect("link-local IPv6"),
+        19000,
+        0,
+        2,
+    ));
+    assert!(SignalBind::from_socket_addr(scoped_link_local).is_err());
+    assert!(SignalBind::from_socket_addr_for_test_harness(scoped_link_local).is_err());
 
     for bad in [
         "0.0.0.0:19000",
@@ -176,6 +247,9 @@ fn direct_spec_validation_enforces_bind_peer_interface_and_startup_semantics() {
         "localhost:19000",
         "127.0.0.1:0",
         "127.0.0.1",
+        "[fe80::1]:19000",
+        "[fe80::1%1]:19000",
+        "[fe80::1%eth0]:19000",
     ] {
         assert!(SignalBind::parse(bad).is_err(), "{bad}");
     }
@@ -205,12 +279,27 @@ fn direct_spec_validation_enforces_bind_peer_interface_and_startup_semantics() {
     );
 
     let peer = PeerEndpoint::parse("127.0.0.1:19000").expect("peer");
+    let link_local_peer_v4 =
+        PeerEndpoint::parse("169.254.10.20:19000").expect("link-local IPv4 peer");
+    assert!(link_local_peer_v4.validate().is_ok());
+    let scoped_link_local_peer = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+        "fe80::1".parse().expect("link-local IPv6"),
+        19000,
+        0,
+        2,
+    ));
+    assert!(PeerEndpoint::from_socket_addr(scoped_link_local_peer).is_err());
+    assert!(TargetEndpoint::parse("169.254.10.20:80").is_err());
+    assert!(TargetEndpoint::parse("[fe80::1]:80").is_err());
     for bad in [
         "0.0.0.0:19000",
         "10.0.0.1:0",
         "224.0.0.1:19000",
         "192.0.2.1:19000",
         "listener.mxcat.test:19000",
+        "[fe80::1]:19000",
+        "[fe80::1%1]:19000",
+        "[fe80::1%eth0]:19000",
     ] {
         assert!(PeerEndpoint::parse(bad).is_err(), "{bad}");
     }
@@ -241,31 +330,27 @@ fn direct_spec_validation_enforces_bind_peer_interface_and_startup_semantics() {
 }
 
 #[test]
-fn signaling_accepts_link_local_unicast_while_application_targets_reject_it() {
+fn signaling_accepts_ipv4_link_local_unicast_and_rejects_ipv6_link_local() {
     let dir = IdentityDir::new("/tmp/lab/listener").expect("dir");
     let bind_v4 = SignalBind::parse("169.254.10.20:19000").expect("link-local IPv4 bind");
     assert_eq!(bind_v4.ip().to_string(), "169.254.10.20");
     assert!(bind_v4.validate().is_ok());
-    let bind_v6 = SignalBind::parse("[fe80::1]:19000").expect("link-local IPv6 bind");
-    assert_eq!(bind_v6.ip().to_string(), "fe80::1");
-    assert!(bind_v6.validate().is_ok());
+    assert!(SignalBind::parse("[fe80::1]:19000").is_err());
     assert!(SignalBind::parse("[fe80::1]:0").is_err());
     assert!(DirectSpec::listener(bind_v4.clone(), dir.clone(), None).is_ok());
 
     let peer_v4 = PeerEndpoint::parse("169.254.10.20:19000").expect("link-local IPv4 peer");
     assert_eq!(peer_v4.ip().to_string(), "169.254.10.20");
     assert!(peer_v4.validate().is_ok());
-    let peer_v6 = PeerEndpoint::parse("[fe80::abcd]:19000").expect("link-local IPv6 peer");
-    assert_eq!(peer_v6.ip().to_string(), "fe80::abcd");
-    assert!(peer_v6.validate().is_ok());
+    assert!(PeerEndpoint::parse("[fe80::abcd]:19000").is_err());
     assert!(PeerEndpoint::from_socket_addr("169.254.1.2:19000".parse().unwrap()).is_ok());
-    assert!(PeerEndpoint::from_socket_addr("[fe80::2]:19000".parse().unwrap()).is_ok());
+    assert!(PeerEndpoint::from_socket_addr("[fe80::2]:19000".parse().unwrap()).is_err());
 
     assert_eq!(
         validate_signal_addr("::ffff:169.254.10.20".parse().unwrap()).unwrap(),
         "169.254.10.20".parse::<std::net::IpAddr>().unwrap()
     );
-    assert!(validate_signal_addr("fe80::1".parse().unwrap()).is_ok());
+    assert!(validate_signal_addr("fe80::1".parse().unwrap()).is_err());
     for bad in [
         "::ffff:8.8.8.8",
         "0.0.0.0",
@@ -661,6 +746,58 @@ fn local_authorizer_capability_and_policy_boundaries() {
 }
 
 #[test]
+fn local_authorizer_enforces_expected_peer_role_for_each_local_role() {
+    // Default/new listener-side authorizer expects connector principals.
+    let policy = LocalListenerPolicy::new(expected_one("connector.mxcat.test")).expect("policy");
+    let mut listener_side = LocalAuthorizer::new(policy.clone()).expect("authorizer");
+    assert_eq!(listener_side.expected_peer_role(), LocalRole::Connector);
+
+    let listener = listener_principal("connector.mxcat.test", 0x91);
+    assert_eq!(listener.peer_role(), LocalRole::Listener);
+    let wrong_listener = local_context(0x11, 1, listener, LocalAuthorizationMethod::LocalMtlsV1);
+    assert!(wrong_listener.validate().is_ok());
+    assert!(matches!(
+        listener_side.authorize_local(wrong_listener),
+        Admission::Denied(mxcat_core::DenialCode::UnapprovedPeer)
+    ));
+    assert_eq!(listener_side.live_session_count(), 0);
+
+    let connector = local_principal("connector.mxcat.test", 0x92);
+    assert_eq!(connector.peer_role(), LocalRole::Connector);
+    let correct_connector =
+        local_context(0x12, 1, connector, LocalAuthorizationMethod::LocalMtlsV1);
+    assert!(matches!(
+        listener_side.authorize_local(correct_connector),
+        Admission::Granted(_)
+    ));
+    assert_eq!(listener_side.live_session_count(), 1);
+
+    // Connector-side authorizer expects listener principals.
+    let policy = LocalListenerPolicy::new(expected_one("listener.mxcat.test")).expect("policy");
+    let mut connector_side =
+        LocalAuthorizer::new_for_local_role(policy, LocalRole::Connector).expect("authorizer");
+    assert_eq!(connector_side.expected_peer_role(), LocalRole::Listener);
+
+    let connector = local_principal("listener.mxcat.test", 0x93);
+    assert_eq!(connector.peer_role(), LocalRole::Connector);
+    let wrong_connector = local_context(0x13, 1, connector, LocalAuthorizationMethod::LocalMtlsV1);
+    assert!(matches!(
+        connector_side.authorize_local(wrong_connector),
+        Admission::Denied(mxcat_core::DenialCode::UnapprovedPeer)
+    ));
+    assert_eq!(connector_side.live_session_count(), 0);
+
+    let listener = listener_principal("listener.mxcat.test", 0x94);
+    assert_eq!(listener.peer_role(), LocalRole::Listener);
+    let correct_listener = local_context(0x14, 1, listener, LocalAuthorizationMethod::LocalMtlsV1);
+    assert!(matches!(
+        connector_side.authorize_local(correct_listener),
+        Admission::Granted(_)
+    ));
+    assert_eq!(connector_side.live_session_count(), 1);
+}
+
+#[test]
 fn local_and_matrix_authorizers_cannot_cross_grant() {
     let local_peer = local_principal("connector.mxcat.test", 0x77);
     let local_policy =
@@ -833,6 +970,17 @@ fn local_discovery_offers_resolve_ambiguity_without_matrix_identifiers() {
     assert_eq!(endpoint.socket_addr().to_string(), "10.77.0.1:19000");
     assert!(UntrustedEndpoint::new("8.8.8.8:19000".parse().expect("addr"), None).is_err());
     assert!(UntrustedEndpoint::new("10.77.0.1:0".parse().expect("addr"), None).is_err());
+    let link_local = UntrustedEndpoint::new("169.254.10.20:19000".parse().expect("addr"), None)
+        .expect("link-local endpoint");
+    assert!(link_local.validate().is_ok());
+    assert!(UntrustedEndpoint::new("[fe80::1]:19000".parse().expect("addr"), None).is_err());
+    let scoped_link_local = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+        "fe80::1".parse().expect("link-local IPv6"),
+        19000,
+        0,
+        2,
+    ));
+    assert!(UntrustedEndpoint::new(scoped_link_local, None).is_err());
 
     let ambiguous_error = CoreError::local_ambiguous("several trusted local listeners");
     assert_eq!(ambiguous_error.code(), ErrorCode::Ambiguous);

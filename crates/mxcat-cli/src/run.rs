@@ -9,6 +9,7 @@
 //! redacted logging, and either runs the foreground profile daemon or talks to
 //! it over the per-user Unix socket, auto-starting it on demand.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -170,16 +171,18 @@ where
     })
 }
 
+/// Value-taking options active for one command and its subcommands.
+struct OptionScope {
+    long_value_options: BTreeSet<String>,
+    short_value_options: BTreeSet<char>,
+    subcommands: Vec<(String, OptionScope)>,
+}
+
 /// Determine whether clap error output should be JSON/colorless by scanning
-/// arguments with the same option-value and `--` rules clap uses.
+/// arguments with clap's option-value, subcommand-scope and `--` rules.
 fn error_output_flags(raw_args: &[OsString]) -> (bool, bool) {
-    let mut long_value_options = std::collections::BTreeSet::new();
-    let mut short_value_options = std::collections::BTreeSet::new();
-    collect_value_options(
-        &Cli::command(),
-        &mut long_value_options,
-        &mut short_value_options,
-    );
+    let root = option_scope_tree(&Cli::command(), &BTreeSet::new(), &BTreeSet::new());
+    let mut scope = &root;
 
     let mut json = false;
     let mut no_color = false;
@@ -204,7 +207,7 @@ fn error_output_flags(raw_args: &[OsString]) -> (bool, bool) {
                     "no-color" => no_color = true,
                     _ => {}
                 }
-                if long_value_options.contains(name) {
+                if scope.long_value_options.contains(name) {
                     takes_next = true;
                 }
             }
@@ -212,12 +215,17 @@ fn error_output_flags(raw_args: &[OsString]) -> (bool, bool) {
             && !shorts.is_empty()
         {
             for (position, ch) in shorts.char_indices() {
-                if short_value_options.contains(&ch) {
+                if scope.short_value_options.contains(&ch) {
                     if position + ch.len_utf8() == shorts.len() {
                         takes_next = true;
                     }
                     break;
                 }
+            }
+        } else if !arg.starts_with('-') {
+            let next = scope.subcommands.iter().position(|(name, _)| name == arg);
+            if let Some(position) = next {
+                scope = &scope.subcommands[position].1;
             }
         }
         index += if takes_next { 2 } else { 1 };
@@ -225,23 +233,45 @@ fn error_output_flags(raw_args: &[OsString]) -> (bool, bool) {
     (json, no_color)
 }
 
-fn collect_value_options(
+fn option_scope_tree(
     command: &clap::Command,
-    long: &mut std::collections::BTreeSet<String>,
-    short: &mut std::collections::BTreeSet<char>,
-) {
+    inherited_long: &BTreeSet<String>,
+    inherited_short: &BTreeSet<char>,
+) -> OptionScope {
+    let mut long_value_options = inherited_long.clone();
+    let mut short_value_options = inherited_short.clone();
+    let mut child_long = inherited_long.clone();
+    let mut child_short = inherited_short.clone();
     for arg in command.get_arguments() {
-        if arg.get_action().takes_values() && !arg.is_require_equals_set() {
-            if let Some(name) = arg.get_long() {
-                long.insert(name.to_owned());
+        if !arg.get_action().takes_values() || arg.is_require_equals_set() {
+            continue;
+        }
+        if let Some(name) = arg.get_long() {
+            long_value_options.insert(name.to_owned());
+            if arg.is_global_set() {
+                child_long.insert(name.to_owned());
             }
-            if let Some(name) = arg.get_short() {
-                short.insert(name);
+        }
+        if let Some(name) = arg.get_short() {
+            short_value_options.insert(name);
+            if arg.is_global_set() {
+                child_short.insert(name);
             }
         }
     }
-    for subcommand in command.get_subcommands() {
-        collect_value_options(subcommand, long, short);
+    let subcommands = command
+        .get_subcommands()
+        .map(|subcommand| {
+            (
+                subcommand.get_name().to_owned(),
+                option_scope_tree(subcommand, &child_long, &child_short),
+            )
+        })
+        .collect();
+    OptionScope {
+        long_value_options,
+        short_value_options,
+        subcommands,
     }
 }
 
@@ -796,7 +826,15 @@ async fn run_client_action(
                 match settings
                     .config_path
                     .as_deref()
-                    .map(WirePath::from_path)
+                    .map(|path| {
+                        let absolute = std::path::absolute(path).map_err(|error| {
+                            mxcat_runtime::IpcError::invalid_request(format!(
+                                "cannot resolve config path: {}",
+                                error.kind()
+                            ))
+                        })?;
+                        WirePath::from_path(&absolute)
+                    })
                     .transpose()
                 {
                     Ok(path) => path,
@@ -904,6 +942,9 @@ async fn call_with_unlock(
                     Err(event) if event.code == "INTERRUPTED" => {
                         return Err(interrupted_ipc_error());
                     }
+                    Err(event) if event.code == totp::INVALID_REQUEST => {
+                        return Err(mxcat_runtime::IpcError::invalid_request(event.message));
+                    }
                     Err(_) => return Err(error),
                 };
             call_or_interrupt(client, IpcRequest::Unlock { passphrase }, cancel).await?;
@@ -945,10 +986,17 @@ async fn prompt_passphrase_signal(
     .await
     {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(_)) => Err(ErrorEvent::new(
-            totp::INVALID_REQUEST,
-            "failed to read the passphrase from the controlling terminal",
-        )),
+        Ok(Err(error)) => {
+            let message = if error.kind() == io::ErrorKind::InvalidInput {
+                format!(
+                    "passphrase input is invalid; the maximum length is {} bytes",
+                    client::MAX_PASSPHRASE_BYTES
+                )
+            } else {
+                "failed to read the passphrase from the controlling terminal".to_owned()
+            };
+            Err(ErrorEvent::new(totp::INVALID_REQUEST, message))
+        }
         Err(client::PromptInterrupted) => {
             Err(interrupted_event("interrupted; no input was accepted"))
         }
@@ -1592,10 +1640,7 @@ async fn run_login(
     let passphrase =
         match prompt_passphrase_signal("Matrix profile store passphrase: ", cancel).await {
             Ok(passphrase) => passphrase,
-            Err(event) if event.code == "INTERRUPTED" => {
-                return write_stderr_error(output, &event);
-            }
-            Err(_) => None,
+            Err(event) => return write_stderr_error(output, &event),
         };
     let request = IpcRequest::Login {
         user,
@@ -2160,10 +2205,17 @@ async fn run_foreground(
         }
     };
 
-    let mut attached = false;
-    match with_cancel(client::attach(client, &job), cancel).await {
-        Some(Ok(_)) => attached = true,
-        Some(Err(error)) if error.code == "NOT_FOUND" => {}
+    let mut waiting_for_queued_terminal = false;
+    let attached = match with_cancel(client::attach(client, &job), cancel).await {
+        Some(Ok(_)) => true,
+        Some(Err(error)) if error.code == "NOT_FOUND" => {
+            // A fast-failing job can finish and leave the registry before
+            // Attach; its terminal JobEnded event is already queued on this
+            // owner connection. Wait briefly for that queued outcome instead
+            // of hanging forever on a job that has truly disappeared.
+            waiting_for_queued_terminal = true;
+            false
+        }
         Some(Err(error)) => {
             let event = render::error_event_from_ipc(&error);
             return write_stderr_error(output, &event);
@@ -2171,7 +2223,7 @@ async fn run_foreground(
         None => {
             return interrupt_foreground(client, &job, false, &kind, output).await;
         }
-    }
+    };
 
     let mut ready_seen = false;
     let mut lan_warning_seen = false;
@@ -2182,7 +2234,20 @@ async fn run_foreground(
                 return interrupt_foreground(client, &job, attached, &kind, output).await;
             }
             event = client.next_event() => event,
+            () = tokio::time::sleep(Duration::from_secs(2)), if waiting_for_queued_terminal => {
+                let event = ErrorEvent::new(
+                    "DAEMON_FAILURE",
+                    format!("job {job} ended before attach; terminal status is unavailable"),
+                )
+                .with_recovery(
+                    "Inspect `mxcat status` or rerun the foreground command to observe a fresh job outcome.",
+                );
+                return write_stderr_error(output, &event);
+            }
         };
+        if waiting_for_queued_terminal && let Ok(IpcEvent::JobEnded { .. }) = &next {
+            waiting_for_queued_terminal = false;
+        }
 
         match next {
             Ok(IpcEvent::LanWarning {
@@ -2769,6 +2834,29 @@ mod tests {
         );
         assert_eq!(
             error_output_flags(&args(&["mxcat", "-vq", "--json", "status"])),
+            (true, false)
+        );
+        // Unknown options in one subcommand must not consume a following
+        // global flag just because another subcommand defines that option as
+        // value-taking.
+        assert_eq!(
+            error_output_flags(&args(&["mxcat", "status", "--bind", "--json"])),
+            (true, false)
+        );
+        assert_eq!(
+            error_output_flags(&args(&["mxcat", "status", "-p", "--json"])),
+            (true, false)
+        );
+        assert_eq!(
+            error_output_flags(&args(&["mxcat", "2fa", "list", "--name", "--json"])),
+            (true, false)
+        );
+        assert_eq!(
+            error_output_flags(&args(&["mxcat", "2fa", "verify", "--name", "--json"])),
+            (false, false)
+        );
+        assert_eq!(
+            error_output_flags(&args(&["mxcat", "status", "--json"])),
             (true, false)
         );
     }

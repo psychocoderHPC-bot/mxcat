@@ -4,8 +4,11 @@
 //! Fail-closed feature-off TOTP runtime stub.
 //!
 //! Without the `totp-v1` feature there is no vault, no keyring dependency and
-//! no TOTP code path. Every operation returns `AUTH_UNSUPPORTED` and the
-//! capability is never advertised.
+//! no TOTP code path. The capability is never advertised. Mutating and
+//! verification operations return [`TotpRuntimeError::Unsupported`] (mapped to
+//! `AUTH_UNSUPPORTED`), maintenance hooks are no-ops, and [`TotpService::list`]
+//! returns a non-secret summary with `vault_state` and TOTP binding states set
+//! to `unsupported` and backend `unavailable`.
 
 use std::fmt;
 
@@ -64,6 +67,10 @@ impl TotpService {
     }
 
     /// Feature-off capability/list state never exposes TOTP material.
+    ///
+    /// Reports `vault_state: "unsupported"` and binding `state: "unsupported"`
+    /// with backend `unavailable` so clients can distinguish a build without
+    /// TOTP support from an uninitialized or locked vault.
     pub fn list(&self, policies: &ServicePolicyState, _now_mono_ms: u64) -> TotpListSummary {
         TotpListSummary {
             vault_state: "unsupported".to_owned(),

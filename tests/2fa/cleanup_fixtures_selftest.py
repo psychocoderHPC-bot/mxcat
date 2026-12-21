@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: MPL-2.0
 """Self-tests for 2FA disposable-fixture cleanup safety guards.
 
-Exercises marker-content validation, symlink targets (including trailing
-slashes), filesystem root, repository root, ancestor directories containing
+Exercises marker-content validation, symlinked marker files, symlink
+targets (including trailing-slash and trailing-dot spellings and dot path
+components), filesystem root, repository root, ancestor directories containing
 the repository, and cleanup invoked through a symlinked repository path. Uses
 temporary directories and synthetic marker text only.
 """
@@ -12,14 +13,18 @@ temporary directories and synthetic marker text only.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
 SCRIPT = HERE / "cleanup-fixtures.sh"
+GENERATOR = HERE / "generate-fixtures.sh"
 MARKER_TEXT = "mxcat 2fa disposable synthetic fixture\n"
 
 
@@ -41,6 +46,18 @@ def run_cleanup(script: Path, target: Path | str) -> subprocess.CompletedProcess
         stderr=subprocess.PIPE,
         text=True,
         timeout=20.0,
+        check=False,
+    )
+
+
+def run_generator(target: Path | str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(GENERATOR), "--out", str(target)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=30.0,
         check=False,
     )
 
@@ -170,6 +187,7 @@ def main() -> int:
         (valid_link_target / ".mxcat-2fa-disposable-fixture").write_text(
             MARKER_TEXT, encoding="utf-8"
         )
+        (valid_link_target / "sentinel").write_text("keep\n", encoding="utf-8")
         target_link.symlink_to(valid_link_target)
         result = run_cleanup(SCRIPT, target_link)
         check(
@@ -178,24 +196,172 @@ def main() -> int:
             result.returncode != 0 and valid_link_target.is_dir(),
             "cleanup must refuse a symlink target",
         )
-        result = run_cleanup(SCRIPT, f"{target_link}/")
+        for check_id, suffix in (
+            ("symlink_target_trailing_slash_refused", "/"),
+            ("symlink_target_trailing_dot_refused", "/."),
+            ("symlink_target_dot_suffix_refused", "/."),
+            ("symlink_target_trailing_dot_slash_refused", "/./"),
+            ("symlink_target_trailing_dot_slash_dot_refused", "/./."),
+            ("symlink_target_double_slash_dot_refused", "//.//"),
+        ):
+            result = run_cleanup(SCRIPT, f"{target_link}{suffix}")
+            check(
+                checks,
+                check_id,
+                result.returncode != 0
+                and target_link.is_symlink()
+                and valid_link_target.is_dir()
+                and (valid_link_target / ".mxcat-2fa-disposable-fixture").is_file()
+                and (valid_link_target / "sentinel").is_file(),
+                "cleanup must refuse a symlink target despite trailing slash/dot variants without deleting its target",
+            )
+
+        marker_symlink_dir = tmp / "marker-symlink"
+        marker_symlink_dir.mkdir(mode=0o700)
+        outside_marker = tmp / "outside-marker"
+        outside_marker.write_text(MARKER_TEXT, encoding="utf-8")
+        marker_link = marker_symlink_dir / ".mxcat-2fa-disposable-fixture"
+        marker_link.symlink_to(outside_marker)
+        (marker_symlink_dir / "sentinel").write_text("keep\n", encoding="utf-8")
+        result = run_cleanup(SCRIPT, marker_symlink_dir)
         check(
             checks,
-            "symlink_target_trailing_slash_refused",
+            "symlink_marker_refused",
             result.returncode != 0
-            and target_link.is_symlink()
-            and valid_link_target.is_dir(),
-            "cleanup must refuse a symlink target even with a trailing slash",
+            and marker_symlink_dir.is_dir()
+            and marker_link.is_symlink()
+            and (marker_symlink_dir / "sentinel").is_file()
+            and outside_marker.is_file(),
+            "cleanup must refuse a symlinked marker even when it points to valid marker content",
         )
-        result = run_cleanup(SCRIPT, f"{target_link}/.")
+
+        dot_target = tmp / "dot-component"
+        dot_target.mkdir(mode=0o700)
+        (dot_target / ".mxcat-2fa-disposable-fixture").write_text(
+            MARKER_TEXT, encoding="utf-8"
+        )
+        (dot_target / "sentinel").write_text("keep\n", encoding="utf-8")
+        result = run_cleanup(SCRIPT, f"{dot_target}/.")
         check(
             checks,
-            "symlink_target_dot_suffix_refused",
+            "dot_path_component_refused",
+            result.returncode != 0 and (dot_target / "sentinel").is_file(),
+            "cleanup must refuse ambiguous '.' path spellings",
+        )
+
+        generated = tmp / "generated-fixture"
+        result = run_generator(generated)
+        passphrase_path = generated / "passphrase"
+        passphrase = (
+            passphrase_path.read_text(encoding="utf-8").strip()
+            if passphrase_path.is_file()
+            else ""
+        )
+        modes_ok = result.returncode == 0
+        if modes_ok:
+            for rel_dir in (
+                "home", "run", "state", "config", "tmp", "vault", "vault/store",
+                "enrollment", "logs",
+            ):
+                st = os.lstat(generated / rel_dir)
+                modes_ok = modes_ok and stat.S_ISDIR(st.st_mode) and stat.S_IMODE(
+                    st.st_mode
+                ) == 0o700
+            for rel_file in (
+                "passphrase",
+                "vault/passphrase",
+                "vault/layout.json",
+                "enrollment/seed.txt",
+                "enrollment/expected-code.txt",
+                "enrollment/otpauth-uri.txt",
+                "enrollment/meta.json",
+                "fixture-manifest.json",
+                ".mxcat-2fa-disposable-fixture",
+            ):
+                st = os.lstat(generated / rel_file)
+                modes_ok = modes_ok and stat.S_ISREG(st.st_mode) and stat.S_IMODE(
+                    st.st_mode
+                ) == 0o600
+        check(
+            checks,
+            "generator_creates_private_layout",
+            result.returncode == 0
+            and modes_ok
+            and len(passphrase) >= 16
+            and passphrase not in result.stdout
+            and (generated / ".mxcat-2fa-disposable-fixture").is_file(),
+            "generator must create 0700/0600 synthetic layout without printing secrets",
+        )
+        result = run_cleanup(SCRIPT, generated)
+        check(
+            checks,
+            "generated_fixture_cleanup_removed",
+            result.returncode == 0 and not generated.exists(),
+            "cleanup must remove a generated marked fixture",
+        )
+
+        existing_empty = tmp / "generated-existing-empty"
+        existing_empty.mkdir(mode=0o700)
+        result = run_generator(existing_empty)
+        check(
+            checks,
+            "generator_accepts_existing_empty_directory",
+            result.returncode == 0
+            and (existing_empty / ".mxcat-2fa-disposable-fixture").is_file(),
+            "generator must accept an existing empty private directory",
+        )
+        run_cleanup(SCRIPT, existing_empty)
+
+        symlink_dest = tmp / "generator-symlink-dest"
+        symlink_dest.mkdir(mode=0o700)
+        symlink_out = tmp / "generator-symlink-out"
+        symlink_out.symlink_to(symlink_dest)
+        result = run_generator(symlink_out)
+        check(
+            checks,
+            "generator_symlink_output_refused",
             result.returncode != 0
-            and target_link.is_symlink()
-            and valid_link_target.is_dir()
-            and (valid_link_target / ".mxcat-2fa-disposable-fixture").is_file(),
-            "cleanup must refuse a symlink target spelled with a link/. suffix",
+            and symlink_out.is_symlink()
+            and not any(symlink_dest.iterdir()),
+            "generator must refuse a symlink output without writing through it",
+        )
+        result = run_generator(f"{symlink_out}/.")
+        check(
+            checks,
+            "generator_trailing_dot_symlink_refused",
+            result.returncode != 0
+            and not any(symlink_dest.iterdir()),
+            "generator must refuse symlink output spelled with a trailing dot",
+        )
+
+        result = run_generator("")
+        check(
+            checks,
+            "generator_explicit_empty_out_refused",
+            result.returncode != 0
+            and "non-empty" in result.stderr
+            and "--out requires a non-empty path" in result.stderr,
+            "generator must reject an explicit empty --out value",
+        )
+
+        nonempty = tmp / "generator-nonempty"
+        nonempty.mkdir(mode=0o700)
+        (nonempty / "sentinel").write_text("keep\n", encoding="utf-8")
+        result = run_generator(nonempty)
+        check(
+            checks,
+            "generator_nonempty_output_refused",
+            result.returncode != 0 and (nonempty / "sentinel").is_file(),
+            "generator must refuse a non-empty output directory",
+        )
+
+        inside_repo = REPO / f".mxcat-2fa-selftest-{os.getpid()}"
+        result = run_generator(inside_repo)
+        check(
+            checks,
+            "generator_repository_output_refused",
+            result.returncode != 0 and not inside_repo.exists(),
+            "generator must refuse an output path inside the repository",
         )
 
     failed = [item for item in checks if item["status"] != "PASS"]

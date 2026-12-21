@@ -884,6 +884,7 @@ async fn client_rejects_unsafe_socket_identity_before_writing() {
         .await
         .expect_err("shared runtime base must be rejected");
     assert_eq!(error.code, "IPC_FAILURE");
+    assert!(!error.retryable);
     set_mode(&paths.runtime_base, 0o700);
     drop(listener);
     fs::remove_file(&paths.socket_path).unwrap();
@@ -900,6 +901,7 @@ async fn client_rejects_unsafe_socket_identity_before_writing() {
     .await
     .expect_err("foreign peer uid must be rejected");
     assert_eq!(error.code, "IPC_FAILURE");
+    assert!(!error.retryable);
     let error = IpcClient::connect_with_security(
         &paths.socket_path,
         uid.wrapping_add(1),
@@ -908,6 +910,7 @@ async fn client_rejects_unsafe_socket_identity_before_writing() {
     .await
     .expect_err("foreign socket owner must be rejected");
     assert_eq!(error.code, "IPC_FAILURE");
+    assert!(!error.retryable);
     assert!(
         error.message.contains("socket is owned by another user"),
         "foreign socket owner must hit the socket ownership check: {error:?}"

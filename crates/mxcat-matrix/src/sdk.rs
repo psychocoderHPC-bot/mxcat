@@ -100,6 +100,8 @@ pub enum SdkError {
     Http,
     #[error("matrix network operation failed")]
     Network,
+    #[error("homeserver response exceeded size limit")]
+    ResponseTooLarge,
     #[error("matrix authentication is required")]
     AuthenticationRequired,
     #[error("matrix client API error (status {0})")]
@@ -496,6 +498,31 @@ pub fn filtered_sync_settings(plan: &SyncSettingsPlan) -> Result<SyncSettings, S
     Ok(settings)
 }
 
+/// Maximum accepted `/.well-known/matrix/client` response body size.
+const MAX_WELL_KNOWN_RESPONSE_BYTES: usize = 16 * 1024;
+
+async fn read_bounded_well_known_body(mut response: reqwest::Response) -> Result<String, SdkError> {
+    if let Some(content_length) = response.headers().get(reqwest::header::CONTENT_LENGTH) {
+        let content_length = content_length
+            .to_str()
+            .map_err(|_| SdkError::Http)?
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| SdkError::Http)?;
+        if content_length > MAX_WELL_KNOWN_RESPONSE_BYTES as u64 {
+            return Err(SdkError::ResponseTooLarge);
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| SdkError::Http)? {
+        if body.len().saturating_add(chunk.len()) > MAX_WELL_KNOWN_RESPONSE_BYTES {
+            return Err(SdkError::ResponseTooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|_| SdkError::Identity(IdentityError::MalformedJson))
+}
+
 /// Resolves the homeserver through the authenticated well-known endpoint.
 pub async fn resolve_homeserver(server: &ServerName) -> Result<ResolvedHomeserver, SdkError> {
     let http = reqwest::Client::builder()
@@ -509,7 +536,7 @@ pub async fn resolve_homeserver(server: &ServerName) -> Result<ResolvedHomeserve
     if !response.status().is_success() {
         return Err(SdkError::Http);
     }
-    let body = response.text().await.map_err(|_| SdkError::Http)?;
+    let body = read_bounded_well_known_body(response).await?;
     identity::parse_well_known(server, &body).map_err(SdkError::Identity)
 }
 
@@ -565,6 +592,71 @@ pub struct FetchedDevice {
 fn device_trust(verified_with_cross_signing: bool, cross_signed_by_owner: bool) -> (bool, bool) {
     let verified = verified_with_cross_signing && cross_signed_by_owner;
     (verified, cross_signed_by_owner)
+}
+
+fn apply_device_directory_refresh(
+    directory: &mut DeviceDirectory,
+    fetched: &[FetchedDevice],
+) -> Vec<DeviceUpdate> {
+    let before_ids: Vec<DeviceId> = directory
+        .list()
+        .into_iter()
+        .map(|summary| summary.device_id)
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut updates = Vec::with_capacity(fetched.len());
+    for device in fetched {
+        seen.insert(device.device_id.clone());
+        if directory
+            .get(&device.device_id)
+            .is_some_and(|record| record.session_revoked)
+        {
+            continue;
+        }
+        updates.push(directory.update_device(
+            device.device_id.clone(),
+            device.label.clone(),
+            device.key.clone(),
+            device.verified,
+            device.cross_signed_by_owner,
+        ));
+    }
+    for device_id in before_ids {
+        if seen.contains(&device_id) {
+            continue;
+        }
+        if directory
+            .get(&device_id)
+            .is_some_and(|record| record.session_revoked)
+        {
+            continue;
+        }
+        if let Ok(update) = directory.revoke_matrix_session(&device_id) {
+            updates.push(update);
+        }
+    }
+    updates
+}
+
+fn apply_adapter_device_directory_refresh(
+    adapter: &mut MatrixAdapter,
+    mut updates: Vec<DeviceUpdate>,
+) -> Vec<DeviceUpdate> {
+    for update in &mut updates {
+        if update.cancels_attempts()
+            && let Some(device_id) = update.device_id.clone()
+        {
+            adapter
+                .enrollment
+                .remove_approver(&mut adapter.directory, &device_id);
+        }
+        let _ = adapter.enrollment.handle_device_update(update);
+    }
+    let epoch = adapter.directory.epoch();
+    for update in &mut updates {
+        update.epoch = epoch;
+    }
+    updates
 }
 
 /// Logged-in account confirmation from `whoami`.
@@ -1130,7 +1222,15 @@ impl SdkMatrix {
             .sync_once(settings)
             .await
             .map_err(map_sdk_error)?;
-        if !self.client.rooms().is_empty() {
+        let room_notifications_present = response.rooms.joined.values().any(|room| {
+            room.unread_notifications.notification_count > 0
+                || room.unread_notifications.highlight_count > 0
+        });
+        if !response.rooms.is_empty()
+            || !response.notifications.is_empty()
+            || room_notifications_present
+            || !self.client.rooms().is_empty()
+        {
             return Err(self.fail_privacy(PrivacyViolation::RoomContent));
         }
         if !response.presence.is_empty() {
@@ -1228,27 +1328,19 @@ impl SdkMatrix {
     }
 
     /// Fetches refreshed device keys and applies them to the pinned directory.
+    /// Devices missing from the fetched directory have their sessions revoked.
     pub async fn refresh_device_directory(
         &self,
         own_user: &UserId,
         directory: &mut DeviceDirectory,
     ) -> Result<Vec<DeviceUpdate>, SdkError> {
         let fetched = self.fetch_device_directory(own_user).await?;
-        let mut updates = Vec::with_capacity(fetched.len());
-        for device in fetched {
-            updates.push(directory.update_device(
-                device.device_id,
-                device.label,
-                device.key,
-                device.verified,
-                device.cross_signed_by_owner,
-            ));
-        }
-        Ok(updates)
+        Ok(apply_device_directory_refresh(directory, &fetched))
     }
 
-    /// Refreshes device keys directly into the adapter directory and cancels
-    /// enrollment attempts for devices whose key or verification changed.
+    /// Refreshes device keys directly into the adapter directory, removes
+    /// approver authority, revokes derived grants and cancels enrollment
+    /// attempts for devices whose key, verification or session changed.
     pub async fn refresh_adapter_device_directory(
         &self,
         adapter: &mut MatrixAdapter,
@@ -1256,10 +1348,7 @@ impl SdkMatrix {
         let updates = self
             .refresh_device_directory(&adapter.own_user, &mut adapter.directory)
             .await?;
-        for update in &updates {
-            let _ = adapter.enrollment.handle_device_update(update);
-        }
-        Ok(updates)
+        Ok(apply_adapter_device_directory_refresh(adapter, updates))
     }
 
     /// Requests SAS verification with an existing verified client device.
@@ -1380,6 +1469,27 @@ fn confirmation_action(state: &SasState, own_confirmation_sent: bool) -> Result<
             "SAS symbols are not ready for confirmation".into(),
         )),
     }
+}
+
+/// Checks whether the caller may send SAS confirmation without mutating the
+/// flow on premature or conflicting attempts. Only a previous confirmation
+/// delivery failure is sticky; rejecting an early `confirm` must leave the
+/// active handshake able to continue to `KeysExchanged`.
+fn confirmation_decision(
+    state: Option<&SasState>,
+    own_confirmation_sent: bool,
+    terminal_failure: &mut Option<String>,
+) -> Result<bool, SdkError> {
+    if let Some(reason) = terminal_failure.as_deref() {
+        return Err(SdkError::VerificationDenied(reason.to_owned()));
+    }
+    if own_confirmation_sent {
+        return Ok(false);
+    }
+    let state = state.ok_or_else(|| {
+        SdkError::VerificationUnsupported("SAS symbols are not ready for confirmation".into())
+    })?;
+    confirmation_action(state, own_confirmation_sent)
 }
 
 fn apply_confirmation_result(
@@ -1571,26 +1681,20 @@ impl SdkVerification {
     ///
     /// Refuses to confirm unless the SAS state is exactly `KeysExchanged`.
     pub async fn confirm(&mut self) -> Result<VerificationSnapshot, SdkError> {
-        if let Some(reason) = &self.terminal_failure {
-            return Err(SdkError::VerificationDenied(reason.clone()));
-        }
         self.refresh_sas();
-        if self.own_confirmation_sent {
-            return Ok(self.snapshot());
-        }
-        let sas = self.sas.clone().ok_or_else(|| {
-            SdkError::VerificationUnsupported("SAS symbols are not ready for confirmation".into())
-        })?;
-        let should_send = match confirmation_action(&sas.state(), self.own_confirmation_sent) {
-            Ok(should_send) => should_send,
-            Err(error) => {
-                self.mark_terminal_failure(&error.to_string());
-                return Err(error);
-            }
-        };
+        let sas = self.sas.clone();
+        let state = sas.as_ref().map(|sas| sas.state());
+        let should_send = confirmation_decision(
+            state.as_ref(),
+            self.own_confirmation_sent,
+            &mut self.terminal_failure,
+        )?;
         if !should_send {
             return Ok(self.snapshot());
         }
+        let sas = sas.ok_or_else(|| {
+            SdkError::VerificationUnsupported("SAS symbols are not ready for confirmation".into())
+        })?;
         let send_result = sas.confirm().await.map_err(map_sdk_error);
         apply_confirmation_result(
             send_result,
@@ -1797,6 +1901,127 @@ fn classify_refresh_error(error: &matrix_sdk::RefreshTokenError) -> RefreshClass
     }
 }
 
+/// Validates a freshly authenticated OAuth session and builds credentials.
+/// Any error after the SDK installed the session triggers a best-effort logout
+/// so a server-side session is never leaked on local validation failures.
+async fn complete_oauth_login(
+    client: &Client,
+    expected_user: Option<&UserId>,
+    expected_device: Option<&str>,
+    homeserver: &str,
+    state_dir: &Path,
+) -> Result<SdkSessionInfo, SdkError> {
+    let result = async {
+        let meta = client.session_meta().ok_or(SdkError::NotLoggedIn)?;
+        let whoami = client.whoami().await.map_err(map_http_error)?;
+        let whoami_user = whoami.user_id.as_str();
+        let whoami_device = whoami.device_id.as_ref().map(|d| d.as_str());
+        let meta_device = meta.device_id.as_str();
+        let expected_ok = expected_user.is_none_or(|expected| expected.as_str() == whoami_user);
+        if whoami_user != meta.user_id.as_str()
+            || whoami_device != Some(meta_device)
+            || expected_device.is_some_and(|expected| meta_device != expected)
+            || !expected_ok
+            || whoami.is_guest
+        {
+            return Err(SdkError::AccountMismatch);
+        }
+        if !client.rooms().is_empty() {
+            return Err(stored_room_content_failure(state_dir));
+        }
+        let session = client.oauth().full_session().ok_or(SdkError::NotLoggedIn)?;
+        let session_json =
+            serde_json::to_string(&session).map_err(|_| SdkError::MalformedSession)?;
+        let whoami = WhoAmI {
+            user_id: UserId::parse(whoami_user).map_err(SdkError::Identity)?,
+            device_id: whoami_device
+                .map(DeviceId::parse)
+                .transpose()
+                .map_err(SdkError::Identity)?,
+            is_guest: whoami.is_guest,
+        };
+        let credentials = Credentials {
+            user_id: whoami.user_id.clone(),
+            device_id: whoami.device_id.clone().ok_or(SdkError::AccountMismatch)?,
+            homeserver: homeserver.to_owned(),
+            access_token: session.user.tokens.access_token.clone(),
+            refresh_token: session.user.tokens.refresh_token.clone(),
+            oauth_session_json: Some(session_json),
+            saved_at_ms: 0,
+        };
+        Ok(SdkSessionInfo {
+            whoami,
+            credentials,
+        })
+    }
+    .await;
+    if result.is_err() {
+        best_effort_logout(client).await;
+    }
+    result
+}
+
+fn login_installed_tokens(
+    before: Option<&matrix_sdk::SessionTokens>,
+    after: Option<&matrix_sdk::SessionTokens>,
+) -> bool {
+    after.is_some() && after != before
+}
+
+async fn best_effort_logout(client: &Client) {
+    if client.logout().await.is_ok() {
+        return;
+    }
+    if revoke_oauth_token_direct(client).await {
+        return;
+    }
+    // Fallback for OAuth setups whose revocation endpoint cannot be used from
+    // this client: revoke the server-side Matrix session with the bearer token.
+    let _ = client
+        .send(matrix_sdk::ruma::api::client::session::logout::v3::Request::new())
+        .await;
+}
+
+async fn revoke_oauth_token_direct(client: &Client) -> bool {
+    let oauth = client.oauth();
+    let Some(client_id) = oauth.client_id() else {
+        return false;
+    };
+    let Some(tokens) = client.session_tokens() else {
+        return false;
+    };
+    let Ok(metadata) = oauth.server_metadata().await else {
+        return false;
+    };
+    let allow_http = client.homeserver().scheme() == "http";
+    let Ok(http) = reqwest::Client::builder()
+        .https_only(!allow_http)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(mut encoded) = reqwest::Url::parse("https://placeholder.invalid/") else {
+        return false;
+    };
+    {
+        let mut query = encoded.query_pairs_mut();
+        query.append_pair("token", &tokens.access_token);
+        query.append_pair("token_type_hint", "access_token");
+        query.append_pair("client_id", client_id.as_str());
+    }
+    let body = encoded.query().unwrap_or_default().to_owned();
+    matches!(
+        http.post(metadata.revocation_endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await,
+        Ok(response) if response.status().is_success()
+    )
+}
+
 /// Device-code login handle exposing only user-safe verification fields.
 pub struct SdkDeviceCodeLogin {
     inner: DeviceCodeLogin,
@@ -1840,65 +2065,34 @@ impl SdkDeviceCodeLogin {
     }
 
     /// Waits for device authorization and confirms the resulting account and
-    /// device through `whoami`. Mismatch cancels the session.
+    /// device through `whoami`. Every post-auth failure performs a best-effort
+    /// logout so no server session is leaked.
     pub async fn finish(self) -> Result<SdkSessionInfo, SdkError> {
         let expected_device = self.inner.device_id().as_str().to_owned();
-        self.inner.finish().await.map_err(map_device_code_error)?;
-        let meta = self.client.session_meta().ok_or(SdkError::NotLoggedIn)?;
-        let whoami = self.client.whoami().await.map_err(map_http_error)?;
-        let whoami_user = whoami.user_id.as_str();
-        let whoami_device = whoami.device_id.as_ref().map(|d| d.as_str());
-        let meta_device = meta.device_id.as_str();
-        let expected_ok = self
-            .expected_user
-            .as_ref()
-            .is_none_or(|expected| expected.as_str() == whoami_user);
-        if whoami_user != meta.user_id.as_str()
-            || whoami_device != Some(meta_device)
-            || meta_device != expected_device
-            || !expected_ok
-            || whoami.is_guest
-        {
-            let _ = self.client.logout().await;
-            return Err(SdkError::AccountMismatch);
+        let tokens_before = self.client.session_tokens();
+        if let Err(error) = self.inner.finish().await {
+            if login_installed_tokens(
+                tokens_before.as_ref(),
+                self.client.session_tokens().as_ref(),
+            ) {
+                best_effort_logout(&self.client).await;
+            }
+            return Err(map_device_code_error(error));
         }
-        if !self.client.rooms().is_empty() {
-            let _ = self.client.logout().await;
-            return Err(stored_room_content_failure(&self.state_dir));
-        }
-        let session = self
-            .client
-            .oauth()
-            .full_session()
-            .ok_or(SdkError::NotLoggedIn)?;
-        let session_json =
-            serde_json::to_string(&session).map_err(|_| SdkError::MalformedSession)?;
-        let whoami = WhoAmI {
-            user_id: UserId::parse(whoami_user).map_err(SdkError::Identity)?,
-            device_id: whoami_device
-                .map(DeviceId::parse)
-                .transpose()
-                .map_err(SdkError::Identity)?,
-            is_guest: whoami.is_guest,
-        };
-        let credentials = Credentials {
-            user_id: whoami.user_id.clone(),
-            device_id: whoami.device_id.clone().ok_or(SdkError::AccountMismatch)?,
-            homeserver: self.homeserver.clone(),
-            access_token: session.user.tokens.access_token.clone(),
-            refresh_token: session.user.tokens.refresh_token.clone(),
-            oauth_session_json: Some(session_json),
-            saved_at_ms: 0,
-        };
-        Ok(SdkSessionInfo {
-            whoami,
-            credentials,
-        })
+        complete_oauth_login(
+            &self.client,
+            self.expected_user.as_ref(),
+            Some(&expected_device),
+            &self.homeserver,
+            &self.state_dir,
+        )
+        .await
     }
 }
 
-/// Browser PKCE login handle. The URL is safe to open in the browser; the
-/// CSRF state is kept internal.
+/// Browser PKCE login handle. The authorization URL is intended to be opened
+/// in the browser and includes the OAuth `state` query parameter; Debug output
+/// removes that parameter and redacts the internal CSRF state field.
 pub struct SdkBrowserPkceLogin {
     client: Client,
     url: String,
@@ -1908,10 +2102,30 @@ pub struct SdkBrowserPkceLogin {
     state_dir: PathBuf,
 }
 
+fn redacted_authorization_url_for_debug(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return "<invalid-url>".to_owned();
+    };
+    let retained: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(key, _)| key != "state")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    parsed.set_query(None);
+    if !retained.is_empty() {
+        let mut query = parsed.query_pairs_mut();
+        for (key, value) in retained {
+            query.append_pair(&key, &value);
+        }
+    }
+    parsed.set_fragment(None);
+    parsed.to_string()
+}
+
 impl std::fmt::Debug for SdkBrowserPkceLogin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SdkBrowserPkceLogin")
-            .field("url", &self.url)
+            .field("url", &redacted_authorization_url_for_debug(&self.url))
             .field("state", &"<redacted>")
             .finish()
     }
@@ -1930,62 +2144,34 @@ impl SdkBrowserPkceLogin {
     }
 
     /// Completes browser login from the redirected URL/query and confirms the
-    /// account/device through `whoami`.
+    /// account/device through `whoami`. Every post-auth failure performs a
+    /// best-effort logout so no server session is leaked.
     pub async fn finish(self, redirected: &str) -> Result<SdkSessionInfo, SdkError> {
         let url = reqwest::Url::parse(redirected).map_err(|_| SdkError::Encoding)?;
-        self.client
+        let tokens_before = self.client.session_tokens();
+        if self
+            .client
             .oauth()
             .finish_login(UrlOrQuery::from(url))
             .await
-            .map_err(|_| SdkError::LoginFailed)?;
-        let meta = self.client.session_meta().ok_or(SdkError::NotLoggedIn)?;
-        let whoami = self.client.whoami().await.map_err(map_http_error)?;
-        let expected_ok = self
-            .expected_user
-            .as_ref()
-            .is_none_or(|expected| expected.as_str() == whoami.user_id.as_str());
-        if whoami.user_id.as_str() != meta.user_id.as_str()
-            || whoami.device_id.as_ref().map(|d| d.as_str()) != Some(meta.device_id.as_str())
-            || !expected_ok
-            || whoami.is_guest
+            .is_err()
         {
-            let _ = self.client.logout().await;
-            return Err(SdkError::AccountMismatch);
+            if login_installed_tokens(
+                tokens_before.as_ref(),
+                self.client.session_tokens().as_ref(),
+            ) {
+                best_effort_logout(&self.client).await;
+            }
+            return Err(SdkError::LoginFailed);
         }
-        if !self.client.rooms().is_empty() {
-            let _ = self.client.logout().await;
-            return Err(stored_room_content_failure(&self.state_dir));
-        }
-        let session = self
-            .client
-            .oauth()
-            .full_session()
-            .ok_or(SdkError::NotLoggedIn)?;
-        let session_json =
-            serde_json::to_string(&session).map_err(|_| SdkError::MalformedSession)?;
-        let whoami = WhoAmI {
-            user_id: UserId::parse(whoami.user_id.as_str()).map_err(SdkError::Identity)?,
-            device_id: whoami
-                .device_id
-                .as_ref()
-                .map(|d| DeviceId::parse(d.as_str()))
-                .transpose()
-                .map_err(SdkError::Identity)?,
-            is_guest: whoami.is_guest,
-        };
-        let credentials = Credentials {
-            user_id: whoami.user_id.clone(),
-            device_id: whoami.device_id.clone().ok_or(SdkError::AccountMismatch)?,
-            homeserver: self.homeserver.clone(),
-            access_token: session.user.tokens.access_token.clone(),
-            refresh_token: session.user.tokens.refresh_token.clone(),
-            oauth_session_json: Some(session_json),
-            saved_at_ms: 0,
-        };
-        Ok(SdkSessionInfo {
-            whoami,
-            credentials,
-        })
+        complete_oauth_login(
+            &self.client,
+            self.expected_user.as_ref(),
+            None,
+            &self.homeserver,
+            &self.state_dir,
+        )
+        .await
     }
 }
 
@@ -3401,6 +3587,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sdk_rejects_invite_leave_knock_and_notification_sync_shapes() {
+        let cases = [
+            (
+                "invite",
+                serde_json::json!({
+                    "join": {},
+                    "invite": {"!invite:example.org": {"invite_state": {"events": []}}},
+                    "leave": {},
+                    "knock": {}
+                }),
+            ),
+            (
+                "leave",
+                serde_json::json!({
+                    "join": {},
+                    "invite": {},
+                    "leave": {"!leave:example.org": {}},
+                    "knock": {}
+                }),
+            ),
+            (
+                "knock",
+                serde_json::json!({
+                    "join": {},
+                    "invite": {},
+                    "leave": {},
+                    "knock": {"!knock:example.org": {"knock_state": {"events": []}}}
+                }),
+            ),
+            (
+                "notifications",
+                serde_json::json!({
+                    "join": {
+                        "!room:example.org": {
+                            "unread_notifications": {
+                                "notification_count": 1,
+                                "highlight_count": 1
+                            },
+                            "unread_thread_notifications": {
+                                "$thread:example.org": {"notification_count": 1}
+                            }
+                        }
+                    },
+                    "invite": {},
+                    "leave": {},
+                    "knock": {}
+                }),
+            ),
+        ];
+        for (name, rooms) in cases {
+            let mut body = sync_response_with_event(&format!("batch-{name}"), false);
+            body["rooms"] = rooms;
+            let harness = local_sdk_harness(body).await;
+            let error = harness
+                .sdk
+                .sync_once_with_plan(&SyncSettingsPlan::filtered())
+                .await
+                .expect_err("room response shape must be rejected");
+            assert!(
+                matches!(error, SdkError::Privacy(PrivacyViolation::RoomContent)),
+                "{name}: unexpected error {error:?}"
+            );
+            assert!(
+                harness.sdk.is_store_poisoned(),
+                "{name}: store must be poisoned"
+            );
+            assert!(
+                store_is_poisoned(&harness.temp.0),
+                "{name}: marker must persist"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn sdk_sets_and_verifies_own_device_display_name_through_authenticated_api() {
         let harness = local_sdk_harness(sync_response_with_event("batch-rename", false)).await;
         let own = DeviceId::parse("LOCAL").unwrap();
@@ -3493,11 +3753,42 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[test]
-    fn sdk_browser_prompt_debug_redacts_state() {
-        // No network; just check registration metadata construction helper.
-        let data = client_registration_data(vec![OAuthGrantType::DeviceCode]).unwrap();
-        assert!(format!("{data:?}").contains("metadata"));
+    #[tokio::test]
+    async fn sdk_browser_prompt_debug_redacts_state() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-sdk-pkce-debug-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ensure_private_directory(&base).unwrap();
+        let sdk = connect_offline(&base).await.expect("offline connect");
+        let secret_state = "test-fixture-pkce-csrf-state-secret";
+        let login = SdkBrowserPkceLogin {
+            client: sdk.client.clone(),
+            url: format!(
+                "https://matrix.example.org/oauth/authorize?response_type=code\
+                 &client_id=mxcat&redirect_uri=https%3A%2F%2Fapp.example.org%2Fcallback\
+                 &state={secret_state}&code_challenge=test-fixture-challenge\
+                 &code_challenge_method=S256"
+            ),
+            state: matrix_sdk::authentication::oauth::CsrfToken::new(secret_state.to_owned()),
+            expected_user: None,
+            homeserver: sdk.homeserver.base_url().to_owned(),
+            state_dir: base.clone(),
+        };
+        let debug = format!("{login:?}");
+        assert!(debug.contains("SdkBrowserPkceLogin"));
+        assert!(debug.contains("https://matrix.example.org/oauth/authorize?"));
+        assert!(debug.contains("client_id=mxcat"));
+        assert!(debug.contains("code_challenge_method=S256"));
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("state="));
+        assert!(!debug.contains(secret_state));
+        drop(sdk);
+        let _ = fs::remove_dir_all(&base);
     }
 
     struct ScriptedMockServer {
@@ -3516,6 +3807,15 @@ mod tests {
             whoami: Vec<(u16, String)>,
             sync: Vec<(u16, String)>,
             turn: Vec<(u16, String)>,
+        ) -> Self {
+            Self::start_with_scripts_and_revoke(whoami, sync, turn, 200)
+        }
+
+        fn start_with_scripts_and_revoke(
+            whoami: Vec<(u16, String)>,
+            sync: Vec<(u16, String)>,
+            turn: Vec<(u16, String)>,
+            revoke_status: u16,
         ) -> Self {
             let listener =
                 std::net::TcpListener::bind("127.0.0.1:0").expect("bind scripted mock homeserver");
@@ -3548,6 +3848,7 @@ mod tests {
                             &thread_whoami,
                             &thread_sync,
                             &thread_turn,
+                            revoke_status,
                         ),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
@@ -3585,6 +3886,7 @@ mod tests {
         whoami: &Mutex<std::collections::VecDeque<(u16, String)>>,
         sync: &Mutex<std::collections::VecDeque<(u16, String)>>,
         turn: &Mutex<std::collections::VecDeque<(u16, String)>>,
+        revoke_status: u16,
     ) {
         use std::io::Read;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -3670,13 +3972,35 @@ mod tests {
                 "issuer": base,
                 "authorization_endpoint": format!("{base}/oauth/authorize"),
                 "token_endpoint": format!("{base}/oauth/token"),
+                "device_authorization_endpoint": format!("{base}/oauth/device"),
+                "registration_endpoint": format!("{base}/oauth/register"),
                 "revocation_endpoint": format!("{base}/oauth/revoke"),
                 "response_types_supported": ["code"],
                 "response_modes_supported": ["query", "fragment"],
-                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "grant_types_supported": [
+                    "authorization_code",
+                    "refresh_token",
+                    "urn:ietf:params:oauth:grant-type:device_code"
+                ],
                 "code_challenge_methods_supported": ["S256"]
             });
             (200, metadata.to_string())
+        } else if method == "POST" && path.ends_with("/oauth/register") {
+            (200, r#"{"client_id":"test-fixture-client"}"#.to_owned())
+        } else if method == "POST" && path.ends_with("/oauth/device") {
+            (
+                200,
+                format!(
+                    r#"{{"device_code":"test-fixture-device-code","user_code":"TESTCODE","verification_uri":"{base}/verify","expires_in":600,"interval":1}}"#
+                ),
+            )
+        } else if method == "POST" && path.ends_with("/oauth/revoke") {
+            let body = if revoke_status == 200 {
+                "{}".to_owned()
+            } else {
+                r#"{"error":"temporarily_unavailable"}"#.to_owned()
+            };
+            (revoke_status, body)
         } else if method == "POST" && path.ends_with("/oauth/token") {
             (
                 200,
@@ -3699,6 +4023,221 @@ mod tests {
         );
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
+    }
+
+    #[tokio::test]
+    async fn sdk_device_code_finish_logs_out_when_post_auth_whoami_fails() {
+        let server = ScriptedMockServer::start(vec![
+            (
+                200,
+                r#"{"user_id":"@alice:example.org","device_id":"LOCAL","is_guest":false}"#
+                    .to_owned(),
+            ),
+            (
+                503,
+                r#"{"errcode":"M_UNKNOWN","error":"temporarily unavailable"}"#.to_owned(),
+            ),
+        ]);
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let login = sdk
+            .start_device_code_login(None)
+            .await
+            .expect("device code login starts");
+        let error = match login.finish().await {
+            Ok(_) => panic!("post-auth whoami failure must fail login"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, SdkError::HttpApi(503)),
+            "unexpected error: {error:?}"
+        );
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.ends_with("/oauth/token")),
+            "token grant must have been attempted: {requests:?}"
+        );
+        let whoami_count = requests
+            .iter()
+            .filter(|request| request.path.ends_with("/whoami"))
+            .count();
+        assert!(
+            whoami_count >= 2,
+            "SDK load_session and post-auth validation must both call whoami: {requests:?}"
+        );
+        let logout_requests: Vec<_> = requests
+            .iter()
+            .filter(|request| {
+                request.path.ends_with("/oauth/revoke") || request.path.ends_with("/logout")
+            })
+            .collect();
+        assert_eq!(
+            logout_requests.len(),
+            1,
+            "post-auth failure must revoke/logout the server session: {requests:?}"
+        );
+        let logout = logout_requests[0];
+        assert!(
+            logout
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-fixture-new-access")
+                || logout.body.contains("test-fixture-new-access"),
+            "logout must revoke the granted access token: {logout:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_device_load_session_whoami_failure_logs_out_after_token_exchange() {
+        let server = ScriptedMockServer::start(vec![(
+            503,
+            r#"{"errcode":"M_UNKNOWN","error":"temporarily unavailable"}"#.to_owned(),
+        )]);
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let login = sdk
+            .start_device_code_login(None)
+            .await
+            .expect("device code login starts");
+        let error = match login.finish().await {
+            Ok(_) => panic!("load_session whoami failure must fail login"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, SdkError::LoginFailed),
+            "unexpected error: {error:?}"
+        );
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.ends_with("/oauth/token")),
+            "token exchange must occur before load_session: {requests:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.path.ends_with("/whoami"))
+                .count(),
+            1,
+            "failure must occur inside SDK load_session: {requests:?}"
+        );
+        let revokes: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path.ends_with("/oauth/revoke"))
+            .collect();
+        assert_eq!(
+            revokes.len(),
+            1,
+            "post-exchange finish failure must revoke the granted token: {requests:?}"
+        );
+        assert!(revokes[0].body.contains("test-fixture-new-access"));
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.path.ends_with("/logout")),
+            "successful revocation must not trigger Matrix logout fallback: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_browser_load_session_whoami_failure_revokes_then_falls_back_to_logout() {
+        let server = ScriptedMockServer::start_with_scripts_and_revoke(
+            vec![(
+                503,
+                r#"{"errcode":"M_UNKNOWN","error":"temporarily unavailable"}"#.to_owned(),
+            )],
+            Vec::new(),
+            Vec::new(),
+            503,
+        );
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let login = sdk
+            .start_browser_pkce_login("https://app.example.org/callback", None, None)
+            .await
+            .expect("browser PKCE login starts");
+        let auth_url = reqwest::Url::parse(login.url()).expect("authorization URL");
+        let state = auth_url
+            .query_pairs()
+            .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+            .expect("state query parameter");
+        let redirect =
+            format!("https://app.example.org/callback?code=test-fixture-auth-code&state={state}");
+        let error = match login.finish(&redirect).await {
+            Ok(_) => panic!("load_session whoami failure must fail login"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, SdkError::LoginFailed),
+            "unexpected error: {error:?}"
+        );
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.ends_with("/oauth/token")),
+            "authorization code exchange must occur before load_session: {requests:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.path.ends_with("/whoami"))
+                .count(),
+            1,
+            "failure must occur inside SDK load_session: {requests:?}"
+        );
+        let revoke_index = requests
+            .iter()
+            .position(|request| request.path.ends_with("/oauth/revoke"))
+            .expect("failed revocation attempt");
+        let logout_index = requests
+            .iter()
+            .position(|request| request.path.ends_with("/logout"))
+            .expect("Matrix logout fallback");
+        assert!(
+            revoke_index < logout_index,
+            "Matrix logout must follow failed revocation: {requests:?}"
+        );
+        assert!(
+            requests[revoke_index]
+                .body
+                .contains("test-fixture-new-access")
+        );
+        assert!(
+            requests[logout_index]
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-fixture-new-access"),
+            "fallback logout must be authenticated with the granted token: {}",
+            requests[logout_index].headers
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_browser_invalid_state_does_not_logout_before_token_exchange() {
+        let server = ScriptedMockServer::start(Vec::new());
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let login = sdk
+            .start_browser_pkce_login("https://app.example.org/callback", None, None)
+            .await
+            .expect("browser PKCE login starts");
+        let error = match login
+            .finish("https://app.example.org/callback?code=test-fixture-code&state=wrong-state")
+            .await
+        {
+            Ok(_) => panic!("invalid state must fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, SdkError::LoginFailed));
+        let requests = server.requests();
+        assert!(
+            !requests.iter().any(|request| {
+                request.path.ends_with("/oauth/token")
+                    || request.path.ends_with("/oauth/revoke")
+                    || request.path.ends_with("/logout")
+            }),
+            "pre-exchange failure must not attempt token or logout: {requests:?}"
+        );
     }
 
     #[tokio::test]
@@ -4102,5 +4641,212 @@ mod tests {
             confirmation_action(&SasState::Confirmed, false).is_err(),
             "subsequent confirm must not treat Confirmed as success"
         );
+    }
+
+    #[test]
+    fn sdk_sas_premature_or_conflicting_confirm_does_not_poison_flow() {
+        let mut terminal_failure = None;
+        let error = confirmation_decision(Some(&SasState::Confirmed), false, &mut terminal_failure)
+            .expect_err("conflicting confirm must fail");
+        assert!(matches!(error, SdkError::VerificationDenied(_)));
+        assert!(
+            terminal_failure.is_none(),
+            "conflicting confirm without delivery failure must not poison the flow"
+        );
+
+        let error = confirmation_decision(None, false, &mut terminal_failure)
+            .expect_err("premature confirm before SAS exists must fail");
+        assert!(matches!(error, SdkError::VerificationUnsupported(_)));
+        assert!(
+            terminal_failure.is_none(),
+            "premature confirm must not poison the flow"
+        );
+
+        let keys_exchanged = SasState::KeysExchanged {
+            emojis: None,
+            decimals: (1, 2, 3),
+        };
+        assert!(
+            confirmation_decision(Some(&keys_exchanged), false, &mut terminal_failure)
+                .expect("keys exchange still allows confirmation")
+        );
+        assert!(terminal_failure.is_none());
+
+        terminal_failure = Some("SAS confirmation could not be delivered".to_owned());
+        let error = confirmation_decision(Some(&keys_exchanged), false, &mut terminal_failure)
+            .expect_err("existing delivery failure stays terminal");
+        assert!(matches!(error, SdkError::VerificationDenied(_)));
+    }
+
+    #[test]
+    fn directory_refresh_revokes_devices_missing_from_fetch() {
+        let mut directory = DeviceDirectory::new();
+        let stale = DeviceId::parse("STALE").unwrap();
+        let stale_key = DeviceKey::parse("stale-key").unwrap();
+        let fresh = DeviceId::parse("FRESH").unwrap();
+        let fresh_key = DeviceKey::parse("fresh-key").unwrap();
+        directory.update_device(stale.clone(), None, Some(stale_key.clone()), false, false);
+        directory.mark_verified(&stale, &stale_key, true).unwrap();
+        directory.trust_device(&stale, &stale_key, 1).unwrap();
+        assert!(directory.is_approved_with_key(&stale, &stale_key));
+
+        let updates = apply_device_directory_refresh(
+            &mut directory,
+            &[FetchedDevice {
+                device_id: fresh.clone(),
+                label: Some("Fresh".into()),
+                key: Some(fresh_key.clone()),
+                verified: true,
+                cross_signed_by_owner: true,
+            }],
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|update| update.device_id.as_ref() == Some(&stale) && update.session_revoked),
+            "missing device must yield a revocation update: {updates:?}"
+        );
+        let record = directory.get(&stale).unwrap();
+        assert!(record.session_revoked);
+        assert!(!directory.is_approved_with_key(&stale, &stale_key));
+        assert!(directory.is_verified_with_key(&fresh, &fresh_key));
+        assert!(directory.get(&fresh).unwrap().cross_signed_by_owner);
+    }
+
+    #[test]
+    fn adapter_directory_refresh_removes_approver_and_revokes_derived_grants() {
+        for admin_first in [true, false] {
+            let user = UserId::parse("@alice:example.org").unwrap();
+            let local = DeviceId::parse("LOCAL").unwrap();
+            let admin = DeviceId::parse("ADMIN").unwrap();
+            let old_admin_key = DeviceKey::parse("admin-key-old").unwrap();
+            let new_admin_key = DeviceKey::parse("admin-key-new").unwrap();
+            let peer = DeviceId::parse("PEER").unwrap();
+            let peer_key = DeviceKey::parse("peer-key").unwrap();
+            let mut adapter = MatrixAdapter::new(
+                user,
+                local,
+                5,
+                crate::adapter::EnrollmentConfig::default(),
+                Box::new(crate::OsRandom),
+            );
+            for (id, key) in [(&admin, &old_admin_key), (&peer, &peer_key)] {
+                adapter.update_device(id.clone(), None, Some(key.clone()), false, false);
+                adapter.directory.mark_verified(id, key, true).unwrap();
+            }
+            adapter.trust_device(&admin, &old_admin_key, 1).unwrap();
+            adapter
+                .enrollment
+                .add_approver(&adapter.directory, &admin)
+                .unwrap();
+            adapter
+                .directory
+                .apply_delegated_grant(
+                    &peer,
+                    &peer_key,
+                    admin.clone(),
+                    crate::identity::RequestId::from_bytes([3u8; 16]),
+                    2,
+                )
+                .unwrap();
+            assert!(adapter.directory.is_approved_with_key(&peer, &peer_key));
+            assert_eq!(adapter.enrollment.list_approvers().len(), 1);
+
+            let admin_fetch = FetchedDevice {
+                device_id: admin.clone(),
+                label: None,
+                key: Some(new_admin_key.clone()),
+                verified: true,
+                cross_signed_by_owner: false,
+            };
+            let peer_fetch = FetchedDevice {
+                device_id: peer.clone(),
+                label: None,
+                key: Some(peer_key.clone()),
+                verified: true,
+                cross_signed_by_owner: false,
+            };
+            let fetched = if admin_first {
+                [admin_fetch, peer_fetch]
+            } else {
+                [peer_fetch, admin_fetch]
+            };
+            let updates = apply_device_directory_refresh(&mut adapter.directory, &fetched);
+            assert!(
+                updates
+                    .iter()
+                    .any(|update| update.device_id.as_ref() == Some(&admin) && update.key_changed)
+            );
+            let updates = apply_adapter_device_directory_refresh(&mut adapter, updates);
+            assert!(adapter.enrollment.list_approvers().is_empty());
+            assert!(!adapter.directory.is_approved_with_key(&peer, &peer_key));
+            assert!(
+                !adapter
+                    .directory
+                    .is_approved_with_key(&admin, &new_admin_key)
+            );
+            assert!(
+                updates
+                    .iter()
+                    .all(|update| update.epoch == adapter.directory.epoch()),
+                "all updates must carry the final epoch for admin_first={admin_first}: {updates:?}"
+            );
+        }
+    }
+    fn serve_http_once(response: Vec<u8>) -> std::net::SocketAddr {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind one-shot test server");
+        let addr = listener.local_addr().expect("one-shot address");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::Read;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn resolve_homeserver_bounds_well_known_response_size() {
+        let host = ServerName::parse("example.org").unwrap();
+        let json = r#"{"m.homeserver":{"base_url":"https://matrix.example.org"}}"#;
+        assert_eq!(
+            identity::parse_well_known(&host, json).unwrap().base_url(),
+            "https://matrix.example.org"
+        );
+
+        let oversized_length = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_WELL_KNOWN_RESPONSE_BYTES + 1
+        );
+        let addr = serve_http_once(oversized_length.into_bytes());
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/.well-known/matrix/client"))
+            .send()
+            .await
+            .expect("response headers");
+        assert!(matches!(
+            read_bounded_well_known_body(response).await,
+            Err(SdkError::ResponseTooLarge)
+        ));
+
+        let mut header =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        header.extend(vec![b'a'; MAX_WELL_KNOWN_RESPONSE_BYTES + 1]);
+        let addr = serve_http_once(header);
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/.well-known/matrix/client"))
+            .send()
+            .await
+            .expect("streaming response");
+        assert!(matches!(
+            read_bounded_well_known_body(response).await,
+            Err(SdkError::ResponseTooLarge)
+        ));
     }
 }

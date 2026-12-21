@@ -21,6 +21,7 @@ enum FgMode {
     HoldRequest,
     StoreLockedHoldUnlock,
     StoreLockedHoldAttach,
+    AttachNotFound,
 }
 
 #[derive(Default)]
@@ -134,6 +135,20 @@ fn spawn_fake_foreground_server(
                                     }
                                 }
                             }
+                            FgMode::AttachNotFound => {
+                                {
+                                    let mut guard = state.lock().unwrap();
+                                    guard.request_seen = true;
+                                    guard.requests.push("job");
+                                }
+                                IpcResponse::Ok {
+                                    result: IpcResult::JobAccepted {
+                                        job: "c1".into(),
+                                        name: "foo".into(),
+                                        role: "connect".into(),
+                                    },
+                                }
+                            }
                         },
                         IpcRequest::Unlock { .. } => match mode {
                             FgMode::StoreLockedHoldUnlock => {
@@ -151,9 +166,9 @@ fn spawn_fake_foreground_server(
                                     },
                                 }
                             }
-                            FgMode::HoldRequest => IpcResponse::Error {
+                            FgMode::HoldRequest | FgMode::AttachNotFound => IpcResponse::Error {
                                 error: mxcat_runtime::IpcError::invalid_request(
-                                    "unexpected Unlock in hold-request mode",
+                                    "unexpected Unlock in this test mode",
                                 ),
                             },
                         },
@@ -162,6 +177,12 @@ fn spawn_fake_foreground_server(
                                 state.lock().unwrap().attach_seen = true;
                                 hold_connection_until_disconnect(&mut stream, &state).await;
                                 break;
+                            }
+                            FgMode::AttachNotFound => {
+                                state.lock().unwrap().attach_seen = true;
+                                IpcResponse::Error {
+                                    error: mxcat_runtime::IpcError::not_found("job not found"),
+                                }
                             }
                             FgMode::HoldRequest | FgMode::StoreLockedHoldUnlock => {
                                 IpcResponse::Ok {
@@ -231,6 +252,45 @@ fn foreground_held_request_signal_emits_interrupted_json() {
             state.lock().unwrap().disconnects >= 1
         }),
         "held foreground request connection was not closed on signal"
+    );
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn foreground_attach_not_found_reports_terminal_outcome_without_hanging() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_foreground_server(&rt, &env, "default", FgMode::AttachNotFound);
+    let session = ChildSession::spawn(
+        &env,
+        &[
+            "--json",
+            "connect",
+            "foo",
+            "-p",
+            "18080",
+            "--no-stun",
+            "--turn",
+            "off",
+        ],
+    );
+    let (status, stdout, stderr) = session.finish(Duration::from_secs(5));
+    assert_eq!(status.code(), Some(9), "stderr: {stderr}");
+    assert!(stdout.trim().is_empty(), "extra stdout: {stdout}");
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("DAEMON_FAILURE"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(9));
+    let message = errors[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("c1") && message.contains("before attach"),
+        "message: {message}"
+    );
+    assert!(
+        state.lock().unwrap().attach_seen,
+        "fake server did not receive Attach"
     );
     server.abort();
     let _ = std::fs::remove_file(socket);

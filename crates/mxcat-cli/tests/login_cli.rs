@@ -59,6 +59,7 @@ enum LoginMode {
 
 #[derive(Default)]
 struct ServerState {
+    login_calls: usize,
     polls: usize,
     cancels: usize,
     disconnects: usize,
@@ -112,6 +113,7 @@ fn spawn_fake_login_server(
                             strict_isolation,
                             device_name,
                         } => {
+                            state.lock().unwrap().login_calls += 1;
                             if strict_isolation {
                                 state.lock().unwrap().strict_isolation_seen = true;
                             }
@@ -476,6 +478,59 @@ fn login_cli_polls_and_prints_only_safe_prompt_fields() {
     );
     assert!(expected_default.contains(&hostname));
 
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn login_cli_rejects_overlong_passphrase_before_sending_login() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) = spawn_fake_login_server(&rt, &env, "default", LoginMode::Success);
+    let mut session = PtySession::spawn(
+        &env,
+        &["--json", "login", "--user", "@you:example.org"],
+        &[],
+    );
+    assert!(
+        session.wait_echo(false, Duration::from_secs(5)),
+        "passphrase prompt did not disable echo: {}",
+        session.output_text()
+    );
+    let mut overlong = "A".repeat(1025);
+    overlong.push_str("trailing-junk\n");
+    session.write_input(&overlong);
+    let status = session
+        .wait_exit(Duration::from_secs(10))
+        .expect("child did not exit")
+        .expect("exit code");
+    let pending = session.read_pending_input(Duration::from_millis(100));
+    assert!(
+        pending.is_empty(),
+        "overlong login passphrase left queued tty bytes: {pending:?}"
+    );
+    let result = session.finish(Duration::from_secs(5));
+    assert_eq!(
+        status, 2,
+        "overlong login passphrase must fail closed: {}",
+        result.output
+    );
+    assert!(
+        result.output.contains("INVALID_REQUEST") && result.output.contains("1024"),
+        "overlong login passphrase output: {}",
+        result.output
+    );
+    assert!(
+        !result.output.contains("trailing-junk") && !result.output.contains("AAAA"),
+        "queued login passphrase input was echoed or rendered: {}",
+        result.output
+    );
+    assert_eq!(
+        state.lock().unwrap().login_calls,
+        0,
+        "overlong passphrase must not reach Login"
+    );
+    assert!(!state.lock().unwrap().login_passphrase_seen);
     server.abort();
     let _ = std::fs::remove_file(socket);
 }

@@ -35,6 +35,147 @@ fn is_uri_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
 }
 
+fn is_known_uri_scheme_at(bytes: &[u8], start: usize) -> bool {
+    if start >= bytes.len() || !bytes[start].is_ascii_alphabetic() {
+        return false;
+    }
+    if start > 0 && is_uri_token_byte(bytes[start - 1]) {
+        return false;
+    }
+    let mut end = start + 1;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'+' | b'-' | b'.'))
+    {
+        end += 1;
+    }
+    if end >= bytes.len() || bytes[end] != b':' {
+        return false;
+    }
+    let scheme = &bytes[start..end];
+    [
+        b"turn".as_slice(),
+        b"turns".as_slice(),
+        b"stun".as_slice(),
+        b"stuns".as_slice(),
+        b"http".as_slice(),
+        b"https".as_slice(),
+        b"ws".as_slice(),
+        b"wss".as_slice(),
+    ]
+    .iter()
+    .any(|known| scheme.eq_ignore_ascii_case(known))
+}
+
+fn is_lookahead_hard_stop(byte: u8) -> bool {
+    byte.is_ascii_control() || byte.is_ascii_whitespace() || matches!(byte, b'"' | b',' | b';')
+}
+
+fn authority_looks_complete(bytes: &[u8]) -> bool {
+    let Some(colon) = bytes.iter().rposition(|byte| *byte == b':') else {
+        return false;
+    };
+    let host = &bytes[..colon];
+    let port = &bytes[colon + 1..];
+    !host.is_empty()
+        && !port.is_empty()
+        && port.iter().all(|byte| byte.is_ascii_digit())
+        && host.iter().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
+        })
+}
+
+fn comma_is_token_boundary(bytes: &[u8], next: usize) -> bool {
+    if is_known_uri_scheme_at(bytes, next) {
+        return true;
+    }
+    let mut end = next;
+    while end < bytes.len() && !is_lookahead_hard_stop(bytes[end]) {
+        end += 1;
+    }
+    let token = &bytes[next..end];
+    // A token containing `@` may be a malformed credential continuation,
+    // including one whose host omits the port. Treating it as a boundary fails
+    // open, so keep such tokens inside the current URI candidate.
+    !token.contains(&b'@')
+}
+
+/// Find the last `@` belonging to the current malformed URI candidate.
+///
+/// The lookahead is bounded to the current URI/token so a later unrelated
+/// `email@host` or second URI cannot redact the first URI and intervening text.
+fn bounded_lookahead_last_at(
+    bytes: &[u8],
+    authority_start: usize,
+    authority_end: usize,
+) -> Option<usize> {
+    let delimiter = *bytes.get(authority_end)?;
+    if matches!(delimiter, b',' | b';') {
+        return None;
+    }
+    if delimiter.is_ascii_control() || delimiter.is_ascii_whitespace() {
+        // Only cross whitespace when the prefix is not a complete host:port
+        // authority and the following token looks like a credential
+        // continuation containing `@` (with or without an explicit port).
+        if authority_looks_complete(&bytes[authority_start..authority_end]) {
+            return None;
+        }
+        let mut start = authority_end;
+        while start < bytes.len()
+            && (bytes[start].is_ascii_control() || bytes[start].is_ascii_whitespace())
+        {
+            start += 1;
+        }
+        if start >= bytes.len() || is_known_uri_scheme_at(bytes, start) {
+            return None;
+        }
+        let mut end = start;
+        let mut saw_at = false;
+        while end < bytes.len() && !is_lookahead_hard_stop(bytes[end]) {
+            let byte = bytes[end];
+            if saw_at && matches!(byte, b'/' | b'?' | b'#') {
+                break;
+            }
+            if !saw_at && end > start && is_known_uri_scheme_at(bytes, end) {
+                break;
+            }
+            if byte == b'@' {
+                saw_at = true;
+            }
+            end += 1;
+        }
+        let slice = &bytes[start..end];
+        return slice
+            .iter()
+            .rposition(|byte| *byte == b'@')
+            .map(|at| start + at);
+    }
+
+    // `/`, `?`, `#` and `"` are invalid delimiters inside a malformed
+    // authority before `@`; scan the current token only.
+    let mut end = authority_end;
+    if delimiter == b'"' {
+        end += 1;
+    }
+    let mut saw_at = false;
+    while end < bytes.len() && !is_lookahead_hard_stop(bytes[end]) {
+        let byte = bytes[end];
+        if saw_at && matches!(byte, b'/' | b'?' | b'#') {
+            break;
+        }
+        if !saw_at && end > authority_end && is_known_uri_scheme_at(bytes, end) {
+            break;
+        }
+        if byte == b'@' {
+            saw_at = true;
+        }
+        end += 1;
+    }
+    bytes[authority_end..end]
+        .iter()
+        .rposition(|byte| *byte == b'@')
+        .map(|offset| authority_end + offset)
+}
+
 /// Redact URI userinfo anywhere in a diagnostic string.
 ///
 /// Policy errors and provider messages may contain a raw URI plus surrounding
@@ -73,27 +214,62 @@ fn redact_uri_userinfo_text(text: &str) -> String {
         while authority_end < bytes.len() {
             let byte = bytes[authority_end];
             // RFC 3986 userinfo may contain sub-delims such as `, ; ' ) }` and
-            // IPv6 literals contain `]`; only actual authority delimiters and
-            // double-quote/whitespace end the authority scan. A diagnostic such
-            // as `turn:user;part,pass@host:3478` must redact through the last
-            // `@` before the real delimiter.
-            if byte.is_ascii_whitespace() || matches!(byte, b'/' | b'?' | b'#' | b'"') {
+            // IPv6 literals contain `]`; only actual authority delimiters,
+            // double-quote, control and whitespace end the authority scan. A
+            // diagnostic such as `turn:user;part,pass@host:3478` must redact
+            // through the last `@` before the real delimiter. A comma or
+            // semicolon after a complete host:port authority, or before
+            // another URI scheme, separates diagnostics/tokens.
+            if byte.is_ascii_control()
+                || byte.is_ascii_whitespace()
+                || matches!(byte, b'/' | b'?' | b'#' | b'"')
+            {
+                break;
+            }
+            if matches!(byte, b',' | b';')
+                && (is_known_uri_scheme_at(bytes, authority_end + 1)
+                    || (authority_looks_complete(&bytes[authority_start..authority_end])
+                        && comma_is_token_boundary(bytes, authority_end + 1)))
+            {
                 break;
             }
             authority_end += 1;
         }
-        if let Some(at) = bytes[authority_start..authority_end]
+        let last_at = bytes[authority_start..authority_end]
             .iter()
             .rposition(|byte| *byte == b'@')
-        {
+            .map(|offset| authority_start + offset);
+        // Only look across an invalid delimiter when no `@` has appeared in
+        // the current authority yet. Once userinfo is present, delimiters such
+        // as `/` or `?` start path/query text and later `@` characters there
+        // must stay untouched.
+        let last_at = last_at.or_else(|| {
+            (authority_end < bytes.len())
+                .then(|| bounded_lookahead_last_at(bytes, authority_start, authority_end))
+                .flatten()
+        });
+        if let Some(at) = last_at {
             out.push_str(&text[index..authority_start]);
             out.push_str("<redacted>@");
-            out.push_str(&text[authority_start + at + 1..authority_end]);
-            index = authority_end;
+            let host_start = at + 1;
+            let host_end = if at < authority_end {
+                authority_end
+            } else {
+                let mut end = host_start;
+                while end < bytes.len()
+                    && !is_lookahead_hard_stop(bytes[end])
+                    && !matches!(bytes[end], b'/' | b'?' | b'#')
+                {
+                    end += 1;
+                }
+                end
+            };
+            out.push_str(&text[host_start..host_end]);
+            index = host_end;
             continue;
         }
-        out.push_str(&text[index..=scheme_end]);
-        index = scheme_end + 1;
+        out.push_str(&text[index..authority_end]);
+        index = authority_end;
     }
     out
 }
@@ -227,14 +403,18 @@ pub struct StunServer {
 
 impl StunServer {
     /// Parse `stun:host:port` or `stun:[ipv6]:port`.
+    ///
+    /// The scheme is case-insensitive and canonicalized to lowercase in the
+    /// stored URI, matching TURN URI canonicalization.
     pub fn parse(uri: &str) -> Result<Self, PolicyError> {
         let safe_uri = redact_uri_userinfo(uri);
         validate_ascii_uri(uri, |_reason| PolicyError::InvalidStunUri(safe_uri.clone()))?;
-        let rest = if let Some(rest) = uri.strip_prefix("stun:") {
-            rest
-        } else {
+        let Some((scheme, rest)) = uri.split_once(':') else {
             return Err(PolicyError::UnsupportedStunScheme(safe_uri));
         };
+        if !scheme.eq_ignore_ascii_case("stun") {
+            return Err(PolicyError::UnsupportedStunScheme(safe_uri));
+        }
         if rest.contains('@') {
             return Err(PolicyError::StunCredentialsNotAllowed(safe_uri));
         }
@@ -250,14 +430,15 @@ impl StunServer {
             _ => PolicyError::InvalidStunHost(safe_uri.clone()),
         })?;
         let port = port.ok_or(PolicyError::StunMissingPort(safe_uri))?;
+        let canonical_host = canonical_host_text(&host);
         Ok(Self {
-            uri: uri.to_owned(),
+            uri: format!("stun:{canonical_host}:{port}"),
             host,
             port,
         })
     }
 
-    /// Original URI text, preserved unchanged.
+    /// Canonical lowercase-scheme URI with canonical host and port text.
     pub fn uri(&self) -> &str {
         &self.uri
     }
@@ -1648,6 +1829,14 @@ impl NetworkDisclosure {
     }
 }
 
+fn canonical_host_text(host: &IceHost) -> String {
+    match host {
+        IceHost::Dns(name) => name.to_ascii_lowercase(),
+        IceHost::V4(address) => address.to_string(),
+        IceHost::V6(address) => format!("[{address}]"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnScheme {
     Turn,
@@ -1696,11 +1885,7 @@ impl ParsedTurnUri {
             TurnScheme::Turn => "turn",
             TurnScheme::Turns => "turns",
         };
-        let host = match &self.host {
-            IceHost::Dns(name) => name.to_ascii_lowercase(),
-            IceHost::V4(address) => address.to_string(),
-            IceHost::V6(address) => format!("[{address}]"),
-        };
+        let host = canonical_host_text(&self.host);
         let port = match self.port {
             Some(port) => format!(":{port}"),
             None => String::new(),

@@ -9,7 +9,9 @@
 //! `AUTH_RESPONSE`, `AUTH_DENIED`) have a stricter 1 KiB cap and strict
 //! unknown-field validation. The deterministic contract lives in
 //! `mxcat_protocol::auth`; this runtime decoder mirrors it for the control
-//! channel without yet executing TOTP authorization.
+//! channel. Local-signaling listener and connector drivers execute TOTP
+//! authorization with these frames; callers without TOTP support reject
+//! decoded authorization frames fail-closed.
 
 use std::fmt;
 
@@ -18,6 +20,53 @@ use mxcat_protocol::limits::{
     MAX_AUTH_CONTROL_FRAME_BYTES, MAX_CONTROL_PAYLOAD_BYTES, MAX_TOTP_AUTHORIZATION_TIMEOUT_MS,
 };
 use serde::{Deserialize, Serialize};
+
+mod control_code_serde {
+    use std::fmt;
+
+    use serde::de::{self, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    use crate::store::SecretText;
+
+    pub(super) fn serialize<S>(value: &SecretText, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(value.expose())
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<SecretText, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct CodeVisitor;
+        impl Visitor<'_> for CodeVisitor {
+            type Value = SecretText;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a TOTP control code string")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                SecretText::from_bytes(value.as_bytes().to_vec())
+                    .ok_or_else(|| E::custom("invalid TOTP control code"))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                SecretText::from_bytes(value.into_bytes())
+                    .ok_or_else(|| E::custom("invalid TOTP control code"))
+            }
+        }
+        deserializer.deserialize_str(CodeVisitor)
+    }
+}
 
 /// Maximum accepted control-channel JSON frame.
 pub const MAX_CONTROL_FRAME_BYTES: usize = MAX_CONTROL_PAYLOAD_BYTES;
@@ -38,9 +87,9 @@ pub enum ControlError {
     /// Protocol major version is unsupported.
     #[error("unsupported control version")]
     UnsupportedVersion,
-    /// Authorization control message is malformed or not executable by this
-    /// runtime. Valid contract-layer AUTH frames still decode for tests and
-    /// future drivers; callers that do not implement TOTP reject them.
+    /// Authorization control message is malformed or rejected by a caller
+    /// without TOTP authorization support. Valid contract-layer AUTH frames
+    /// decode for local-signaling TOTP drivers and contract tests.
     #[error("authorization control message is invalid or unsupported")]
     ReservedAuthMessage,
     /// Unknown message type must fail closed.
@@ -149,7 +198,8 @@ pub enum ControlMessage {
         /// Echoed 128-bit challenge id.
         challenge: String,
         /// Six-digit ASCII code.
-        code: String,
+        #[serde(with = "control_code_serde")]
+        code: crate::store::SecretText,
     },
     /// Generic listener denial without a peer-visible reason.
     #[serde(rename = "AUTH_DENIED")]
@@ -427,7 +477,8 @@ impl ControlMessage {
                 validate_version(*v)?;
                 validate_session(session)?;
                 validate_challenge(challenge)?;
-                mxcat_protocol::TotpCode::new(code).map_err(|_| ControlError::Malformed)?;
+                mxcat_protocol::TotpCode::new(code.expose())
+                    .map_err(|_| ControlError::Malformed)?;
             }
             Self::AuthDenied {
                 v,
@@ -544,7 +595,7 @@ impl ControlMessage {
             v: CONTROL_VERSION,
             session: session.as_str().to_owned(),
             challenge: challenge.to_owned(),
-            code: code.to_owned(),
+            code: crate::store::SecretText::new(code),
         };
         message.validate()?;
         Ok(message)

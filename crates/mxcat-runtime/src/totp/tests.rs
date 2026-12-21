@@ -78,10 +78,14 @@ impl Drop for TestEnv {
     }
 }
 
+#[cfg(unix)]
 fn set_mode(path: &std::path::Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("mode");
 }
+
+#[cfg(not(unix))]
+fn set_mode(_path: &std::path::Path, _mode: u32) {}
 
 const TEST_PASSPHRASE: &str = "unit-test-passphrase-not-a-secret";
 
@@ -213,7 +217,18 @@ fn invalid_confirmations_discard_pending_and_lock_clears_pending() {
     let env = TestEnv::new("pending");
     let service = env.service();
     let started = service.init_begin("work", None, None, 1, 0).expect("begin");
-    let wrong = SecretText::new("000000");
+    let seed = pending_seed(&service, &started.enrollment_id);
+    let now = 1_700_000_010u64;
+    let valid_codes = [
+        code_for(seed, now.saturating_sub(30)),
+        code_for(seed, now),
+        code_for(seed, now + 30),
+    ];
+    let wrong_code = (0..1_000_000)
+        .map(|value| format!("{value:06}"))
+        .find(|candidate| !valid_codes.contains(candidate))
+        .expect("unused six-digit code");
+    let wrong = SecretText::new(wrong_code);
     for index in 0..2 {
         assert_eq!(
             service
@@ -813,6 +828,7 @@ fn encrypted_store_permissions_and_secret_hygiene() {
         qr
     };
     let root = service.inner.lock().unwrap().root.clone();
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&root).unwrap().permissions().mode() & 0o777;
@@ -835,9 +851,12 @@ fn encrypted_store_permissions_and_secret_hygiene() {
                 stack.push(path);
                 continue;
             }
-            use std::os::unix::fs::PermissionsExt;
-            let mode = metadata.permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "file permissions for {name}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = metadata.permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "file permissions for {name}");
+            }
             let bytes = fs::read(&path).expect("read file");
             let text = String::from_utf8_lossy(&bytes);
             assert!(!text.contains(&seed_hex), "seed hex leaked in {name}");
@@ -1898,6 +1917,7 @@ fn expired_rotate_confirm_preserves_old_generation() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn persistence_failed_rotate_confirm_preserves_old_generation() {
     if nix::unistd::geteuid().is_root() {
@@ -1982,6 +2002,7 @@ fn persistence_failed_rotate_confirm_preserves_old_generation() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn anchor_write_failed_rotate_confirm_rolls_back_and_preserves_old_generation() {
     if nix::unistd::geteuid().is_root() {

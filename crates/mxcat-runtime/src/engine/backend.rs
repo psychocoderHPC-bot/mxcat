@@ -828,7 +828,8 @@ impl ProductionMatrixBackend {
         })
     }
 
-    /// Configure login state storage for a live device-code login attempt.
+    /// Configure secure state storage used by live login and restore when a
+    /// request does not carry an explicit state directory and passphrase.
     #[cfg(feature = "matrix-sdk")]
     pub fn with_login_store(mut self, state_dir: std::path::PathBuf, passphrase: String) -> Self {
         self.inner.set_login_store(state_dir, passphrase);
@@ -1656,27 +1657,25 @@ mod production {
             .collect();
         let now = crate::engine::proto::now_ms();
         for device_id in device_ids {
-            if approved_ids.contains_key(device_id.as_str()) {
-                let record = directory.get(&device_id);
-                let Some(record) = record else { continue };
-                if record.session_revoked || record.verification != VerificationState::Verified {
-                    continue;
-                }
-                let Some(key) = record.key.clone() else {
-                    continue;
-                };
-                let expected = approved_ids[device_id.as_str()];
-                if key.full_fingerprint() != expected {
-                    continue;
-                }
+            let mut applied = false;
+            if let Some(expected) = approved_ids.get(device_id.as_str())
+                && let Some(record) = directory.get(&device_id)
+                && !record.session_revoked
+                && record.verification == VerificationState::Verified
+                && let Some(key) = record.key.clone()
+                && key.full_fingerprint() == *expected
+            {
+                applied = true;
                 if !record.approval.is_approved()
                     && directory.trust_device(&device_id, &key, now).is_ok()
                 {
                     changed.insert(device_id.as_str().to_owned());
                 }
-            } else if directory
-                .get(&device_id)
-                .is_some_and(|record| record.approval.is_approved())
+            }
+            if !applied
+                && directory
+                    .get(&device_id)
+                    .is_some_and(|record| record.approval.is_approved())
                 && matches!(directory.revoke_trust(&device_id), Ok(true))
             {
                 changed.insert(device_id.as_str().to_owned());
@@ -1800,7 +1799,32 @@ mod production {
             }
         };
         match refresh {
-            Ok(_) => Ok(()),
+            Ok(refreshed) => {
+                let device_matches = refreshed
+                    .whoami
+                    .device_id
+                    .as_ref()
+                    .is_some_and(|device| device == &live.own_device);
+                let credentials_match = refreshed.credentials.user_id == live.own_user
+                    && refreshed.credentials.device_id == live.own_device
+                    && refreshed.credentials.oauth_session_json.is_some()
+                    && homeserver_urls_equal(
+                        &refreshed.credentials.homeserver,
+                        live.sdk.homeserver().base_url(),
+                    );
+                if refreshed.whoami.user_id != live.own_user
+                    || !device_matches
+                    || refreshed.whoami.is_guest
+                    || !credentials_match
+                {
+                    let _ = live.sdk.logout().await;
+                    return Err(EngineError::LoginAccountMismatch(
+                        "session refresh changed account, device, homeserver, OAuth session or guest status; login required"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
             Err(RefreshClass::Terminal(reason)) => Err(EngineError::LoginRequired(format!(
                 "Matrix session refresh rejected: {reason}; run mxcat login"
             ))),
@@ -2620,7 +2644,11 @@ mod production {
                         let user_code = pending.user_code();
                         let expires_in_ms = pending.expires_in_ms();
                         let device_id = pending.device_id();
-                        let expected_device = MatrixDeviceId::parse(&device_id).ok();
+                        let expected_device = MatrixDeviceId::parse(&device_id).map_err(|err| {
+                            EngineError::Backend(format!(
+                                "device-code login returned an invalid device id: {err}"
+                            ))
+                        })?;
                         let (tx, rx) = oneshot::channel();
                         let cancel = CancellationToken::new();
                         let task_cancel = cancel.clone();
@@ -2645,7 +2673,7 @@ mod production {
                             let old = guard.replace(ProductionPendingLogin {
                                 sdk,
                                 expected_user: user_id,
-                                expected_device,
+                                expected_device: Some(expected_device),
                                 device_name: device_name.clone(),
                                 receiver: rx,
                                 task,
@@ -2884,9 +2912,7 @@ mod production {
                             // release it rather than leaking an orphan session.
                             #[cfg(test)]
                             self.install_failure_cleanups.fetch_add(1, Ordering::SeqCst);
-                            if !self.shutdown_token.is_cancelled() {
-                                let _ = pending.sdk.logout().await;
-                            }
+                            let _ = pending.sdk.logout().await;
                             return Err(error);
                         }
                     };
@@ -2952,11 +2978,22 @@ mod production {
                     .expect("live mutex poisoned")
                     .as_ref()
                     .map(|live| live.generation);
-                let Some(state_dir) = request.state_dir.clone() else {
-                    return Ok(RestoreOutcome::empty());
-                };
-                let Some(passphrase) = request.passphrase.clone() else {
-                    return Ok(RestoreOutcome::empty());
+                let (state_dir, passphrase) = {
+                    let guard = self.login_store.lock().await;
+                    match (&request.state_dir, &request.passphrase, guard.as_ref()) {
+                        (Some(state_dir), Some(passphrase), _) => {
+                            (state_dir.clone(), passphrase.expose().to_owned())
+                        }
+                        (_, _, Some(config)) => {
+                            (config.state_dir.clone(), config.passphrase.clone())
+                        }
+                        _ => {
+                            return Err(RestoreFailure::from(EngineError::BackendUnavailable(
+                                "session restore requires a configured secure store passphrase"
+                                    .into(),
+                            )));
+                        }
+                    }
                 };
                 let stored = request.credentials;
                 let matrix_credentials = sdk_credentials_from_stored(&stored)?;
@@ -2966,7 +3003,7 @@ mod production {
                     .ok_or_else(|| EngineError::InvalidRequest("invalid Matrix user id".into()))?;
                 let server_name = mxcat_matrix::identity::ServerName::parse(server)
                     .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
-                let mut config = SdkConfig::new(server_name, state_dir, passphrase.expose())
+                let mut config = SdkConfig::new(server_name, &state_dir, &passphrase)
                     .map_err(|err| EngineError::Backend(err.to_string()))?;
                 if let Ok(with_stored_override) =
                     config.clone().with_homeserver_override(&stored.homeserver)
@@ -3268,6 +3305,11 @@ mod production {
                     let recipient_device = MatrixDeviceId::parse(recipient).map_err(|_| {
                         EngineError::InvalidRequest("invalid recipient device".into())
                     })?;
+                    if message.to.as_str() != recipient_device.as_str() {
+                        return Err(EngineError::InvalidRequest(
+                            "protocol recipient does not match message target".into(),
+                        ));
+                    }
                     let bytes = message
                         .to_json_bytes()
                         .map_err(|err| EngineError::Protocol(err.to_string()))?;
@@ -3466,8 +3508,13 @@ mod production {
                             loop {
                                 match rx.try_recv() {
                                     Ok(SyncLoopEvent::Control(control)) => {
-                                        found = Some(control);
-                                        break;
+                                        if matches!(
+                                            &control,
+                                            super::super::sync::SyncControl::PrivacyPoisoned(_)
+                                        ) {
+                                            found = Some(control);
+                                            break;
+                                        }
                                     }
                                     Ok(SyncLoopEvent::Inbound(_)) => continue,
                                     Err(mpsc::error::TryRecvError::Empty)
@@ -3591,7 +3638,7 @@ mod production {
                                         %error,
                                         "rejected inbound protocol envelope"
                                     );
-                                    return Err(error);
+                                    continue;
                                 }
                             };
                             let sender = decoded.sender;
@@ -4574,6 +4621,53 @@ mod production {
             let _ = std::fs::remove_dir_all(&base);
         }
 
+        #[tokio::test]
+        async fn cancel_pending_login_discards_sdk_session() {
+            let base = std::env::temp_dir().join(format!(
+                "mxcat-runtime-discard-login-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let state_dir = base.join("profile");
+            let server = mxcat_matrix::identity::ServerName::parse("example.org").unwrap();
+            let config = SdkConfig::new(server, &state_dir, "passphrase")
+                .unwrap()
+                .with_homeserver_override("https://matrix.example.org")
+                .unwrap();
+            let sdk = Arc::new(
+                SdkMatrix::connect(&config)
+                    .await
+                    .expect("offline sdk connect"),
+            );
+            let cancel = CancellationToken::new();
+            let task_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                task_cancel.cancelled().await;
+            });
+            let (_tx, rx) = oneshot::channel();
+            let inner = ProductionInner::new();
+            *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                sdk,
+                expected_user: UserId::parse("@alice:example.org").unwrap(),
+                expected_device: Some(MatrixDeviceId::parse("DEV").unwrap()),
+                device_name: None,
+                receiver: rx,
+                task,
+                cancel,
+                expires_at_ms: 10_000,
+                homeserver: "https://matrix.example.org".to_owned(),
+            });
+            inner.cancel_pending_login().await;
+            assert!(inner.pending_login.lock().await.is_none());
+            assert_eq!(inner.pending_login_logout_calls.load(Ordering::SeqCst), 1);
+            assert!(inner.active_login_cancel.lock().await.is_none());
+            drop(inner);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
         #[test]
         fn sync_errors_are_classified_typed_without_payloads() {
             assert_eq!(
@@ -5070,6 +5164,55 @@ mod production {
             );
         }
 
+        #[test]
+        fn mismatched_approval_snapshot_revokes_stale_directory_approval() {
+            let device_id = MatrixDeviceId::parse("PEER").unwrap();
+            let key = DeviceKey::parse("curve-key-peer").unwrap();
+            let mut directory = DeviceDirectory::new();
+            directory.update_device(device_id.clone(), None, Some(key.clone()), true, false);
+            directory
+                .trust_device(&device_id, &key, 1)
+                .expect("initial trust");
+            let mismatched = ApprovalState {
+                schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
+                approved_devices: vec![ApprovedDevice {
+                    device_id: "PEER".into(),
+                    key_fingerprint: DeviceKey::parse("curve-key-other")
+                        .unwrap()
+                        .full_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                }],
+                approvers: Vec::new(),
+            };
+            let changed = apply_approvals_to_directory(&mut directory, &mismatched);
+            assert!(changed.contains("PEER"));
+            assert!(
+                !directory
+                    .get(&device_id)
+                    .is_some_and(|record| record.approval.is_approved())
+            );
+        }
+
+        #[tokio::test]
+        async fn poison_short_circuit_drops_pre_poison_trust_refreshed_control() {
+            let (inner, live, base) = offline_production_live("DEV", 1).await;
+            let (tx, rx) = mpsc::channel(4);
+            tx.send(SyncLoopEvent::Control(SyncControl::TrustRefreshed))
+                .await
+                .unwrap();
+            *inner.inbound_rx.lock().await = Some(rx);
+            inner.privacy_poisoned.store(true, Ordering::SeqCst);
+            let error = inner
+                .next_inbound()
+                .await
+                .expect_err("pre-poison TrustRefreshed must not be delivered");
+            assert!(matches!(error, EngineError::BackendUnavailable(_)));
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
         #[tokio::test]
         async fn queued_privacy_poison_control_is_delivered_when_flag_already_set() {
             let (inner, live, base) = offline_production_live("DEV", 1).await;
@@ -5457,6 +5600,63 @@ mod production {
                 "shutdown must clear the sync task handle"
             );
             gate.release();
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
+        async fn restore_session_without_store_material_fails_explicitly() {
+            let stored = StoredCredentials {
+                schema_version: CREDENTIALS_SCHEMA_VERSION,
+                user_id: "@alice:example.org".to_owned(),
+                device_id: "LOCAL".to_owned(),
+                homeserver: "https://matrix.example.org".to_owned(),
+                access_token: SecretText::new("access".to_owned()),
+                refresh_token: None,
+                oauth_session_json: Some(SecretText::new("{\"session\":\"stored\"}".to_owned())),
+                access_token_expires_at_ms: None,
+                saved_at_ms: 1,
+            };
+            let inner = ProductionInner::new();
+            let failure = inner
+                .restore_session(RestoreSessionRequest {
+                    credentials: stored,
+                    state_dir: None,
+                    passphrase: None,
+                    now_ms: 1,
+                })
+                .await
+                .expect_err("restore without store material must fail explicitly");
+            assert!(matches!(failure.error, EngineError::BackendUnavailable(_)));
+            assert!(
+                failure
+                    .error
+                    .to_string()
+                    .contains("secure store passphrase")
+            );
+            assert!(failure.refreshed_credentials.is_none());
+            assert!(inner.live_snapshot().is_none());
+        }
+
+        #[tokio::test]
+        async fn send_protocol_rejects_recipient_target_mismatch() {
+            let (inner, live, base) = offline_production_live("SELF", 1).await;
+            let request_id =
+                mxcat_core::RequestId::new("0123456789abcdef0123456789abcdef").unwrap();
+            let message = crate::engine::proto::message_discover(
+                "TARGET",
+                None,
+                &request_id,
+                crate::engine::proto::now_ms(),
+            )
+            .unwrap();
+            let error = inner
+                .send_protocol("OTHER", message)
+                .await
+                .expect_err("recipient and message target must match");
+            assert!(matches!(error, EngineError::InvalidRequest(_)));
+            assert!(error.to_string().contains("does not match message target"));
             drop(inner);
             drop(live);
             let _ = std::fs::remove_dir_all(&base);
