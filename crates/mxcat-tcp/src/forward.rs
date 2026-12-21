@@ -304,11 +304,11 @@ async fn finish_outbound(
     transport_out: &mpsc::Sender<Frame>,
     mut control_permit: Option<mpsc::OwnedPermit<Frame>>,
 ) -> Result<(), ForwardError> {
-    if shared.external.is_cancelled() {
-        return Ok(());
-    }
     let graceful = shared.graceful.load(Ordering::SeqCst);
     loop {
+        if shared.external.is_cancelled() {
+            return Err(ForwardError::Cancelled);
+        }
         if !control.has_pending() {
             return Ok(());
         }
@@ -320,31 +320,27 @@ async fn finish_outbound(
             Some(permit) => permit,
             None => match transport_out.clone().try_reserve_owned() {
                 Ok(permit) => permit,
-                Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(ForwardError::TransportClosed);
+                }
                 Err(mpsc::error::TrySendError::Full(sender)) => {
-                    if sending_reset {
-                        match tokio::time::timeout(TEARDOWN_FLUSH_TIMEOUT, sender.reserve_owned())
-                            .await
-                        {
-                            Ok(Ok(permit)) => permit,
-                            Ok(Err(_)) | Err(_) => return Ok(()),
-                        }
-                    } else {
-                        let reserved = tokio::select! {
-                            biased;
-                            () = shared.external.cancelled() => return Ok(()),
-                            result = sender.reserve_owned() => result,
-                        };
-                        match reserved {
-                            Ok(permit) => permit,
-                            Err(_) => return Ok(()),
-                        }
+                    let reserved = tokio::select! {
+                        biased;
+                        () = shared.external.cancelled() => return Err(ForwardError::Cancelled),
+                        result = tokio::time::timeout(
+                            TEARDOWN_FLUSH_TIMEOUT,
+                            sender.reserve_owned(),
+                        ) => result,
+                    };
+                    match reserved {
+                        Ok(Ok(permit)) => permit,
+                        Ok(Err(_)) | Err(_) => return Err(ForwardError::TransportClosed),
                     }
                 }
             },
         };
         if shared.external.is_cancelled() {
-            return Ok(());
+            return Err(ForwardError::Cancelled);
         }
         let Some(frame) = control.pop_next() else {
             return Ok(());
@@ -378,7 +374,7 @@ async fn outbound_pump(
 
     loop {
         if shared.external.is_cancelled() {
-            return Ok(());
+            return Err(ForwardError::Cancelled);
         }
         if shared.stop.is_cancelled() {
             return finish_outbound(shared, control, &transport_out, control_permit).await;
