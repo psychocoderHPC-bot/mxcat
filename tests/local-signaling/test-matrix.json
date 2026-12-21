@@ -535,7 +535,7 @@
       ],
       "runner": "runbook_b",
       "requirements": ["Linux VM", "sudo", "iproute2", "util-linux", "no existing mx-l/mx-c/mx-t/mx-d namespaces"],
-      "skip_rules": ["skip on ordinary/shared CI and whenever sudo, iproute2, existing-namespace check, or MXCAT_RUN_LOCAL_SIGNALING_NETNS is unavailable"],
+      "skip_rules": ["skip on ordinary/shared CI and whenever sudo, iproute2, existing-namespace check, or MXCAT_RUN_LOCAL_SIGNALING_NETNS is unavailable", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "four isolated namespaces with explicit links, no default IPv4/IPv6 routes, synthetic target directory created; cleanup recorded in LAB/created"
     },
     {
@@ -547,7 +547,7 @@
       ],
       "runner": "runbook_b",
       "requirements": ["Runbook B1 namespaces", "util-linux runuser"],
-      "skip_rules": ["skip when Runbook B privileges/tooling are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "skip_rules": ["skip when Runbook B privileges/tooling are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "each namespace has private HOME, runtime, state and config directories; host daemon is never reused"
     },
     {
@@ -561,7 +561,7 @@
       ],
       "runner": "runbook_b",
       "requirements": ["Runbook B1/B2", "feature-on mxcat binary", "preloaded fixture"],
-      "skip_rules": ["skip when Runbook B privileges/tooling/feature-on binary are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "skip_rules": ["skip when Runbook B privileges/tooling/feature-on binary are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "target, named service listener and shared application socket connector start without default routes or external STUN/TURN"
     },
     {
@@ -575,7 +575,7 @@
       ],
       "runner": "runbook_b",
       "requirements": ["Runbook B3 running", "curl", "feature-on mxcat binary with local status counters"],
-      "skip_rules": ["skip when Runbook B privileges/tooling/feature-on binary are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "skip_rules": ["skip when Runbook B privileges/tooling/feature-on binary are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "permitted body matches byte for byte; denied source increments connector denial counter; OPEN attempts and target dials unchanged; no wildcard TCP listener"
     },
     {
@@ -588,7 +588,7 @@
       ],
       "runner": "runbook_b",
       "requirements": ["Runbook B3/B4", "Runbook B1", "feature-on mxcat binary"],
-      "skip_rules": ["skip when Runbook B privileges/tooling/feature-on binary are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "skip_rules": ["skip when Runbook B privileges/tooling/feature-on binary are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "SOURCE_POLICY_REQUIRED, BIND_NOT_LOCAL, wildcard rejection, BIND_ADDRESS_REQUIRED, ADDRESS_IN_USE and restored /32 behavior recorded with exact codes"
     },
     {
@@ -601,7 +601,7 @@
       ],
       "runner": "runbook_b",
       "requirements": ["Runbook B namespaces", "multicast-capable veth link", "feature-on mxcat binary with mDNS"],
-      "skip_rules": ["skip when multicast interface/socket or Runbook B privileges/tooling are unavailable, or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "skip_rules": ["skip when multicast interface/socket or Runbook B privileges/tooling are unavailable, or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "connector starts before listener, discovers advertised port, repeats B4, stale SRV/generation test, multicast-disabled timeout, direct mode still independent"
     },
     {
@@ -613,7 +613,7 @@
       ],
       "runner": "runbook_b",
       "requirements": ["Runbook B namespaces and LAB/created manifest", "sudo", "iproute2"],
-      "skip_rules": ["skip when Runbook B privileges/tooling are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "skip_rules": ["skip when Runbook B privileges/tooling are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "only recorded lab namespaces removed; no unknown processes killed; fixture retained for review then disposed"
     },
     {
@@ -626,7 +626,7 @@
       ],
       "runner": "runbook_c",
       "requirements": ["rootless Podman", "fresh private Podman store", "no image pulls during test"],
-      "skip_rules": ["skip when Podman is absent, rootless networking/DNS is unsupported, or MXCAT_RUN_LOCAL_SIGNALING_PODMAN is not enabled"],
+      "skip_rules": ["skip when Podman is absent, rootless networking/DNS is unsupported, or MXCAT_RUN_LOCAL_SIGNALING_PODMAN is not enabled", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "two fresh private DNS-enabled networks with dedicated RFC 1918 subnets; actual interface names inspected"
     },
     {
@@ -639,7 +639,7 @@
       ],
       "runner": "runbook_c",
       "requirements": ["preloaded pinned test and target image digests", "Runbook C1 networks"],
-      "skip_rules": ["skip when Podman/preloaded pinned images or MXCAT_RUN_LOCAL_SIGNALING_PODMAN are unavailable"],
+      "skip_rules": ["skip when Podman/preloaded pinned images or MXCAT_RUN_LOCAL_SIGNALING_PODMAN are unavailable", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "target exposes synthetic marker on TCP 12345 only on container-facing address; each role mounts only its own credential directory"
     },
     {
@@ -653,7 +653,7 @@
       ],
       "runner": "runbook_c",
       "requirements": ["Runbook C2 containers", "feature-on mxcat binary", "getent", "ip", "curl"],
-      "skip_rules": ["skip when Podman/preloaded pinned images, required container tools, or MXCAT_RUN_LOCAL_SIGNALING_PODMAN are unavailable"],
+      "skip_rules": ["skip when Podman/preloaded pinned images, required container tools, or MXCAT_RUN_LOCAL_SIGNALING_PODMAN are unavailable", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "listener resolves alpakaContainer; connector has no target DNS/direct connectivity; marker matches and selected ICE path is verified"
     },
     {
@@ -665,7 +665,7 @@
       ],
       "runner": "runbook_c",
       "requirements": ["Runbook C3", "feature-on mxcat binary", "pinned target image digest"],
-      "skip_rules": ["skip when Podman/preloaded pinned images or MXCAT_RUN_LOCAL_SIGNALING_PODMAN are unavailable"],
+      "skip_rules": ["skip when Podman/preloaded pinned images or MXCAT_RUN_LOCAL_SIGNALING_PODMAN are unavailable", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "fresh stream through old listener fails after target address change without dialing new address; listener restart creates new generation and resolves marker again"
     },
     {
@@ -678,7 +678,7 @@
       ],
       "runner": "runbook_c",
       "requirements": ["Runbook C2/C3", "feature-on mxcat binary"],
-      "skip_rules": ["skip when Podman/preloaded pinned images or MXCAT_RUN_LOCAL_SIGNALING_PODMAN are unavailable"],
+      "skip_rules": ["skip when Podman/preloaded pinned images or MXCAT_RUN_LOCAL_SIGNALING_PODMAN are unavailable", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "host loopback access works with no public bind and an independent authenticated peer session"
     },
     {
@@ -691,7 +691,7 @@
       ],
       "runner": "runbook_c",
       "requirements": ["Runbook C resources", "rootless Podman"],
-      "skip_rules": ["skip when Podman resources are absent or MXCAT_RUN_LOCAL_SIGNALING_PODMAN is not enabled"],
+      "skip_rules": ["skip when Podman resources are absent or MXCAT_RUN_LOCAL_SIGNALING_PODMAN is not enabled", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "only test-created containers/networks removed; unsupported rootless networking or missing DNS recorded as SKIP with reason"
     }
   ]

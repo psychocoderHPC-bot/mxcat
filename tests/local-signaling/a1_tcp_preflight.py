@@ -58,24 +58,34 @@ def run_preflight() -> list[str]:
             try:
                 other.bind(addr)
             except OSError as exc:
-                assert exc.errno == errno.EADDRINUSE, exc
+                if exc.errno != errno.EADDRINUSE:
+                    raise RuntimeError(
+                        f"duplicate bind failed with unexpected errno {exc.errno}: {exc}"
+                    ) from exc
                 evidence.append("duplicate_bind=EADDRINUSE")
             else:
-                raise AssertionError("duplicate bind succeeded")
+                raise RuntimeError("duplicate bind succeeded")
         for source in ("127.0.0.2", "127.0.0.3"):
             with connect_from_source(addr, source) as client:
                 conn, peer = listener.accept()
                 with conn:
                     conn.settimeout(3)
-                    assert peer[0] == source, (peer, source)
+                    if peer[0] != source:
+                        raise RuntimeError(
+                            f"listener accepted peer {peer[0]!r}, expected {source!r}"
+                        )
                     client.sendall(b"request")
                     client.shutdown(socket.SHUT_WR)
                     with conn.makefile("rb") as reader:
-                        assert reader.read() == b"request"
+                        request = reader.read()
+                    if request != b"request":
+                        raise RuntimeError(f"listener read {request!r}, expected b'request'")
                     conn.sendall(b"response")
                     conn.shutdown(socket.SHUT_WR)
                     with client.makefile("rb") as reader:
-                        assert reader.read() == b"response"
+                        response = reader.read()
+                    if response != b"response":
+                        raise RuntimeError(f"client read {response!r}, expected b'response'")
                 evidence.append(f"source={source},reverse_after_eof=ok")
     return evidence
 

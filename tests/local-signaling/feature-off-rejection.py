@@ -14,15 +14,21 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 from harness_common import state_leaks
 
 HERE = Path(__file__).resolve().parent
+GENERATOR = HERE / "generate-fixture.sh"
+PROFILE = "lab-off"
+HELP_TIMEOUT = 10.0
+FIXTURE_TIMEOUT = 45.0
 
 
 def isolated_env(root: Path) -> dict[str, str]:
@@ -49,6 +55,218 @@ def first_line(text: str) -> str:
     return next((line.strip() for line in text.splitlines() if line.strip()), "")
 
 
+def process_group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def signal_process_group(pgid: int, sig: int) -> bool:
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def wait_process_group_gone(pgid: int, timeout: float = 1.5) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not process_group_alive(pgid):
+            return True
+        time.sleep(0.05)
+    return not process_group_alive(pgid)
+
+
+def cleanup_process_group(pgid: int, grace: float = 1.5) -> None:
+    if not signal_process_group(pgid, signal.SIGTERM):
+        return
+    if wait_process_group_gone(pgid, grace):
+        return
+    signal_process_group(pgid, signal.SIGKILL)
+    wait_process_group_gone(pgid, 1.0)
+
+
+def pid_running(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    rest = stat.rsplit(")", 1)[-1].split()
+    return len(rest) > 1 and rest[0] != "Z"
+
+
+def wait_pids_gone(pids: set[int], timeout: float = 1.5) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if all(not pid_running(pid) for pid in pids):
+            return True
+        time.sleep(0.05)
+    return all(not pid_running(pid) for pid in pids)
+
+
+def terminate_pids(pids: set[int], grace: float = 1.5) -> None:
+    pids = {pid for pid in pids if pid > 1 and pid != os.getpid()}
+    if not pids:
+        return
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if wait_pids_gone(pids, grace):
+        return
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    wait_pids_gone(pids, 1.0)
+
+
+def profile_daemon_pids(root: Path, profile: str) -> set[int]:
+    required_env = {
+        f"HOME={root / 'home'}".encode(),
+        f"XDG_RUNTIME_DIR={root / 'run'}".encode(),
+        f"XDG_STATE_HOME={root / 'state'}".encode(),
+        f"XDG_CONFIG_HOME={root / 'config'}".encode(),
+    }
+    pids: set[int] = set()
+    proc = Path("/proc")
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid == os.getpid():
+            continue
+        try:
+            environ = set((entry / "environ").read_bytes().split(b"\0"))
+            if not required_env.issubset(environ):
+                continue
+            args = [
+                part.decode("utf-8", errors="ignore")
+                for part in (entry / "cmdline").read_bytes().split(b"\0")
+                if part
+            ]
+        except OSError:
+            continue
+        if "daemon" not in args:
+            continue
+        try:
+            index = args.index("--profile")
+        except ValueError:
+            pass
+        else:
+            if index + 1 < len(args) and args[index + 1] != profile:
+                continue
+        pids.add(pid)
+    return pids
+
+
+def cleanup_new_daemons(root: Path, profile: str, before: set[int]) -> None:
+    terminate_pids(profile_daemon_pids(root, profile) - before)
+
+
+def run_with_process_group(proc: subprocess.Popen[str], timeout: float) -> tuple[int, str, str, bool]:
+    pgid = proc.pid
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout, stderr, False
+    except subprocess.TimeoutExpired:
+        signal_process_group(pgid, signal.SIGTERM)
+        try:
+            stdout, stderr = proc.communicate(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            signal_process_group(pgid, signal.SIGKILL)
+            stdout, stderr = proc.communicate()
+        return -1, stdout, stderr, True
+
+
+def run_process(cmd: list[str], timeout: float, env: dict[str, str] | None = None) -> dict[str, Any]:
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return {"returncode": -1, "stdout": "", "stderr": str(exc), "timed_out": False}
+    try:
+        returncode, stdout, stderr, timed_out = run_with_process_group(proc, timeout)
+    finally:
+        cleanup_process_group(proc.pid)
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+    return {
+        "returncode": returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "timed_out": timed_out,
+    }
+
+
+def run_isolated_command(cmd: list[str], root: Path, profile: str, timeout: float) -> dict[str, Any]:
+    env = isolated_env(root)
+    existing_daemons = profile_daemon_pids(root, profile)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return {
+            "returncode": -1,
+            "stdout": "",
+            "stderr": str(exc),
+            "timed_out": False,
+            "state_leaks": state_leaks(root),
+            "daemon_pids": [],
+            "process_group_alive": False,
+        }
+    try:
+        returncode, stdout, stderr, timed_out = run_with_process_group(proc, timeout)
+        leaks = state_leaks(root)
+        daemon_pids = sorted(profile_daemon_pids(root, profile) - existing_daemons)
+        group_alive = process_group_alive(proc.pid)
+    finally:
+        cleanup_process_group(proc.pid)
+        cleanup_new_daemons(root, profile, existing_daemons)
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+    return {
+        "returncode": returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "timed_out": timed_out,
+        "state_leaks": leaks,
+        "daemon_pids": daemon_pids,
+        "process_group_alive": group_alive,
+    }
+
+
 def _rejection_failures(
     stdout: str,
     stderr: str,
@@ -58,6 +276,8 @@ def _rejection_failures(
     expected_exit: int,
     leaks: list[str],
     expected_message_token: str,
+    daemon_pids: list[int] | None = None,
+    leftover_process_group: bool = False,
 ) -> tuple[list[str], str]:
     failures: list[str] = []
     if timed_out:
@@ -98,6 +318,10 @@ def _rejection_failures(
                     )
     if leaks:
         failures.append(f"left local state: {leaks}")
+    if daemon_pids:
+        failures.append(f"left daemon process(es) running: {daemon_pids}")
+    if leftover_process_group:
+        failures.append("left background process(es) in command process group")
     return failures, diagnostic
 
 
@@ -111,46 +335,29 @@ def run_command(
     expected_message_token: str,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    env = isolated_env(root)
-    cmd = [str(binary), "--profile", "lab-off", "--json", *args]
-    try:
-        completed = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout,
-            env=env,
-            check=False,
-        )
-        timed_out = False
-        returncode = completed.returncode
-        stdout = completed.stdout
-        stderr = completed.stderr
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        returncode = -1
-        stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
-    leaks = state_leaks(root)
+    cmd = [str(binary), "--profile", PROFILE, "--json", *args]
+    run = run_isolated_command(cmd, root, PROFILE, timeout)
+    leaks = run["state_leaks"]
     failures, diagnostic = _rejection_failures(
-        stdout,
-        stderr,
-        returncode,
-        timed_out,
+        run["stdout"],
+        run["stderr"],
+        run["returncode"],
+        run["timed_out"],
         expected_code,
         expected_exit,
         leaks,
         expected_message_token,
+        daemon_pids=run["daemon_pids"],
+        leftover_process_group=run["process_group_alive"],
     )
     return {
-        "command": " ".join([binary.name, "--profile", "lab-off", "--json", *args]),
-        "exit_status": returncode,
+        "command": " ".join([binary.name, "--profile", PROFILE, "--json", *args]),
+        "exit_status": run["returncode"],
         "expected_exit_status": expected_exit,
         "expected_code": expected_code,
         "diagnostic": diagnostic[:200],
         "state_leaks": leaks,
+        "daemon_pids": run["daemon_pids"],
         "status": "FAIL" if failures else "PASS",
         "failures": failures,
     }
@@ -183,16 +390,15 @@ def main() -> int:
         else:
             temporary_root = Path(tempfile.mkdtemp(prefix="mxcat-local-off-"))
             cleanup_lab = temporary_root / "lab"
-            generated = subprocess.run(
-                [str(HERE / "generate-fixture.sh"), "--out", str(cleanup_lab)],
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=45.0,
-                check=False,
+            generated = run_process(
+                [str(GENERATOR), "--out", str(cleanup_lab)],
+                timeout=FIXTURE_TIMEOUT,
             )
-            if generated.returncode != 0:
-                print(f"error: fixture generation failed: {generated.stderr.strip()}", file=sys.stderr)
+            if generated["timed_out"]:
+                print("error: fixture generation timed out", file=sys.stderr)
+                return 1
+            if generated["returncode"] != 0:
+                print(f"error: fixture generation failed: {generated['stderr'].strip()}", file=sys.stderr)
                 return 1
             fixture = cleanup_lab
 
@@ -243,25 +449,29 @@ def main() -> int:
                 results.append(result)
             # Default Matrix help must stay offline and must not create local state.
             help_root = base_root / "help"
-            help_env = isolated_env(help_root)
             help_failures: list[str] = []
             for label, help_args in (("help", ["--help"]), ("listen-help", ["listen", "--help"]),
                                      ("connect-help", ["connect", "--help"])):
-                completed = subprocess.run(
+                run = run_isolated_command(
                     [str(binary), *help_args],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=10.0,
-                    env=help_env,
-                    check=False,
+                    help_root,
+                    "default",
+                    HELP_TIMEOUT,
                 )
-                if completed.returncode != 0 or "listen" not in completed.stdout or "connect" not in completed.stdout:
+                if run["timed_out"]:
+                    help_failures.append(f"{label} timed out after {HELP_TIMEOUT:g}s")
+                elif (
+                    run["returncode"] != 0
+                    or "listen" not in run["stdout"]
+                    or "connect" not in run["stdout"]
+                ):
                     help_failures.append(f"{label} did not report the default Matrix command model")
-                leaks = state_leaks(help_root)
-                if leaks:
-                    help_failures.append(f"{label} left state: {leaks}")
+                if run["state_leaks"]:
+                    help_failures.append(f"{label} left state: {run['state_leaks']}")
+                if run["daemon_pids"]:
+                    help_failures.append(f"{label} left daemon process(es) running: {run['daemon_pids']}")
+                if run["process_group_alive"]:
+                    help_failures.append(f"{label} left background process(es) in command process group")
             results.append({
                 "case": "default-matrix-help",
                 "status": "FAIL" if help_failures else "PASS",
