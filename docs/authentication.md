@@ -47,7 +47,7 @@ Logging in creates an unverified Matrix device session. Login never marks the de
 - mxcat implements outgoing SAS verification only; QR verification and native QR login are not implemented in this build.
 - A mismatched code, cancellation, expiry, or unexpected request must leave the device unauthorized.
 - A terminal SAS mismatch or denial resets the target's verification state, removes its local approval and any approver authority or derived grants, revokes active sessions for the affected devices immediately, and persists approvals and device trust. Fresh SAS verification and local approval are required afterward; failed verification never preserves approval.
-- `mxcat trust` never overrides failed verification. It requires a known Matrix-verified device key, rejects the current device, and pins the full SHA-256 fingerprint of that verified device key. `mxcat devices` displays only the short human-comparable fingerprint; `mxcat trust` confirms only the trusted device ID, and the short value is never used as an authorization or approval binding.
+- `mxcat trust` never overrides failed verification. It requires a known Matrix-verified device key, rejects the current device, and pins the full SHA-256 fingerprint of that verified device key. `mxcat devices` displays only the short human-comparable fingerprint; `mxcat trust` reports the trusted device ID apart from the broad-scope privacy warning, and the short value is never used as an authorization or approval binding.
 
 ### Own-device verification requires cross-signing
 

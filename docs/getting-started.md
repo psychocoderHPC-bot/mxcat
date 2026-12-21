@@ -134,7 +134,7 @@ mxcat trust --device HOME_ID
 mxcat trust --device WORK_ID
 ```
 
-Compare the short fingerprint shown by `mxcat devices` locally before confirming the device ID. `mxcat trust` requires a known Matrix-verified device key and pins that key's full SHA-256 fingerprint; it prints only the trusted device ID, rejects an unverified device or changed key, and never overrides failed verification. Legacy approval files containing only short fingerprints are discarded fail-closed and require fresh trust. A first installation needs a local trust decision on the work machine before leaving it unattended. Remote grants are not accepted by default.
+Compare the short fingerprint shown by `mxcat devices` locally before confirming the device ID. `mxcat trust` requires a known Matrix-verified device key and pins that key's full SHA-256 fingerprint; apart from the broad-scope privacy warning, it reports the trusted device ID, rejects an unverified device or changed key, and never overrides failed verification. Legacy approval files containing only short fingerprints are discarded fail-closed and require fresh trust. A first installation needs a local trust decision on the work machine before leaving it unattended. Remote grants are not accepted by default.
 
 ### Delegated approval from a trusted mxcat device
 

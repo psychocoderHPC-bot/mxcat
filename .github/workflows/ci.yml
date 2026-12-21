@@ -57,6 +57,8 @@ jobs:
         run: cargo build --release --locked -p mxcat-cli --bin mxcat
       - name: Run release packaging target validation self-test
         run: bash tests/scripts/package-release-selftest.sh
+      - name: Run bench-loopback self-test
+        run: bash tests/scripts/bench_loopback_selftest.sh
 
   minimum-rust:
     name: Minimum supported Rust (1.96.0)

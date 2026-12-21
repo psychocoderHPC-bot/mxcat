@@ -312,27 +312,112 @@ global_value_opts = {"-c", "--config", "--profile", "--log-level", "--log-file"}
 shell_fence_langs = {"bash", "sh", "shell", "console"}
 
 
-def extract_mxcat_invocations(line: str) -> list[tuple[str, list[str]]]:
+assignment_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+shell_separator_chars = set(";&|()")
+control_keywords = {"if", "elif", "while", "until", "for", "then", "do", "else", "!"}
+wrapper_option_args = {
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P", "--path"},
+    "command": set(),
+    "sudo": {
+        "-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir",
+        "-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type",
+        "-T", "--command-timeout", "-U", "--other-user", "-R", "--chroot",
+    },
+    "time": {"-f", "--format", "-o", "--output"},
+    "nohup": set(),
+    "xargs": {
+        "-a", "--arg-file", "-d", "--delimiter", "-E", "--eof", "-I", "--replace",
+        "-L", "--max-lines", "-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars",
+    },
+    "exec": {"-a"},
+    "nice": {"-n", "--adjustment"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+}
+
+
+def split_shell_tokens(line: str) -> list[str]:
     try:
-        tokens = shlex.split(line, comments=True)
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()<>")
+        lexer.comments = True
+        lexer.whitespace_split = True
+        return list(lexer)
     except ValueError:
         return []
-    command_separators = {"&&", "||", ";", "|", "&", "(", ")", "{", "}"}
-    command_prefixes = {"then", "do", "else", "!", "command", "exec", "env"}
+
+
+def is_shell_separator(token: str) -> bool:
+    return token in {"{", "}"} or (
+        bool(token) and all(ch in shell_separator_chars for ch in token)
+    )
+
+
+def is_redirection(token: str) -> bool:
+    return bool(token) and all(ch in "<>&" for ch in token) and (
+        "<" in token or ">" in token
+    )
+
+
+def skip_wrapper_args(tokens: list[str], idx: int, wrapper: str) -> int:
+    option_args = wrapper_option_args[wrapper]
+    options_done = False
+    while idx < len(tokens):
+        if options_done:
+            break
+        token = tokens[idx]
+        if token == "--":
+            options_done = True
+            idx += 1
+            continue
+        if token.startswith("-") and token != "-":
+            idx += 1
+            if token in option_args and idx < len(tokens):
+                idx += 1
+            continue
+        if wrapper != "timeout" and assignment_re.match(token):
+            idx += 1
+            continue
+        break
+    if wrapper == "timeout" and idx < len(tokens):
+        # timeout requires a positional DURATION before COMMAND.
+        idx += 1
+    return idx
+
+
+def extract_mxcat_invocations(line: str) -> list[tuple[str, list[str]]]:
+    tokens = split_shell_tokens(line)
     results = []
     command_start = True
-    for idx, token in enumerate(tokens):
-        if token in command_separators or token.endswith(";"):
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        if is_shell_separator(token):
             command_start = True
+            idx += 1
+            continue
+        if is_redirection(token):
+            idx += 2
             continue
         if not command_start:
+            idx += 1
             continue
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
+        if assignment_re.match(token):
+            idx += 1
             continue
-        if token in command_prefixes:
+        if token in control_keywords:
+            idx += 1
+            continue
+        if token in wrapper_option_args:
+            idx = skip_wrapper_args(tokens, idx + 1, token)
             continue
         if token == "mxcat" or token.endswith("/mxcat"):
-            rest = tokens[idx + 1 :]
+            rest = []
+            scan = idx + 1
+            while scan < len(tokens):
+                candidate = tokens[scan]
+                if is_shell_separator(candidate) or is_redirection(candidate):
+                    break
+                rest.append(candidate)
+                scan += 1
             while rest and rest[0].startswith("-"):
                 opt = rest[0]
                 rest = rest[1:]
@@ -341,6 +426,7 @@ def extract_mxcat_invocations(line: str) -> list[tuple[str, list[str]]]:
             if rest:
                 results.append((rest[0], rest[1:]))
         command_start = False
+        idx += 1
     return results
 
 

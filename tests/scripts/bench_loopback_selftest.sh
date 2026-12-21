@@ -60,6 +60,24 @@ run_bench() {
         >"$out_file" 2>&1
 }
 
+run_bench "$work/dry-run.out" --dry-run
+dry_out="$work/tmp/mxcat-bench-20260101T000000-XXXXXX"
+if ! grep -qx 'bench-loopback dry-run' "$work/dry-run.out"; then
+    printf 'bench-loopback selftest: missing dry-run header\n' >&2
+    cat "$work/dry-run.out" >&2
+    exit 1
+fi
+if ! grep -qx "output_dir=$dry_out" "$work/dry-run.out"; then
+    printf 'bench-loopback selftest: unexpected dry-run default output directory\n' >&2
+    cat "$work/dry-run.out" >&2
+    exit 1
+fi
+if [[ -e "$dry_out" ]]; then
+    printf 'bench-loopback selftest: dry-run created default output directory: %s\n' \
+        "$dry_out" >&2
+    exit 1
+fi
+
 run_bench "$work/run1.out" &
 pid1=$!
 run_bench "$work/run2.out" &
