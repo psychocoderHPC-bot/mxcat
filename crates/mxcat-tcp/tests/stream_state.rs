@@ -272,11 +272,17 @@ fn tiny_flow_windows_clamp_nonzero_watermarks_and_never_stick_paused_empty() {
 #[test]
 fn flow_window_reserve_and_release_bounds() {
     let mut flow = FlowWindow::new(2048);
+    assert_eq!(flow.advertised_remaining(), 2048);
     assert_eq!(flow.pending_reserved(), 2048);
+
     flow.reserve(10).unwrap();
+    assert_eq!(flow.advertised_remaining(), 2058);
     assert_eq!(flow.pending_reserved(), 2058);
+
     flow.release(58).unwrap();
+    assert_eq!(flow.advertised_remaining(), 2000);
     assert_eq!(flow.pending_reserved(), 2000);
+
     assert_eq!(
         flow.release(2001),
         Err(StreamStateError::ReservedUnderflow {
@@ -284,7 +290,85 @@ fn flow_window_reserve_and_release_bounds() {
             requested: 2001,
         })
     );
+    assert_eq!(flow.advertised_remaining(), 2000);
     assert_eq!(flow.pending_reserved(), 2000);
+
+    flow.accept_data(2000).unwrap();
+    assert_eq!(flow.advertised_remaining(), 0);
+    assert_eq!(flow.pending_reserved(), 0);
+    assert_eq!(flow.queued_bytes(), 2000);
+    assert_eq!(
+        flow.accept_data(1),
+        Err(StreamStateError::WindowExceeded {
+            requested: 1,
+            remaining: 0,
+        })
+    );
+    assert_eq!(
+        flow.release(1),
+        Err(StreamStateError::ReservedUnderflow {
+            reserved: 0,
+            requested: 1,
+        })
+    );
+}
+
+#[test]
+fn flow_window_reserve_extends_advertised_credit_until_withdrawn() {
+    let mut flow = FlowWindow::new(2048);
+
+    flow.reserve(1024).unwrap();
+    assert_eq!(flow.advertised_remaining(), 3072);
+    assert_eq!(flow.pending_reserved(), 3072);
+    flow.accept_data(3072).unwrap();
+    assert_eq!(flow.advertised_remaining(), 0);
+    assert_eq!(flow.pending_reserved(), 0);
+    assert_eq!(flow.queued_bytes(), 3072);
+    assert_eq!(flow.received_bytes(), 3072);
+
+    assert_eq!(flow.acknowledge_tcp_write(1024).unwrap(), 1024);
+    assert_eq!(flow.advertised_remaining(), 1024);
+    assert_eq!(flow.pending_reserved(), 1024);
+
+    flow.release(1024).unwrap();
+    assert_eq!(flow.advertised_remaining(), 0);
+    assert_eq!(flow.pending_reserved(), 0);
+    assert_eq!(
+        flow.accept_data(1),
+        Err(StreamStateError::WindowExceeded {
+            requested: 1,
+            remaining: 0,
+        })
+    );
+
+    flow.reserve(4).unwrap();
+    assert_eq!(flow.advertised_remaining(), 4);
+    assert_eq!(flow.pending_reserved(), 4);
+    flow.accept_data(4).unwrap();
+    assert_eq!(flow.advertised_remaining(), 0);
+    assert_eq!(flow.pending_reserved(), 0);
+    assert_eq!(flow.queued_bytes(), 2048 + 4);
+}
+
+#[test]
+fn flow_window_reserve_rejects_overflow_without_mutation() {
+    let mut flow = FlowWindow::new(1024);
+
+    let too_much = u32::MAX as usize - 1024 + 1;
+    assert_eq!(
+        flow.reserve(too_much),
+        Err(StreamStateError::WindowOverflow)
+    );
+    assert_eq!(flow.advertised_remaining(), 1024);
+    assert_eq!(flow.pending_reserved(), 1024);
+
+    flow.reserve(u32::MAX as usize - 1024).unwrap();
+    assert_eq!(flow.advertised_remaining(), u32::MAX);
+    assert_eq!(flow.pending_reserved(), u32::MAX as usize);
+
+    assert_eq!(flow.reserve(1), Err(StreamStateError::WindowOverflow));
+    assert_eq!(flow.advertised_remaining(), u32::MAX);
+    assert_eq!(flow.pending_reserved(), u32::MAX as usize);
 }
 
 #[test]

@@ -567,7 +567,8 @@ impl QueueBudgets {
 /// `receive_credit` is the advertised window remaining for incoming DATA.
 /// `send_available` is the peer-granted window for outgoing DATA. Every
 /// advertised byte stays in `pending_reserved` until it is received or the
-/// stream is torn down.
+/// stream is torn down, so `pending_reserved == receive_credit as usize` for
+/// every live state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowWindow {
     initial_credit: u32,
@@ -766,16 +767,26 @@ impl FlowWindow {
         Ok(())
     }
 
-    /// Reserve additional bytes for advertised receive credit.
+    /// Extend advertised receive credit by `bytes` and reserve matching queue
+    /// budget. Fails without mutation if either counter would overflow.
     pub fn reserve(&mut self, bytes: usize) -> Result<(), StreamStateError> {
+        let Ok(bytes_u32) = u32::try_from(bytes) else {
+            return Err(StreamStateError::WindowOverflow);
+        };
+        let Some(new_credit) = self.receive_credit.checked_add(bytes_u32) else {
+            return Err(StreamStateError::WindowOverflow);
+        };
         let Some(new_reserved) = self.pending_reserved.checked_add(bytes) else {
             return Err(StreamStateError::ArithmeticOverflow);
         };
+        self.receive_credit = new_credit;
         self.pending_reserved = new_reserved;
         Ok(())
     }
 
-    /// Release reserved bytes when credit is withdrawn or a stream is torn down.
+    /// Withdraw `bytes` of advertised receive credit and release the matching
+    /// queue reservation. Fails without mutation if more than the outstanding
+    /// advertised credit is withdrawn.
     pub fn release(&mut self, bytes: usize) -> Result<(), StreamStateError> {
         let Some(new_reserved) = self.pending_reserved.checked_sub(bytes) else {
             return Err(StreamStateError::ReservedUnderflow {
@@ -783,7 +794,20 @@ impl FlowWindow {
                 requested: bytes,
             });
         };
+        let Ok(bytes_u32) = u32::try_from(bytes) else {
+            return Err(StreamStateError::ReservedUnderflow {
+                reserved: self.pending_reserved,
+                requested: bytes,
+            });
+        };
+        let Some(new_credit) = self.receive_credit.checked_sub(bytes_u32) else {
+            return Err(StreamStateError::ReservedUnderflow {
+                reserved: self.pending_reserved,
+                requested: bytes,
+            });
+        };
         self.pending_reserved = new_reserved;
+        self.receive_credit = new_credit;
         Ok(())
     }
 }
