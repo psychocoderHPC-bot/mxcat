@@ -13,7 +13,7 @@ use std::time::Duration;
 use common::*;
 use mxcat_core::{CoreError, ErrorCode};
 use mxcat_runtime::{
-    ConnectRequest, DaemonConfig, DaemonExitReason, FEATURE_FORWARDING_V1,
+    ConnectRequest, DaemonConfig, DaemonExitReason, DaemonExitReport, FEATURE_FORWARDING_V1,
     FEATURE_LOGIN_DEVICE_CODE_V1, FixedPeerUid, FrameReadError, IcePolicyWire, IpcClient, IpcError,
     IpcRequest, IpcResponse, IpcResult, LinuxPeerUid, MAX_IPC_FRAME_BYTES, PRIVATE_REQUEST_MAGIC,
     PeerUidSource, PrivateRequestFrame, RequestFrame, ResponseFrame, SecretText, ServerFrame,
@@ -37,6 +37,24 @@ impl PeerUidSource for SequencedPeerUid {
             _ => Ok(self.expected),
         }
     }
+}
+
+async fn shutdown_daemon(
+    handle: tokio::task::JoinHandle<Result<DaemonExitReport, mxcat_runtime::DaemonError>>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> DaemonExitReport {
+    cancel.cancel();
+    let report = tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("daemon shutdown timeout")
+        .expect("daemon join")
+        .expect("clean daemon exit");
+    assert_eq!(report.reason, DaemonExitReason::ShutdownRequested);
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(!report.shutdown_timed_out);
+    assert!(report.socket_removed);
+    assert!(!report.accept_error);
+    report
 }
 
 async fn connect_raw_when_bound(socket_path: &std::path::Path) -> UnixStream {
@@ -225,8 +243,7 @@ async fn version_feature_and_missing_feature_fail_closed() {
         other => panic!("expected unsupported feature error, got {other:?}"),
     }
 
-    cancel.cancel();
-    let _ = handle.await.unwrap();
+    let _ = shutdown_daemon(handle, cancel).await;
 }
 
 #[tokio::test]
@@ -307,8 +324,7 @@ async fn private_request_envelope_is_validated_before_wire_dispatch() {
             .all(|command| !command.contains("Unlock"))
     );
 
-    cancel.cancel();
-    let _ = handle.await.unwrap();
+    let _ = shutdown_daemon(handle, cancel).await;
 }
 
 #[tokio::test]
@@ -388,8 +404,7 @@ async fn malformed_and_oversized_wire_frames_get_errors_without_panic() {
         other => panic!("expected oversized error, got {other:?}"),
     }
 
-    cancel.cancel();
-    let _ = handle.await.unwrap();
+    let _ = shutdown_daemon(handle, cancel).await;
 }
 
 #[tokio::test]
@@ -436,8 +451,7 @@ async fn duplicate_request_id_is_rejected_without_re_execution() {
     assert!(matches!(result, IpcResult::Devices { .. }));
     assert_eq!(engine.device_calls(), 2);
 
-    cancel.cancel();
-    let _ = handle.await.unwrap();
+    let _ = shutdown_daemon(handle, cancel).await;
 }
 
 #[tokio::test]
@@ -460,8 +474,7 @@ async fn peer_uid_accept_and_reject_via_injected_credentials() {
     assert!(
         matches!(LinuxPeerUid.peer_uid(&UnixStream::connect(&paths.socket_path).await.unwrap()), Ok(found) if found == uid)
     );
-    cancel.cancel();
-    let report = handle.await.unwrap().unwrap();
+    let report = shutdown_daemon(handle, cancel).await;
     assert_eq!(report.reason, DaemonExitReason::ShutdownRequested);
 
     // Sequenced credentials: foreign UID, credential error, then the expected
@@ -505,11 +518,7 @@ async fn peer_uid_accept_and_reject_via_injected_credentials() {
     assert!(engine.started_jobs().is_empty());
     drop(client);
 
-    cancel.cancel();
-    let report = handle
-        .await
-        .expect("daemon join")
-        .expect("clean daemon exit");
+    let report = shutdown_daemon(handle, cancel).await;
     assert_eq!(report.reason, DaemonExitReason::ShutdownRequested);
     assert_eq!(report.remaining_tasks, 0);
     assert!(!report.shutdown_timed_out);
@@ -650,8 +659,7 @@ async fn connect_source_policy_errors_are_returned_before_engine_dispatch() {
     assert_eq!(error.code, "INVALID_ENDPOINT");
     assert!(engine.started_jobs().is_empty());
 
-    cancel.cancel();
-    let _ = handle.await;
+    let _ = shutdown_daemon(handle, cancel).await;
 }
 
 #[test]
@@ -841,8 +849,7 @@ async fn generic_json_secret_requests_are_rejected_by_the_daemon() {
         assert!(!text.contains("SYNTHETIC-PASSPHRASE"));
         assert!(!text.contains("012345"));
     }
-    cancel.cancel();
-    let _ = handle.await;
+    let _ = shutdown_daemon(handle, cancel).await;
 }
 
 #[tokio::test]
@@ -904,6 +911,10 @@ async fn client_rejects_unsafe_socket_identity_before_writing() {
     .expect_err("foreign socket owner must be rejected");
     assert_eq!(error.code, "IPC_FAILURE");
     assert!(!error.retryable);
+    assert!(
+        error.message.contains("socket is owned by another user"),
+        "foreign socket owner must hit the socket ownership check: {error:?}"
+    );
     let _client =
         IpcClient::connect_with_security(&paths.socket_path, uid, Arc::new(FixedPeerUid(uid)))
             .await
@@ -998,8 +1009,7 @@ async fn private_version_mismatch_preserves_request_id_and_surfaces_error() {
     assert_eq!(error.code, "IPC_VERSION_MISMATCH");
     server.await.unwrap();
 
-    cancel.cancel();
-    let _ = handle.await.unwrap();
+    let _ = shutdown_daemon(handle, cancel).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1060,8 +1070,7 @@ async fn connect_if_running_handles_absent_stale_unsafe_and_live_daemon() {
         .expect("running daemon");
     let pong = client.call(IpcRequest::Ping).await.expect("ping");
     assert!(matches!(pong, IpcResult::Pong { .. }));
-    cancel.cancel();
-    assert_eq!(handle.await.unwrap().unwrap().remaining_tasks, 0);
+    let _ = shutdown_daemon(handle, cancel).await;
 }
 
 #[test]

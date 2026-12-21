@@ -1879,6 +1879,42 @@ fn list_discovery_and_query_hooks_do_not_create_sessions() {
 }
 
 #[test]
+fn discovery_offers_keep_distinct_peer_fingerprints_for_shared_device() {
+    let mut pool = DiscoveryOffers::new();
+    let shared = device("PEER-A");
+    let first = VerifiedPeer::trusted(shared.clone(), "fp-first").expect("trusted peer");
+    let second = VerifiedPeer::trusted(shared.clone(), "fp-second").expect("trusted peer");
+    assert!(pool.insert(simple_offer(
+        "foo",
+        request(1),
+        gen_id(1),
+        first.clone(),
+        true
+    )));
+    assert!(pool.insert(simple_offer(
+        "foo",
+        request(1),
+        gen_id(1),
+        second.clone(),
+        true
+    )));
+    assert_eq!(pool.len(), 2);
+    assert_eq!(pool.for_service(&name("foo")).len(), 2);
+    match pool.resolve(&name("foo"), None) {
+        mxcat_core::DiscoveryResolution::Ambiguous { devices, .. } => {
+            assert_eq!(devices.len(), 2);
+            assert!(devices.iter().all(|entry| *entry == shared));
+        }
+        other => panic!("expected ambiguous discovery resolution, got {other:?}"),
+    }
+    assert!(pool.insert(simple_offer("foo", request(2), gen_id(2), first, false)));
+    assert_eq!(pool.len(), 2);
+    assert!(!pool.insert(simple_offer("foo", request(3), gen_id(1), second, true)));
+    assert_eq!(pool.remove_device(&shared), 2);
+    assert!(pool.is_empty());
+}
+
+#[test]
 fn fresh_machines_seed_distinct_generations_and_reject_old_instance_events() {
     let mut first = SessionMachine::with_seeds([0x11; 16], gen_id(0x1001));
     let mut second = SessionMachine::with_seeds([0x22; 16], gen_id(0x2002));

@@ -192,10 +192,10 @@ impl KeyringVault {
                 if bytes.len() != VAULT_KEY_LEN {
                     return Err(VaultError::KeyringKeyInvalid);
                 }
-                let mut key = [0u8; VAULT_KEY_LEN];
+                let mut key = Zeroizing::new([0u8; VAULT_KEY_LEN]);
                 key.copy_from_slice(&bytes);
                 Ok(Self {
-                    key: VaultKey::from_bytes(key),
+                    key: VaultKey::from_zeroizing(key),
                 })
             }
             None => {
@@ -245,10 +245,10 @@ impl KeyringVault {
         if bytes.len() != VAULT_KEY_LEN {
             return Err(VaultError::KeyringKeyInvalid);
         }
-        let mut key = [0u8; VAULT_KEY_LEN];
+        let mut key = Zeroizing::new([0u8; VAULT_KEY_LEN]);
         key.copy_from_slice(&bytes);
         Ok(Self {
-            key: VaultKey::from_bytes(key),
+            key: VaultKey::from_zeroizing(key),
         })
     }
 

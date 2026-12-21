@@ -749,6 +749,7 @@ pub struct JobRegistry {
     jobs: BTreeMap<String, JobEntry>,
     next_id: u64,
     allow_duplicate_names: bool,
+    closed: bool,
 }
 
 impl Default for JobRegistry {
@@ -764,6 +765,7 @@ impl JobRegistry {
             jobs: BTreeMap::new(),
             next_id: 1,
             allow_duplicate_names: false,
+            closed: false,
         }
     }
 
@@ -775,6 +777,7 @@ impl JobRegistry {
             jobs: BTreeMap::new(),
             next_id: 1,
             allow_duplicate_names: true,
+            closed: false,
         }
     }
 
@@ -806,6 +809,9 @@ impl JobRegistry {
         owner_connection_id: u64,
         subscribers: BTreeMap<u64, EventSink>,
     ) -> Result<(String, CancellationToken), IpcError> {
+        if self.closed {
+            return Err(IpcError::daemon_failure("daemon is shutting down"));
+        }
         let name = spec.name().to_owned();
         let namespace = JobNamespace::Matrix;
         if !self.allow_duplicate_names
@@ -879,6 +885,9 @@ impl JobRegistry {
         subscribers: BTreeMap<u64, EventSink>,
         initial_status: LocalJobStatus,
     ) -> Result<(String, CancellationToken), IpcError> {
+        if self.closed {
+            return Err(IpcError::daemon_failure("daemon is shutting down"));
+        }
         let name = spec.name().to_owned();
         if !self.allow_duplicate_names
             && self
@@ -1212,6 +1221,9 @@ impl JobRegistry {
     }
 
     fn cancel_for_connection(&mut self, connection_id: u64) -> Vec<String> {
+        for entry in self.jobs.values_mut() {
+            entry.subscribers.remove(&connection_id);
+        }
         let ids: Vec<String> = self
             .jobs
             .values()
@@ -1235,6 +1247,11 @@ impl JobRegistry {
             self.remove_job(id, status, None);
         }
         ids
+    }
+
+    fn shutdown(&mut self) -> Vec<String> {
+        self.closed = true;
+        self.cancel_all("shutdown")
     }
 
     fn finish_job(&mut self, job_id: &str, status: &str, error: Option<IpcError>) {
@@ -2353,6 +2370,10 @@ impl Daemon {
 
         let shutdown = Shutdown::new();
         let token = shutdown.token();
+        // Connections observe a separate token that is cancelled only after
+        // the job registry snapshot, so on_disconnect cannot race shutdown's
+        // cancel_all and make stopped_jobs nondeterministic.
+        let connection_shutdown = CancellationToken::new();
         let exit_reason = Arc::new(AtomicU8::new(0));
         let state = Arc::new(DaemonState {
             config: self.config.clone(),
@@ -2426,8 +2447,9 @@ impl Daemon {
         loop {
             tokio::select! {
                 biased;
-                accepted = server.accept_verified() => match accepted {
-                    Ok(stream) => {
+                _ = token.cancelled() => { break; }
+                accepted = server.accept_verified_cancellable(&token) => match accepted {
+                    Ok(Some(stream)) => {
                         let connection_id = state.connection_counter.fetch_add(1, Ordering::Relaxed);
                         let (event_tx, event_rx) = mpsc::channel(self.config.event_buffer);
                         let (critical_tx, critical_rx) = mpsc::channel(self.config.event_buffer);
@@ -2445,7 +2467,7 @@ impl Daemon {
                         };
                         let handler = handler.clone();
                         let config = connection_config.clone();
-                        let connection_token = token.clone();
+                        let connection_token = connection_shutdown.clone();
                         shutdown.spawn(async move {
                             let _active = active;
                             serve_connection_with_priority(
@@ -2460,21 +2482,22 @@ impl Daemon {
                             .await;
                         });
                     }
+                    Ok(None) => { break; }
                     Err(error) => {
                         accept_error = Some(error);
                         break;
                     }
                 },
-                _ = token.cancelled() => { break; }
             }
         }
 
         let shutdown_deadline = tokio::time::Instant::now() + self.config.shutdown_timeout;
-        shutdown.cancel();
         let stopped_jobs = {
             let mut registry = state.registry();
-            registry.cancel_all("shutdown").len()
+            registry.shutdown().len()
         };
+        connection_shutdown.cancel();
+        shutdown.cancel();
         let engine_completed = tokio::time::timeout_at(
             shutdown_deadline,
             self.engine.shutdown_with_deadline(shutdown_deadline),
@@ -2826,6 +2849,96 @@ mod tests {
             owner_rx.try_recv().unwrap(),
             IpcEvent::JobEnded { status, .. } if status == "done"
         ));
+    }
+
+    fn minimal_connect(name: &str) -> JobSpec {
+        JobSpec::Connect(ConnectRequest {
+            name: name.into(),
+            bind: None,
+            interface: None,
+            port: None,
+            allow_from: Vec::new(),
+            device: None,
+            wait_ms: 0,
+            discovery_timeout_ms: 0,
+            ice: crate::ipc::IcePolicyWire {
+                no_stun: true,
+                turn: crate::ipc::TurnModeWire::Off,
+                relay_only: false,
+                ..crate::ipc::IcePolicyWire::default()
+            },
+        })
+    }
+
+    #[test]
+    fn shutdown_closes_admission_and_cancels_existing_jobs() {
+        let mut registry = JobRegistry::new();
+        let (job_id, cancel) = registry
+            .insert_job(&minimal_connect("existing"), 7, BTreeMap::new())
+            .expect("insert existing job");
+        let stopped = registry.shutdown();
+        assert_eq!(stopped, vec![job_id]);
+        assert!(cancel.is_cancelled());
+        assert!(registry.is_empty());
+
+        let error = registry
+            .insert_job(&minimal_connect("late"), 8, BTreeMap::new())
+            .expect_err("closed registry must reject inserts");
+        assert_eq!(error.code, "DAEMON_FAILURE");
+        let spec = LocalJobSpec::Listen(minimal_local_listen("late-local"));
+        let error = registry
+            .insert_local_job(
+                &spec,
+                JobNamespace::Direct,
+                8,
+                BTreeMap::new(),
+                LocalJobStatus::new(mxcat_core::SignalingMode::Direct),
+            )
+            .expect_err("closed registry must reject local inserts");
+        assert_eq!(error.code, "DAEMON_FAILURE");
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn disconnect_cleans_subscribers_across_jobs_without_removing_listeners() {
+        let mut registry = JobRegistry::new();
+        let (owner_tx, _owner_rx) = mpsc::channel(4);
+        let (observer_tx, _observer_rx) = mpsc::channel(4);
+        let mut subscribers = BTreeMap::new();
+        subscribers.insert(7, EventSink::new(owner_tx));
+        let listener_spec = LocalJobSpec::Listen(minimal_local_listen("survivor"));
+        let (listener_id, _listener_cancel) = registry
+            .insert_local_job(
+                &listener_spec,
+                JobNamespace::Direct,
+                7,
+                subscribers,
+                LocalJobStatus::new(mxcat_core::SignalingMode::Direct),
+            )
+            .expect("insert listener");
+        registry
+            .attach(&listener_id, 8, EventSink::new(observer_tx))
+            .expect("attach observer");
+
+        let (connect_tx, _connect_rx) = mpsc::channel(4);
+        let mut connect_subscribers = BTreeMap::new();
+        connect_subscribers.insert(8, EventSink::new(connect_tx));
+        let (connect_id, connect_cancel) = registry
+            .insert_job(&minimal_connect("connect"), 8, connect_subscribers)
+            .expect("insert connect job");
+
+        let cancelled = registry.cancel_for_connection(8);
+        assert_eq!(cancelled, vec![connect_id.clone()]);
+        assert!(connect_cancel.is_cancelled());
+        assert!(!registry.jobs.contains_key(&connect_id));
+        assert!(registry.jobs.contains_key(&listener_id));
+        assert!(!registry.jobs[&listener_id].subscribers.contains_key(&8));
+        assert!(registry.jobs[&listener_id].subscribers.contains_key(&7));
+
+        let cancelled = registry.cancel_for_connection(7);
+        assert!(cancelled.is_empty());
+        assert!(registry.jobs.contains_key(&listener_id));
+        assert!(registry.jobs[&listener_id].subscribers.is_empty());
     }
 
     #[test]
