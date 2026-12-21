@@ -796,7 +796,15 @@ async fn run_client_action(
                 match settings
                     .config_path
                     .as_deref()
-                    .map(WirePath::from_path)
+                    .map(|path| {
+                        let absolute = std::path::absolute(path).map_err(|error| {
+                            mxcat_runtime::IpcError::invalid_request(format!(
+                                "cannot resolve config path: {}",
+                                error.kind()
+                            ))
+                        })?;
+                        WirePath::from_path(&absolute)
+                    })
                     .transpose()
                 {
                     Ok(path) => path,

@@ -90,7 +90,7 @@ pub fn store_error_to_ipc(error: &StoreError) -> IpcError {
 /// Map a daemon lifecycle error to an IPC error preserving exit categories.
 pub fn daemon_error_to_ipc(error: DaemonError) -> IpcError {
     match error {
-        DaemonError::Restore(ipc) => ipc,
+        DaemonError::Restore(ipc) | DaemonError::Ipc(ipc) => ipc,
         DaemonError::Store(error) => store_error_to_ipc(&error),
         DaemonError::AlreadyRunning => {
             let mut ipc = IpcError::new(

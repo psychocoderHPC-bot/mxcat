@@ -38,6 +38,7 @@ use crate::store::{SecretText, StoreError};
 use crate::totp::{self, TotpBindingInfo, TotpProfileSummary};
 
 pub use mxcat_protocol::MAX_IPC_FRAME_BYTES;
+use mxcat_protocol::{MAX_HANDSHAKE_LIMIT_MS, MAX_HEARTBEAT_MS, MAX_LEASE_TIMEOUT_MS};
 
 /// Current IPC protocol version. A daemon rejects other protocol values.
 pub const IPC_PROTOCOL_VERSION: u16 = 1;
@@ -459,6 +460,21 @@ impl ListenRequest {
         {
             return Err(IpcError::invalid_request(
                 "timeout must be at least three heartbeat intervals",
+            ));
+        }
+        if self.heartbeat_ms > MAX_HEARTBEAT_MS {
+            return Err(IpcError::invalid_request(
+                "heartbeat interval exceeds the protocol maximum",
+            ));
+        }
+        if self.timeout_ms > MAX_LEASE_TIMEOUT_MS {
+            return Err(IpcError::invalid_request(
+                "lease timeout exceeds the protocol maximum",
+            ));
+        }
+        if self.handshake_timeout_ms > MAX_HANDSHAKE_LIMIT_MS {
+            return Err(IpcError::invalid_request(
+                "handshake timeout exceeds the protocol maximum",
             ));
         }
         self.ice.validate()?;
@@ -1055,7 +1071,12 @@ impl IpcRequest {
             },
             Self::Doctor { config_path, .. } => {
                 if let Some(path) = config_path {
-                    path.to_path_buf()?;
+                    let decoded = path.to_path_buf()?;
+                    if !decoded.is_absolute() {
+                        return Err(IpcError::invalid_request(
+                            "doctor config_path must be absolute",
+                        ));
+                    }
                 }
             }
             Self::Completions { shell } => {
@@ -2144,6 +2165,12 @@ impl IpcError {
     /// IPC transport failure (exit 9).
     pub fn ipc_failure(message: impl Into<String>) -> Self {
         Self::new("IPC_FAILURE", message, ExitStatus::DaemonOrStorage, true)
+    }
+
+    /// Permanent IPC path or peer-identity failure (exit 9); retrying unchanged
+    /// cannot succeed.
+    pub fn ipc_failure_permanent(message: impl Into<String>) -> Self {
+        Self::new("IPC_FAILURE", message, ExitStatus::DaemonOrStorage, false)
     }
 
     /// Numeric process exit code.
@@ -3473,24 +3500,41 @@ impl IpcServer {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(IpcServerError::Io(err.kind().to_string())),
         }
-        let listener = UnixListener::bind(socket_path)
+        static NEXT_TEMP_SOCKET: AtomicU64 = AtomicU64::new(0);
+        let temp_path = parent.join(format!(
+            ".mxcat-sock-{}-{}",
+            std::process::id(),
+            NEXT_TEMP_SOCKET.fetch_add(1, Ordering::Relaxed)
+        ));
+        let listener = UnixListener::bind(&temp_path)
             .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
-            let meta = std::fs::symlink_metadata(socket_path)
-                .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
-            if meta.file_type().is_symlink() || meta.uid() != expected_uid {
-                let _ = std::fs::remove_file(socket_path);
-                return Err(IpcServerError::UnsafeSocket);
+            let prepare = || -> Result<(), IpcServerError> {
+                std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
+                let meta = std::fs::symlink_metadata(&temp_path)
+                    .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
+                if meta.file_type().is_symlink() || meta.uid() != expected_uid {
+                    return Err(IpcServerError::UnsafeSocket);
+                }
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    return Err(IpcServerError::UnsafeSocket);
+                }
+                Ok(())
+            };
+            if let Err(error) = prepare() {
+                drop(listener);
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(error);
             }
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                let _ = std::fs::remove_file(socket_path);
-                return Err(IpcServerError::UnsafeSocket);
-            }
+        }
+        if let Err(err) = std::fs::rename(&temp_path, socket_path) {
+            drop(listener);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(IpcServerError::Io(err.kind().to_string()));
         }
         Ok(Self {
             listener,
@@ -3923,13 +3967,26 @@ impl fmt::Debug for IpcClient {
 #[cfg(unix)]
 fn validate_client_private_dir(path: &Path, expected_uid: u32) -> Result<(), IpcError> {
     use std::os::unix::fs::MetadataExt;
-    crate::store::validate_private_dir(path)
-        .map_err(|error| IpcError::ipc_failure(format!("unsafe IPC runtime directory: {error}")))?;
-    let meta = std::fs::symlink_metadata(path).map_err(|err| {
-        IpcError::ipc_failure(format!("IPC runtime directory unavailable: {}", err.kind()))
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(IpcError::ipc_failure(format!(
+                "IPC runtime directory unavailable: {}",
+                err.kind()
+            )));
+        }
+        Err(err) => {
+            return Err(IpcError::ipc_failure_permanent(format!(
+                "IPC runtime directory unavailable: {}",
+                err.kind()
+            )));
+        }
+    };
+    crate::store::validate_private_dir(path).map_err(|error| {
+        IpcError::ipc_failure_permanent(format!("unsafe IPC runtime directory: {error}"))
     })?;
     if meta.uid() != expected_uid {
-        return Err(IpcError::ipc_failure(
+        return Err(IpcError::ipc_failure_permanent(
             "IPC runtime directory is owned by another user",
         ));
     }
@@ -3941,13 +3998,13 @@ fn validate_client_socket_path(path: &Path, expected_uid: u32) -> Result<(), Ipc
     use std::ffi::OsStr;
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     crate::store::validate_safe_absolute_path(path)
-        .map_err(|_| IpcError::ipc_failure("unsafe IPC socket path"))?;
+        .map_err(|_| IpcError::ipc_failure_permanent("unsafe IPC socket path"))?;
     if path.as_os_str().is_empty() {
-        return Err(IpcError::ipc_failure("unsafe IPC socket path"));
+        return Err(IpcError::ipc_failure_permanent("unsafe IPC socket path"));
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| IpcError::ipc_failure("IPC socket path has no parent directory"))?;
+    let parent = path.parent().ok_or_else(|| {
+        IpcError::ipc_failure_permanent("IPC socket path has no parent directory")
+    })?;
     validate_client_private_dir(parent, expected_uid)?;
     // Profile layout is <runtime_base>/mxcat/<profile>/daemon.sock. Validate
     // the profile and mxcat directories and the shared XDG runtime base so a
@@ -3960,18 +4017,30 @@ fn validate_client_socket_path(path: &Path, expected_uid: u32) -> Result<(), Ipc
         validate_client_private_dir(runtime_root, expected_uid)?;
         validate_client_private_dir(runtime_base, expected_uid)?;
     }
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|err| IpcError::ipc_failure(format!("IPC socket unavailable: {}", err.kind())))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        let message = format!("IPC socket unavailable: {}", err.kind());
+        if err.kind() == io::ErrorKind::NotFound {
+            IpcError::ipc_failure(message)
+        } else {
+            IpcError::ipc_failure_permanent(message)
+        }
+    })?;
     if meta.file_type().is_symlink() {
-        return Err(IpcError::ipc_failure("refusing symlink at IPC socket path"));
+        return Err(IpcError::ipc_failure_permanent(
+            "refusing symlink at IPC socket path",
+        ));
     }
     if !meta.file_type().is_socket() {
-        return Err(IpcError::ipc_failure("IPC path is not a socket"));
+        return Err(IpcError::ipc_failure_permanent("IPC path is not a socket"));
     }
     if meta.uid() != expected_uid {
-        return Err(IpcError::ipc_failure("IPC socket is owned by another user"));
+        return Err(IpcError::ipc_failure_permanent(
+            "IPC socket is owned by another user",
+        ));
     }
     if meta.permissions().mode() & 0o777 != 0o600 {
+        // A stale socket may briefly exist before a starting daemon replaces
+        // it with a private socket, so wait_for_ready must keep polling.
         return Err(IpcError::ipc_failure(
             "IPC socket permissions are not private",
         ));
@@ -3981,7 +4050,7 @@ fn validate_client_socket_path(path: &Path, expected_uid: u32) -> Result<(), Ipc
 
 #[cfg(not(unix))]
 fn validate_client_socket_path(_path: &Path, _expected_uid: u32) -> Result<(), IpcError> {
-    Err(IpcError::ipc_failure(
+    Err(IpcError::ipc_failure_permanent(
         "IPC socket identity validation is unsupported on this platform",
     ))
 }
@@ -3992,7 +4061,7 @@ impl IpcClient {
     /// can be written.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, IpcError> {
         let expected_uid = crate::store::current_uid().map_err(|error| {
-            IpcError::ipc_failure(format!("cannot determine current user: {error}"))
+            IpcError::ipc_failure_permanent(format!("cannot determine current user: {error}"))
         })?;
         Self::connect_with_security(path.as_ref(), expected_uid, Arc::new(LinuxPeerUid)).await
     }
@@ -4007,13 +4076,21 @@ impl IpcClient {
     ) -> Result<Self, IpcError> {
         validate_client_socket_path(path, expected_uid)?;
         let stream = UnixStream::connect(path).await.map_err(|err| {
-            IpcError::ipc_failure(format!("daemon connection failed: {}", err.kind()))
+            let message = format!("daemon connection failed: {}", err.kind());
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) {
+                IpcError::ipc_failure(message)
+            } else {
+                IpcError::ipc_failure_permanent(message)
+            }
         })?;
         let peer_uid = peer_uid_source.peer_uid(&stream).map_err(|reason| {
-            IpcError::ipc_failure(format!("cannot verify IPC peer identity: {reason}"))
+            IpcError::ipc_failure_permanent(format!("cannot verify IPC peer identity: {reason}"))
         })?;
         if peer_uid != expected_uid {
-            return Err(IpcError::ipc_failure(
+            return Err(IpcError::ipc_failure_permanent(
                 "IPC peer identity does not match the expected user",
             ));
         }
@@ -4030,13 +4107,13 @@ impl IpcClient {
     pub async fn connect_if_running(path: impl AsRef<Path>) -> Result<Option<Self>, IpcError> {
         let path = path.as_ref();
         let expected_uid = crate::store::current_uid().map_err(|error| {
-            IpcError::ipc_failure(format!("cannot determine current user: {error}"))
+            IpcError::ipc_failure_permanent(format!("cannot determine current user: {error}"))
         })?;
         match std::fs::symlink_metadata(path) {
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
-                return Err(IpcError::ipc_failure(format!(
+                return Err(IpcError::ipc_failure_permanent(format!(
                     "IPC socket unavailable: {}",
                     err.kind()
                 )));
@@ -4061,17 +4138,17 @@ impl IpcClient {
                 return Ok(None);
             }
             Err(err) => {
-                return Err(IpcError::ipc_failure(format!(
+                return Err(IpcError::ipc_failure_permanent(format!(
                     "daemon connection failed: {}",
                     err.kind()
                 )));
             }
         };
         let peer_uid = LinuxPeerUid.peer_uid(&stream).map_err(|reason| {
-            IpcError::ipc_failure(format!("cannot verify IPC peer identity: {reason}"))
+            IpcError::ipc_failure_permanent(format!("cannot verify IPC peer identity: {reason}"))
         })?;
         if peer_uid != expected_uid {
-            return Err(IpcError::ipc_failure(
+            return Err(IpcError::ipc_failure_permanent(
                 "IPC peer identity does not match the expected user",
             ));
         }
@@ -4662,5 +4739,62 @@ mod tests {
             )
             .contains("SECRET-PASSPHRASE")
         );
+    }
+
+    fn minimal_listen_wire() -> ListenRequest {
+        ListenRequest {
+            name: "foo".into(),
+            target: "127.0.0.1:18080".into(),
+            mode: ListenerModeWire::Exclusive,
+            max_clients: None,
+            heartbeat_ms: 20_000,
+            timeout_ms: 120_000,
+            handshake_timeout_ms: 30_000,
+            ice: IcePolicyWire {
+                no_stun: true,
+                ..IcePolicyWire::default()
+            },
+        }
+    }
+
+    #[test]
+    fn matrix_listen_wire_rejects_timing_above_protocol_maxima() {
+        let base = minimal_listen_wire();
+        base.validate().expect("baseline request is valid");
+
+        let mut heartbeat = base.clone();
+        heartbeat.heartbeat_ms = MAX_HEARTBEAT_MS + 1;
+        heartbeat.timeout_ms = MAX_LEASE_TIMEOUT_MS;
+        assert_eq!(heartbeat.validate().unwrap_err().code, "INVALID_REQUEST");
+
+        let mut lease = base.clone();
+        lease.timeout_ms = MAX_LEASE_TIMEOUT_MS + 1;
+        assert_eq!(lease.validate().unwrap_err().code, "INVALID_REQUEST");
+
+        let mut handshake = base;
+        handshake.handshake_timeout_ms = MAX_HANDSHAKE_LIMIT_MS + 1;
+        assert_eq!(handshake.validate().unwrap_err().code, "INVALID_REQUEST");
+    }
+
+    #[test]
+    fn doctor_wire_requires_absolute_config_path() {
+        let relative = IpcRequest::Doctor {
+            network: false,
+            config_path: Some(WirePath {
+                text: "relative/config.toml".into(),
+                raw_hex: None,
+            }),
+        };
+        let error = relative.validate().expect_err("relative path must fail");
+        assert_eq!(error.code, "INVALID_REQUEST");
+
+        let absolute = IpcRequest::Doctor {
+            network: false,
+            config_path: Some(WirePath {
+                text: "/tmp/mxcat/config.toml".into(),
+                raw_hex: None,
+            }),
+        };
+        absolute.validate().expect("absolute path is accepted");
     }
 }
