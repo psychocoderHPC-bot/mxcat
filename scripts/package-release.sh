@@ -100,6 +100,7 @@ dry_run=0
 target="x86_64-unknown-linux-gnu"
 runner_arg=""
 features_arg=""
+features_set=0
 all_features=0
 declare -a positional=()
 
@@ -183,10 +184,12 @@ while (($# > 0)); do
         --features)
             (($# >= 2)) || die "--features requires an argument"
             features_arg="$2"
+            features_set=1
             shift 2
             ;;
         --features=*)
             features_arg="${1#*=}"
+            features_set=1
             shift
             ;;
         --all-features)
@@ -243,10 +246,10 @@ fi
 if [[ -n "$binary_sha256" && -z "$binary_arg" ]]; then
     die "--binary-sha256 requires --binary"
 fi
-if [[ "$all_features" == 1 && -n "$features_arg" ]]; then
+if [[ "$all_features" == 1 && "$features_set" == 1 ]]; then
     die "--features and --all-features are mutually exclusive"
 fi
-if [[ -n "$features_arg" && -z "${features_arg//[[:space:]]/}" ]]; then
+if [[ "$features_set" == 1 && -z "${features_arg//[[:space:]]/}" ]]; then
     die "--features requires a non-empty feature list"
 fi
 if [[ ! "$target" =~ ^(x86_64|aarch64)-[a-z0-9_]+-linux-(gnu|musl)$ ]]; then
@@ -257,7 +260,7 @@ declare -a feature_args=()
 if [[ "$all_features" == 1 ]]; then
     feature_args=(--all-features)
     feature_label="all-features"
-elif [[ -n "$features_arg" ]]; then
+elif [[ "$features_set" == 1 ]]; then
     feature_args=(--features "$features_arg")
     feature_label="$features_arg"
 else
@@ -345,7 +348,7 @@ fi
 build_mode=1
 if [[ -n "$binary_arg" ]]; then
     build_mode=0
-    if [[ -n "$binary_arg" && ( -n "$features_arg" || "$all_features" == 1 ) ]]; then
+    if [[ -n "$binary_arg" && ( "$features_set" == 1 || "$all_features" == 1 ) ]]; then
         log "using supplied binary with feature selection '$feature_label'; the script cannot inspect binary features, so this selection must match how the binary was built"
     fi
     [[ -f "$binary_arg" ]] || die "existing binary not found: $binary_arg"
@@ -594,12 +597,15 @@ def package_license_files(root):
 def split_ids(expression):
     if not expression:
         return []
-    text = expression.replace("/", " OR ").replace(" WITH ", " OR ")
+    text = expression.replace("/", " OR ")
+    # SPDX license exceptions qualify the preceding base license; their text
+    # is not a separate license ID that needs its own canonical license file.
+    text = re.sub(r"(?i)\s+WITH\s+[A-Za-z0-9.+-]+", "", text)
     text = text.replace("(", " ").replace(")", " ")
     ids = []
     for part in re.split(r"\s+(?:AND|OR)\s+|,", text):
         part = part.strip()
-        if not part or part == "LLVM-exception":
+        if not part:
             continue
         ids.append(part)
     return sorted(set(ids))

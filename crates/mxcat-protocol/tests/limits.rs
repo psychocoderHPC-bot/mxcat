@@ -87,6 +87,12 @@ fn t19_limit_validation_helpers_enforce_boundaries() {
         validate_data_payload_len(1, 0),
         Err(ProtocolError::InvalidNegotiatedLimit(0))
     );
+    assert_eq!(
+        validate_data_payload_len(1, MAX_DATA_FRAME_PAYLOAD_BYTES + 1),
+        Err(ProtocolError::InvalidNegotiatedLimit(
+            MAX_DATA_FRAME_PAYLOAD_BYTES + 1
+        ))
+    );
     assert!(validate_ipc_frame_len(MAX_IPC_FRAME_BYTES).is_ok());
     assert!(validate_ipc_frame_len(MAX_IPC_FRAME_BYTES + 1).is_err());
 

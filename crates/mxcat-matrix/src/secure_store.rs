@@ -46,6 +46,10 @@ const TAG_LEN: usize = 32;
 const HEADER_LEN: usize = 4 + 1 + 4 + SALT_LEN + NONCE_LEN;
 const MAGIC: &[u8; 4] = b"MXC1";
 const ENVELOPE_VERSION: u8 = 1;
+const ENTRY_SUFFIX: &str = ".enc";
+/// Maximum entry name length so `"{name}.enc"` stays within the 128-byte
+/// target filename limit enforced by the atomic replacement helper.
+const MAX_ENTRY_NAME_BYTES: usize = 128 - ENTRY_SUFFIX.len();
 /// Maximum plaintext size accepted for a single encrypted store entry.
 pub const MAX_STORE_VALUE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ENVELOPE_BYTES: usize = HEADER_LEN + MAX_STORE_VALUE_BYTES + TAG_LEN;
@@ -367,7 +371,7 @@ impl<K: KeyProvider> EncryptedFileStore<K> {
 
     fn entry_path(&self, name: &str) -> Result<PathBuf, StoreError> {
         if name.is_empty()
-            || name.len() > 128
+            || name.len() > MAX_ENTRY_NAME_BYTES
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -377,7 +381,7 @@ impl<K: KeyProvider> EncryptedFileStore<K> {
         {
             return Err(StoreError::InvalidName);
         }
-        Ok(self.root.join(format!("{name}.enc")))
+        Ok(self.root.join(format!("{name}{ENTRY_SUFFIX}")))
     }
 }
 
@@ -597,6 +601,7 @@ pub(crate) fn validate_private_tree(root: &Path) -> Result<(), StoreError> {
 /// private (0700-equivalent), refusing symlinks, foreign ownership and
 /// unsupported file types.
 pub fn harden_private_tree(root: &Path) -> Result<(), StoreError> {
+    check_ancestors_no_symlink(root)?;
     let meta = fs::symlink_metadata(root)?;
     if meta.file_type().is_symlink() {
         return Err(StoreError::Symlink);
@@ -1098,6 +1103,59 @@ mod tests {
         assert_eq!(validate_private_tree(&tree), Err(StoreError::Symlink));
         fs::remove_file(&link).unwrap();
         validate_private_tree(&tree).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn entry_name_boundary_save_load_delete_consistent() {
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-store-boundary-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        let provider = PassphraseKeyProvider::with_iterations("p", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        let max_name = "a".repeat(MAX_ENTRY_NAME_BYTES);
+        store.save(&max_name, b"boundary").unwrap();
+        assert_eq!(store.load(&max_name).unwrap().unwrap(), b"boundary");
+        assert!(root.join(format!("{max_name}.enc")).is_file());
+        store.delete(&max_name).unwrap();
+        assert!(store.load(&max_name).unwrap().is_none());
+
+        let too_long = "a".repeat(MAX_ENTRY_NAME_BYTES + 1);
+        assert_eq!(store.save(&too_long, b"x"), Err(StoreError::InvalidName));
+        assert_eq!(store.load(&too_long), Err(StoreError::InvalidName));
+        assert_eq!(store.delete(&too_long), Err(StoreError::InvalidName));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn harden_private_tree_rejects_symlinked_ancestor_without_chmod() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-harden-ancestor-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+        let outside = base.join("outside");
+        let tree = outside.join("tree");
+        ensure_private_directory(&tree).unwrap();
+        let loose = tree.join("loose.db");
+        fs::write(&loose, b"x").unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let link = base.join("link");
+        symlink(&outside, &link).unwrap();
+        assert_eq!(
+            harden_private_tree(&link.join("tree")),
+            Err(StoreError::Symlink)
+        );
+        assert_eq!(
+            fs::symlink_metadata(&loose).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "file behind symlinked ancestor must not be chmodded"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
