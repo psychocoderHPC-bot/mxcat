@@ -715,7 +715,10 @@ async fn shutdown_cleanup_has_no_leaked_tasks_or_socket() {
     assert_eq!(report.remaining_tasks, 0);
     assert!(!report.shutdown_timed_out);
     assert!(report.socket_removed);
-    assert!((1..=2).contains(&report.stopped_jobs));
+    assert_eq!(
+        report.stopped_jobs, 2,
+        "both registered jobs must be cancelled by daemon shutdown"
+    );
     assert_ne!(report.reason, DaemonExitReason::IdleTimeout);
     assert!(!paths.socket_path.exists());
     assert_eq!(engine.data().shutdown_calls, 1);
