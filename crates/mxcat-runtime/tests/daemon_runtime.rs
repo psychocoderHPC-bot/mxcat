@@ -892,6 +892,48 @@ async fn logout_does_not_delete_credentials_saved_after_engine_logout() {
     let _ = (engine, env);
 }
 
+#[tokio::test]
+async fn connect_helpers_propagate_permanent_socket_errors_without_retrying() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    paths.prepare_runtime().unwrap();
+    std::fs::write(&paths.socket_path, b"not a socket").unwrap();
+
+    let started = std::time::Instant::now();
+    let error = mxcat_runtime::wait_for_ready(&paths, Duration::from_secs(2))
+        .await
+        .expect_err("non-socket path must fail immediately");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "permanent socket error was retried until timeout"
+    );
+    match &error {
+        DaemonError::Ipc(ipc) => {
+            assert_eq!(ipc.code, "IPC_FAILURE");
+            assert!(!ipc.retryable);
+            assert!(ipc.message.contains("not a socket"), "{ipc:?}");
+        }
+        other => panic!("expected propagated IPC error, got {other:?}"),
+    }
+
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let called_in = called.clone();
+    let error = connect_or_start(&paths, Duration::from_secs(2), || {
+        let called_in = called_in.clone();
+        async move {
+            called_in.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    })
+    .await
+    .expect_err("non-socket path must fail before starting a daemon");
+    assert!(
+        !called.load(std::sync::atomic::Ordering::SeqCst),
+        "permanent socket error must not invoke start"
+    );
+    assert!(matches!(error, DaemonError::Ipc(_)));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_cancellation_wins_while_connections_are_continuously_acceptable() {
     let env = TestEnv::new();

@@ -18,9 +18,9 @@ use mxcat_protocol::{
     AttemptId as ProtoAttemptId, AuthorizationMethod as ProtoAuthorizationMethod,
     Availability as ProtoAvailability, ChallengeId, ConfirmationPhrase,
     DurationMs as ProtoDurationMs, EnrollmentKind, EnrollmentMessage, IceCandidate, IceGeneration,
-    InstanceId, Message, MessageId, MessageKind, PeerKey, Port as ProtoPort, RefusalReason,
-    RequestId as ProtoRequestId, ServiceMode, ServiceName, SessionId as ProtoSessionId,
-    TimestampMs,
+    InstanceId, MAX_HANDSHAKE_LIMIT_MS, MAX_HEARTBEAT_MS, MAX_LEASE_TIMEOUT_MS, Message, MessageId,
+    MessageKind, PeerKey, Port as ProtoPort, RefusalReason, RequestId as ProtoRequestId,
+    ServiceMode, ServiceName, SessionId as ProtoSessionId, TimestampMs,
 };
 use mxcat_tcp::{
     EndpointSelectors, parse_allow_from, resolve_connect_bind, resolve_listen_target,
@@ -750,6 +750,21 @@ pub fn enrollment_confirmed(
 
 /// Convert wire listener request into a validated core listen specification.
 pub fn listen_request_to_spec(request: &ListenRequest) -> Result<ListenSpec, EngineError> {
+    if request.heartbeat_ms > MAX_HEARTBEAT_MS {
+        return Err(EngineError::Core(core::CoreError::invalid_spec(
+            "heartbeat interval exceeds the protocol maximum",
+        )));
+    }
+    if request.timeout_ms > MAX_LEASE_TIMEOUT_MS {
+        return Err(EngineError::Core(core::CoreError::invalid_spec(
+            "lease timeout exceeds the protocol maximum",
+        )));
+    }
+    if request.handshake_timeout_ms > MAX_HANDSHAKE_LIMIT_MS {
+        return Err(EngineError::Core(core::CoreError::invalid_spec(
+            "handshake timeout exceeds the protocol maximum",
+        )));
+    }
     let name = core::ServiceName::new(&request.name).map_err(EngineError::Core)?;
     let target = resolve_listen_target(&EndpointSelectors::listen(
         Some(request.target.as_str()),
@@ -937,5 +952,39 @@ mod tests {
             reassemble_sdp(&fragments).expect("reassembles").as_str(),
             escaped
         );
+    }
+
+    fn minimal_listen_request() -> ListenRequest {
+        ListenRequest {
+            name: "foo".into(),
+            target: "127.0.0.1:18080".into(),
+            mode: ListenerModeWire::Exclusive,
+            max_clients: None,
+            heartbeat_ms: 20_000,
+            timeout_ms: 120_000,
+            handshake_timeout_ms: 30_000,
+            ice: IcePolicyWire {
+                no_stun: true,
+                ..IcePolicyWire::default()
+            },
+        }
+    }
+
+    #[test]
+    fn matrix_listen_timing_bounds_are_enforced_before_grant() {
+        let mut heartbeat = minimal_listen_request();
+        heartbeat.heartbeat_ms = mxcat_protocol::MAX_HEARTBEAT_MS + 1;
+        heartbeat.timeout_ms = mxcat_protocol::MAX_LEASE_TIMEOUT_MS;
+        assert!(listen_request_to_spec(&heartbeat).is_err());
+
+        let mut lease = minimal_listen_request();
+        lease.timeout_ms = mxcat_protocol::MAX_LEASE_TIMEOUT_MS + 1;
+        assert!(listen_request_to_spec(&lease).is_err());
+
+        let mut handshake = minimal_listen_request();
+        handshake.handshake_timeout_ms = mxcat_protocol::MAX_HANDSHAKE_LIMIT_MS + 1;
+        assert!(listen_request_to_spec(&handshake).is_err());
+
+        assert!(listen_request_to_spec(&minimal_listen_request()).is_ok());
     }
 }
