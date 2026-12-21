@@ -2237,10 +2237,8 @@ async fn run_foreground(
                 return write_stderr_error(output, &event);
             }
         };
-        if waiting_for_queued_terminal {
-            if let Ok(IpcEvent::JobEnded { .. }) = &next {
-                waiting_for_queued_terminal = false;
-            }
+        if waiting_for_queued_terminal && let Ok(IpcEvent::JobEnded { .. }) = &next {
+            waiting_for_queued_terminal = false;
         }
 
         match next {
