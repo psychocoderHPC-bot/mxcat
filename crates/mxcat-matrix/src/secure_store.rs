@@ -628,16 +628,10 @@ fn open_private_root_dir(root: &Path) -> Result<Option<File>, StoreError> {
     Ok(Some(current))
 }
 
+#[cfg(unix)]
 fn current_uid() -> Option<u32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata("/proc/self").ok().map(|meta| meta.uid())
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").ok().map(|meta| meta.uid())
 }
 
 /// Ensures `path` is a private directory (0700) owned by the current user.
@@ -839,10 +833,10 @@ fn validate_private_file(path: &Path, meta: &fs::Metadata) -> Result<(), StoreEr
         ));
     }
     enforce_owner(meta)?;
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = path;
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 || mode & 0o111 != 0 {
             return Err(StoreError::UnsafePermissions);
@@ -1280,11 +1274,10 @@ mod tests {
         symlink(&moved, &real_parent).unwrap();
         assert_eq!(store.load("credentials"), Err(StoreError::Symlink));
         assert_eq!(store.delete("credentials"), Err(StoreError::Symlink));
-        assert_eq!(
-            fs::read(moved.join("store").join("credentials.enc"))
+        assert!(
+            !fs::read(moved.join("store").join("credentials.enc"))
                 .unwrap()
                 .is_empty(),
-            false,
             "rejected delete must not touch the symlink target"
         );
         let _ = fs::remove_file(&real_parent);
