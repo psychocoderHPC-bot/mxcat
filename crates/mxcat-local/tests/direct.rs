@@ -550,6 +550,40 @@ async fn tls_handshake_deadline_is_five_seconds() {
     hold_client.abort();
 }
 
+#[tokio::test(start_paused = true)]
+async fn client_deadline_bounds_tls_handshake_for_discover_and_connect() {
+    let lab = Lab::new();
+    let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = raw_listener.local_addr().unwrap();
+    let hold = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let Ok((tcp, _)) = raw_listener.accept().await else {
+                break;
+            };
+            held.push(tcp);
+        }
+    });
+    let client = DirectClient::from_identity_dir(&lab.connector_dir).unwrap();
+
+    let started = Instant::now();
+    let discover = client.discover(addr, &service("foo"), deadline(300)).await;
+    assert!(
+        matches!(discover, Err(LocalError::Timeout("startup"))),
+        "discover must fail at caller deadline: {discover:?}"
+    );
+    assert_eq!(started.elapsed(), Duration::from_millis(300));
+
+    let started = Instant::now();
+    let connect = client.connect(addr, &service("foo"), deadline(300)).await;
+    assert!(
+        matches!(connect, Err(LocalError::Timeout("startup"))),
+        "connect must fail at caller deadline: {connect:?}"
+    );
+    assert_eq!(started.elapsed(), Duration::from_millis(300));
+    hold.abort();
+}
+
 #[tokio::test]
 async fn pending_handshake_cap_rejects_excess_connections() {
     let lab = Lab::new();

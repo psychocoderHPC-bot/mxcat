@@ -63,11 +63,7 @@ where
     }
 }
 
-/// Write one bounded frame payload to an async stream.
-pub async fn write_frame<W>(writer: &mut W, payload: &[u8]) -> Result<(), FrameError>
-where
-    W: AsyncWrite + Unpin,
-{
+fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
     if payload.is_empty() {
         return Err(FrameError::ZeroLength);
     }
@@ -81,12 +77,20 @@ where
         len: payload.len(),
         max: MAX_SIGNAL_FRAME_BYTES,
     })?;
+    let mut frame = Vec::with_capacity(LENGTH_PREFIX_BYTES + payload.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(payload);
+    Ok(frame)
+}
+
+/// Write one bounded frame payload to an async stream.
+pub async fn write_frame<W>(writer: &mut W, payload: &[u8]) -> Result<(), FrameError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let frame = encode_frame(payload)?;
     writer
-        .write_all(&len.to_be_bytes())
-        .await
-        .map_err(|err| FrameError::Io(err.kind()))?;
-    writer
-        .write_all(payload)
+        .write_all(&frame)
         .await
         .map_err(|err| FrameError::Io(err.kind()))?;
     writer
@@ -94,6 +98,65 @@ where
         .await
         .map_err(|err| FrameError::Io(err.kind()))?;
     Ok(())
+}
+
+/// Cancellation-safe framed writer retaining any partially written frame.
+///
+/// Bytes accepted by the underlying writer are tracked across cancelled
+/// futures. A later write finishes the interrupted frame before starting the
+/// next one, so dropping a write future never desynchronizes the stream.
+pub(crate) struct FrameWriter {
+    buf: Vec<u8>,
+    offset: usize,
+}
+
+impl FrameWriter {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            offset: 0,
+        }
+    }
+
+    pub(crate) async fn write_payload<W>(
+        &mut self,
+        writer: &mut W,
+        payload: &[u8],
+    ) -> Result<(), FrameError>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let frame = encode_frame(payload)?;
+        self.flush_pending(writer).await?;
+        self.buf = frame;
+        self.offset = 0;
+        self.flush_pending(writer).await
+    }
+
+    async fn flush_pending<W>(&mut self, writer: &mut W) -> Result<(), FrameError>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        while self.offset < self.buf.len() {
+            let written = writer
+                .write(&self.buf[self.offset..])
+                .await
+                .map_err(|err| FrameError::Io(err.kind()))?;
+            if written == 0 {
+                return Err(FrameError::Io(std::io::ErrorKind::WriteZero));
+            }
+            self.offset += written;
+        }
+        if !self.buf.is_empty() {
+            writer
+                .flush()
+                .await
+                .map_err(|err| FrameError::Io(err.kind()))?;
+            self.buf.clear();
+            self.offset = 0;
+        }
+        Ok(())
+    }
 }
 
 /// Decode one bounded envelope payload.
@@ -137,4 +200,41 @@ pub fn encode_envelope(envelope: &Envelope) -> Result<Vec<u8>, LocalError> {
         ));
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, duplex};
+
+    #[tokio::test(start_paused = true)]
+    async fn frame_writer_resumes_cancelled_partial_frame_in_order() {
+        let (mut writer, mut reader) = duplex(4);
+        let mut state = FrameWriter::new();
+        let first = b"first-envelope";
+        let second = b"second-envelope";
+        let expected = [encode_frame(first).unwrap(), encode_frame(second).unwrap()].concat();
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(10),
+            state.write_payload(&mut writer, first),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "duplex of capacity 4 must block mid-frame"
+        );
+        assert!(state.offset > 0 && state.offset < state.buf.len());
+
+        let mut received = vec![0u8; expected.len()];
+        let send = state.write_payload(&mut writer, second);
+        let read = reader.read_exact(&mut received);
+        let (sent, read) = tokio::join!(send, read);
+        sent.unwrap();
+        read.unwrap();
+        assert_eq!(received, expected);
+        assert!(state.buf.is_empty());
+        assert_eq!(state.offset, 0);
+    }
 }
