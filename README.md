@@ -75,6 +75,8 @@ Use `status` and `stop --name SERVICE` with the matching `--profile`, for exampl
 - An existing verified Element session for SAS verification, as described in [Device verification and peer approval](#device-verification-and-peer-approval) and [getting started](docs/getting-started.md).
 - One independent Matrix device session per mxcat installation. Do not copy a session token or crypto store between machines.
 
+### Installation
+
 Install from a checkout with Cargo. No crates.io package or prebuilt release binary exists yet.
 
 ```bash
@@ -113,14 +115,14 @@ cargo install --path crates/mxcat-cli --locked
 cargo build --release --locked -p mxcat-cli --bin mxcat
 ```
 
-The optional `totp-v1` and `local-signaling` features are not needed for the demo. Start the fixture on Machine A, connect it with a listener, and forward it to Machine B:
+The optional `totp-v1` and `local-signaling` features are not needed for the demo. The example uses the Quick start profiles (`terok` on Machine A, `remote` on Machine B); set them up as in Quick start first. Start the fixture on Machine A, connect it with a listener, and forward it to Machine B:
 
 ```bash
-# Machine A
+# Machine A (terok profile)
 ./examples/local-http-demo.sh 4096
-mxcat listen foo -p 4096
-# Machine B
-mxcat connect foo -p 8080
+mxcat --profile terok listen foo -p 4096
+# Machine B (remote profile)
+mxcat --profile remote connect foo -p 8080
 curl http://127.0.0.1:8080/
 ```
 
