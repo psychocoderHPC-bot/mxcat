@@ -197,7 +197,7 @@ If a TCP HTTP fixture is useful for a first try, start the repository example in
 ./examples/local-http-demo.sh 4096
 ```
 
-The fixture serves a temporary directory containing `mxcat-ok` on loopback. It is synthetic demo data, not a production service.
+The fixture serves a temporary directory containing `mxcat-ok` on loopback. It is synthetic demo data, not a production service. Python 3 is needed only for this optional fixture (`python3 -m http.server`), not to build or run mxcat. The demo tunnel needs the default `mxcat-runtime` features `matrix-sdk` and `webrtc-backend`, which the default `cargo install` or `cargo build --release` commands above enable through `mxcat-cli`'s dependency on `mxcat-runtime`; optional `totp-v1` and `local-signaling` features are not needed.
 
 ### Client side: Machine B
 
