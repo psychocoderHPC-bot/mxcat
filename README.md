@@ -8,8 +8,8 @@ Encrypted TCP tunneling between machines you control.
 mxcat uses Matrix-signaled authenticated WebRTC (DTLS DataChannels), with optional TURN relay fallback, optional local mDNS/mTLS signaling, and optional feature-gated TOTP. Developers and operators can reach a fixed TCP service on a remote host, container, or private LAN without opening a public inbound port.
 
 ## Quick start
-
-Prerequisites: Linux at both ends, Rust stable (workspace MSRV 1.96), a C/C++ compiler, CMake, `pkg-config`, and `perl`; SQLite is built from the bundled source through `cc`. The optional local HTTP fixture also requires Python 3. You also need a Matrix account whose homeserver supports OAuth device authorization or browser PKCE in `auth_metadata` plus device verification, and an existing verified Element session for SAS verification. See [dependencies](docs/dependencies.md) and [getting started](docs/getting-started.md).
+- **Build prerequisites:** Rust stable with rustup (workspace MSRV 1.96), a C/C++ compiler, CMake, `pkg-config`, and `perl`; SQLite is built from the bundled source through `cc`.
+- **Runtime prerequisites:** two Linux machines, a Matrix account whose homeserver supports OAuth device authorization or browser PKCE in `auth_metadata` plus device verification, an existing verified Element session for SAS verification, and one independent Matrix device session per installation. See [dependencies](docs/dependencies.md) and [getting started](docs/getting-started.md).
 
 **Install once on each machine:**
 
@@ -63,10 +63,16 @@ Use `status` and `stop --name SERVICE` with the matching `--profile`, for exampl
 
 ## Requirements and installation
 
-- Two Linux machines for a basic session. Either role can run on a laptop, workstation, or container; a single host can be used for local signaling experiments with explicit private interfaces and isolated profiles.
+### Build dependencies
+
 - Rust stable with rustup. The workspace uses edition 2024, resolver 3, and `rust-version = "1.96"`; CI also checks Rust 1.96.0. The locked workspace has ten members and 569 package entries. See [dependencies](docs/dependencies.md).
 - A C/C++ compiler, CMake, `pkg-config`, and `perl` for native crates (`aws-lc-sys`, `ring`, and the bundled SQLite build). SQLite 3.54.1 is compiled statically from `libsqlite3-sys`; an unset `LIBSQLITE3_SYS_USE_PKG_CONFIG` or the value `0` keeps the bundled build, while a nonzero value forces linking a system SQLite development package.
+
+### Runtime dependencies
+
+- Two Linux machines for a basic session. Either role can run on a laptop, workstation, or container; a single host can be used for local signaling experiments with explicit private interfaces and isolated profiles.
 - A Matrix account on a homeserver that advertises OAuth device authorization or browser PKCE in `auth_metadata` and supports device verification. A working account does not authorize exposing a service; the network owner must permit the service and the selected STUN or TURN provider.
+- An existing verified Element session for SAS verification, as described in [Device verification and peer approval](#device-verification-and-peer-approval) and [getting started](docs/getting-started.md).
 - One independent Matrix device session per mxcat installation. Do not copy a session token or crypto store between machines.
 
 Install from a checkout with Cargo. No crates.io package or prebuilt release binary exists yet.
@@ -94,6 +100,29 @@ cargo build --release --locked -p mxcat-cli --bin mxcat
 ```
 
 The build writes `target/release/mxcat`; invoke that path directly or copy it onto `PATH`. This in-tree build is separate from `cargo install`. No prebuilt release binaries, system packages, or crates.io publication exist. Local signaling and TOTP require their non-default Cargo features.
+
+### Optional local HTTP demo
+
+The [local HTTP fixture](examples/local-http-demo.sh) serves synthetic `mxcat-ok` content on loopback for trying forwarding. Python 3 provides the fixture's `http.server`; Python is not required to build or run mxcat and is not part of the mandatory prerequisites.
+
+The Matrix-signaled demo tunnel needs the default `mxcat-runtime` features `matrix-sdk` and `webrtc-backend`, which the default `mxcat-cli` build enables through its dependency on `mxcat-runtime`. Build or install mxcat with its default features, for example:
+
+```bash
+cargo install --path crates/mxcat-cli --locked
+# or from a checkout:
+cargo build --release --locked -p mxcat-cli --bin mxcat
+```
+
+The optional `totp-v1` and `local-signaling` features are not needed for the demo. Start the fixture on Machine A, connect it with a listener, and forward it to Machine B:
+
+```bash
+# Machine A
+./examples/local-http-demo.sh 4096
+mxcat listen foo -p 4096
+# Machine B
+mxcat connect foo -p 8080
+curl http://127.0.0.1:8080/
+```
 
 ## Device verification and peer approval
 
