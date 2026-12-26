@@ -1797,8 +1797,10 @@ impl TotpAuthorizer {
             ));
         }
         let binding = self.policy.binding().with_factor_generation(next)?;
-        self.policy.binding = binding;
-        self.policy.validate()?;
+        let mut candidate = self.policy.clone();
+        candidate.binding = binding;
+        candidate.validate()?;
+        self.policy = candidate;
         Ok(self.invalidate_all())
     }
 
@@ -1811,8 +1813,10 @@ impl TotpAuthorizer {
             ));
         }
         let binding = self.policy.binding().with_policy_generation(next)?;
-        self.policy.binding = binding;
-        self.policy.validate()?;
+        let mut candidate = self.policy.clone();
+        candidate.binding = binding;
+        candidate.validate()?;
+        self.policy = candidate;
         Ok(self.invalidate_all())
     }
 
@@ -1843,8 +1847,10 @@ impl TotpAuthorizer {
                 "changed replacement binding must advance a generation",
             ));
         }
-        self.policy.binding = binding;
-        self.policy.validate()?;
+        let mut candidate = self.policy.clone();
+        candidate.binding = binding;
+        candidate.validate()?;
+        self.policy = candidate;
         if changed {
             Ok(self.invalidate_all())
         } else {
