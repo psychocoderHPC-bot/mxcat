@@ -194,12 +194,12 @@ The lockfile contains no package declaring a higher minimum. The workspace decla
 - `protocol`: `cargo test -p mxcat-protocol --locked`, also covered by the workspace test command.
 - `fuzz`: nightly Rust toolchain, pinned cargo-fuzz 0.13.2, fuzz harness formatting and locked-manifest checks, and bounded 60-second `cargo fuzz run` smoke runs for `frame_decode`, `message_decode`, and `enrollment_decode` from the separate `fuzz/` workspace.
 - `docs`: `bash scripts/check-docs.sh`, a pinned lychee 0.24.2 offline Markdown link check, and a local HTTP example smoke check.
-- `secret-scan`: pinned gitleaks 8.30.1 directory scan of the checkout.
+- `secret-scan`: pinned gitleaks 8.30.1 commit-history scan (`gitleaks git`) with full checkout history (`fetch-depth: 0`) over the pull-request or push commit range, falling back to `HEAD` history when no base commit is available.
 - `android-arm64`: pinned `nttld/setup-ndk` v1.6.0 with NDK r27c and `cargo check --workspace --all-features --all-targets --locked --target aarch64-linux-android`.
 - `linux-arm64`: stable Rust with the pinned `aarch64-unknown-linux-gnu` target, `gcc-aarch64-linux-gnu` and `g++-aarch64-linux-gnu` cross tools, `CC`/`CXX`/`AR`/linker environment variables, and `cargo check --workspace --all-features --locked --target aarch64-unknown-linux-gnu`.
 - `reuse`: pinned REUSE 6.3.0 `reuse lint`.
 - `deny`: `scripts/check-deny-targets.py` asserts `deny.toml` graph targets cover every CI cross target, then pinned cargo-deny 0.22.3 runs `cargo deny check` for the main workspace and the separate `fuzz/` workspace. `deny.toml` targets `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-linux-android`.
-- `local-signaling-off`: Linux feature-off build, fixture/A1/feature-off rejection harness, locked/offline local crate tests, and sanitized summary.
+- `local-signaling-off`: Linux feature-off build, fixture/A1/feature-off rejection harness, locked/offline local crate tests, the runtime `local_signaling_off` integration test, and sanitized summary.
 - `local-signaling-on`: Linux feature-on detection/build/tests (`mxcat-cli` and runtime local-signaling integration tests) and direct loopback matrix; emits an explicit SKIP summary only when the `local-signaling` feature is absent at the revision.
 - `local-signaling-mdns`: `mxcat-local --features mdns` tests and a socket-gated mDNS smoke with explicit SKIP when multicast/interface/Avahi scope or a feature-on binary is unavailable.
 - `local-signaling-netns` and `local-signaling-podman`: isolated namespace and Podman skeleton jobs, disabled by default and gated by repository variables with explicit SKIP reasons for missing privileges, tools, pinned image digests, or a feature-on binary.

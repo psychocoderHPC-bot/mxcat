@@ -4,7 +4,7 @@
 //! Connector-side local TCP listener integrated with stream channels.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use mxcat_core::{AuthorizedSession, Generation, StreamPermit};
@@ -140,8 +140,7 @@ struct ConnectorRuntime {
 pub struct ConnectorSession {
     runtime: Arc<ConnectorRuntime>,
     local_addr: SocketAddr,
-    accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    monitor_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    lifecycle: TaskTracker,
 }
 
 impl ConnectorSession {
@@ -186,19 +185,20 @@ impl ConnectorSession {
             interface_lookup: options.interface_lookup,
             counters: Arc::new(super::SessionCounters::default()),
         });
-        let accept = {
+        let lifecycle = TaskTracker::new();
+        {
             let rt = Arc::clone(&runtime);
-            tokio::spawn(async move { connector_accept_loop(rt, listener.listener).await })
-        };
-        let monitor = {
+            let listener = listener.listener;
+            lifecycle.spawn(async move { connector_accept_loop(rt, listener).await });
+        }
+        {
             let rt = Arc::clone(&runtime);
-            tokio::spawn(async move { connector_monitor_loop(rt).await })
-        };
+            lifecycle.spawn(async move { connector_monitor_loop(rt).await });
+        }
         Ok(Self {
             runtime,
             local_addr,
-            accept_task: Mutex::new(Some(accept)),
-            monitor_task: Mutex::new(Some(monitor)),
+            lifecycle,
         })
     }
 
@@ -263,24 +263,14 @@ impl ConnectorSession {
     }
 
     /// Stop the listener, cancel streams and wait for all tasks and cleanup.
+    ///
+    /// Safe to call concurrently and from a cancelled future: the accept and
+    /// monitor tasks stay tracked in `lifecycle`, so every caller waits for
+    /// them and for all stream tasks to finish.
     pub async fn shutdown(&self) {
         self.runtime.stop.request(SessionStopReason::Shutdown);
-        let accept = self
-            .accept_task
-            .lock()
-            .expect("connector accept task mutex poisoned")
-            .take();
-        let monitor = self
-            .monitor_task
-            .lock()
-            .expect("connector monitor task mutex poisoned")
-            .take();
-        if let Some(handle) = accept {
-            let _ = handle.await;
-        }
-        if let Some(handle) = monitor {
-            let _ = handle.await;
-        }
+        self.lifecycle.close();
+        self.lifecycle.wait().await;
         self.runtime.tracker.close();
         self.runtime.tracker.wait().await;
     }

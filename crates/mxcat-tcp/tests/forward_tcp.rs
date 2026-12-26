@@ -9,16 +9,22 @@
 
 #![forbid(unsafe_code)]
 
+use std::io;
 use std::net::Ipv4Addr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use mxcat_protocol::codec::{CloseCode, Frame, FrameOpcode};
 use mxcat_tcp::{
-    ForwardError, INITIAL_RECEIVE_WINDOW, StreamConfig, StreamStateError, forward_tcp_stream,
+    DaemonQueueBudget, ForwardError, INITIAL_RECEIVE_WINDOW, SessionQueueBudget, StreamConfig,
+    StreamStateError, forward_tcp_stream,
+    forward_tcp_stream_with_send_window_and_expiry_and_budget,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 async fn tcp_pair() -> (TcpStream, TcpStream) {
@@ -1355,4 +1361,172 @@ async fn data_after_fin_while_pending_data_blocks_tcp_write_is_rejected() {
         recv_frame(&mut fwd.peer_rx).await,
         Frame::Reset(CloseCode::Protocol)
     );
+}
+
+struct ReadSignaled<R> {
+    inner: R,
+    entered: Arc<Notify>,
+    signaled: bool,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ReadSignaled<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.signaled {
+            self.signaled = true;
+            self.entered.notify_one();
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+async fn wait_session_used(session_budget: &SessionQueueBudget, expected: usize, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if session_budget.session_used() == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: session used {} never reached {expected}",
+            session_budget.session_used()
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn two_forwarders_with_constrained_session_budget_transfer_byte_exact_without_reset() {
+    let config = StreamConfig {
+        initial_receive_window: 16,
+        max_data_payload: 16,
+        control_reserve: 0,
+        stream_queue_limit: 64,
+        session_queue_limit: 48,
+        daemon_queue_limit: 128,
+        ..StreamConfig::default()
+    };
+    let daemon = DaemonQueueBudget::new(&config).expect("daemon budget");
+    let session_budget = SessionQueueBudget::new(&config, daemon).expect("session budget");
+    let _admission_a = session_budget.reserve(16).expect("admission A");
+    let _admission_b = session_budget.reserve(16).expect("admission B");
+
+    let (mut client_a, forwarder_a_io) = tokio::io::duplex(1024);
+    let (mut client_b, forwarder_b_io) = tokio::io::duplex(1024);
+    let (read_a, write_a) = tokio::io::split(forwarder_a_io);
+    let (read_b, write_b) = tokio::io::split(forwarder_b_io);
+
+    let (transport_in_a_tx, transport_in_a) = mpsc::channel::<Frame>(8);
+    let (transport_out_a, mut peer_rx_a) = mpsc::channel::<Frame>(1);
+    transport_out_a
+        .try_send(Frame::WindowUpdate { increment: 1 })
+        .expect("prefill A transport");
+    let (transport_in_b_tx, transport_in_b) = mpsc::channel::<Frame>(8);
+    let (transport_out_b, mut peer_rx_b) = mpsc::channel::<Frame>(8);
+
+    let read_entered_b = Arc::new(Notify::new());
+    let cancel_b = CancellationToken::new();
+    let forwarder_b = tokio::spawn(forward_tcp_stream_with_send_window_and_expiry_and_budget(
+        ReadSignaled {
+            inner: read_b,
+            entered: Arc::clone(&read_entered_b),
+            signaled: false,
+        },
+        write_b,
+        transport_in_b,
+        transport_out_b,
+        config,
+        16,
+        cancel_b.clone(),
+        None,
+        Arc::clone(&session_budget),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), read_entered_b.notified())
+        .await
+        .expect("forwarder B never began reading");
+
+    let a_payload: Vec<u8> = (0..16u8).collect();
+    let b_payload: Vec<u8> = (100..116u8).collect();
+    client_a
+        .write_all(&a_payload)
+        .await
+        .expect("write A payload");
+    let cancel_a = CancellationToken::new();
+    let forwarder_a = tokio::spawn(forward_tcp_stream_with_send_window_and_expiry_and_budget(
+        read_a,
+        write_a,
+        transport_in_a,
+        transport_out_a,
+        config,
+        16,
+        cancel_a.clone(),
+        None,
+        Arc::clone(&session_budget),
+    ));
+    wait_session_used(&session_budget, 48, "A reservation held").await;
+
+    client_b
+        .write_all(&b_payload)
+        .await
+        .expect("write B payload");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !forwarder_b.is_finished(),
+        "forwarder B must wait for budget instead of failing"
+    );
+    assert!(
+        matches!(peer_rx_b.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "forwarder B emitted a frame before budget release"
+    );
+
+    assert_eq!(
+        recv_frame(&mut peer_rx_a).await,
+        Frame::WindowUpdate { increment: 1 }
+    );
+    match recv_frame(&mut peer_rx_a).await {
+        Frame::Data(data) => assert_eq!(data, a_payload),
+        other => panic!("unexpected A frame: {other:?}"),
+    }
+    match recv_frame(&mut peer_rx_b).await {
+        Frame::Data(data) => assert_eq!(data, b_payload),
+        other => panic!("unexpected B frame: {other:?}"),
+    }
+
+    client_a.shutdown().await.expect("shutdown A write half");
+    client_b.shutdown().await.expect("shutdown B write half");
+    assert_eq!(recv_frame(&mut peer_rx_a).await, Frame::Fin);
+    assert_eq!(recv_frame(&mut peer_rx_b).await, Frame::Fin);
+
+    transport_in_a_tx
+        .send(Frame::FinAck)
+        .await
+        .expect("ack A FIN");
+    transport_in_a_tx
+        .send(Frame::Fin)
+        .await
+        .expect("send A FIN");
+    transport_in_b_tx
+        .send(Frame::FinAck)
+        .await
+        .expect("ack B FIN");
+    transport_in_b_tx
+        .send(Frame::Fin)
+        .await
+        .expect("send B FIN");
+    assert_eq!(recv_frame(&mut peer_rx_a).await, Frame::FinAck);
+    assert_eq!(recv_frame(&mut peer_rx_b).await, Frame::FinAck);
+
+    let result_a = tokio::time::timeout(Duration::from_secs(2), forwarder_a)
+        .await
+        .expect("forwarder A timed out")
+        .expect("forwarder A panicked");
+    assert!(result_a.is_ok(), "forwarder A failed: {result_a:?}");
+    let result_b = tokio::time::timeout(Duration::from_secs(2), forwarder_b)
+        .await
+        .expect("forwarder B timed out")
+        .expect("forwarder B panicked");
+    assert!(result_b.is_ok(), "forwarder B failed: {result_b:?}");
 }

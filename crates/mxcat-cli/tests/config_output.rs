@@ -2027,6 +2027,30 @@ fn bind_address_required_cli_error_maps_to_local_socket_exit() {
 }
 
 #[test]
+fn error_event_from_ipc_rejects_success_and_invalid_exit_status() {
+    let error = mxcat_runtime::IpcError::new(
+        "BIND_ADDRESS_REQUIRED",
+        "selected interface has zero eligible addresses",
+        mxcat_core::ExitStatus::Success,
+        false,
+    );
+    assert_eq!(error.exit_status, 0);
+    let event = mxcat_cli::render::error_event_from_ipc(&error);
+    assert_eq!(event.exit_status, 8);
+    assert_eq!(
+        event.exit_status,
+        exit_status_for_error_code("BIND_ADDRESS_REQUIRED")
+    );
+
+    let invalid = mxcat_runtime::IpcError {
+        exit_status: 1,
+        ..error
+    };
+    let event = mxcat_cli::render::error_event_from_ipc(&invalid);
+    assert_eq!(event.exit_status, 8);
+}
+
+#[test]
 fn duplicate_default_profile_is_rejected_for_any_selected_profile() {
     let temp = TempDir::new();
     let path = temp.write_named(

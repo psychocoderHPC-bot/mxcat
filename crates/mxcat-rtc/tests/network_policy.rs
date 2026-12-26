@@ -823,6 +823,53 @@ fn uri_redaction_detects_scheme_after_underscore_prefix() {
 }
 
 #[test]
+fn uri_redaction_detects_scheme_after_non_alpha_token_prefix() {
+    let exact = TurnProviderError::new("1turn:user:pass@host:3478");
+    let text = format!("{exact} {exact:?}");
+    assert!(!text.contains("user:pass"), "{text}");
+    assert!(!text.contains("pass@host"), "{text}");
+    assert!(text.contains("1turn:<redacted>@host:3478"), "{text}");
+
+    let prefixed =
+        TurnProviderError::new("relay failed for 1turn:user:pass@host:3478?transport=udp");
+    let text = format!("{prefixed} {prefixed:?}");
+    assert!(!text.contains("user:pass"), "{text}");
+    assert!(!text.contains("pass@host"), "{text}");
+    assert!(
+        text.contains("relay failed for 1turn:<redacted>@host:3478?transport=udp"),
+        "{text}"
+    );
+
+    let policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any).unwrap();
+    let creds = TurnCredentials::new(
+        ["1turn:user:pass@host:3478"],
+        "turn-user",
+        "turn-secret",
+        Duration::from_secs(60),
+    );
+    let debug = format!("{creds:?}");
+    assert!(!debug.contains("user:pass"), "{debug}");
+    assert!(!debug.contains("pass@host"), "{debug}");
+    assert!(debug.contains("1turn:<redacted>@host:3478"), "{debug}");
+
+    let error = policy
+        .validate_turn_credentials(&creds)
+        .expect_err("malformed credential URI must be rejected");
+    let text = format!("{error} {error:?}");
+    assert!(!text.contains("user:pass"), "{text}");
+    assert!(!text.contains("pass@host"), "{text}");
+    assert!(text.contains("1turn:<redacted>@host:3478"), "{text}");
+}
+
+#[test]
+fn long_non_scheme_token_redaction_is_linear_and_unchanged() {
+    let long = format!("1{}", "a".repeat(100_000));
+    let error = TurnProviderError::new(long.clone());
+    assert_eq!(error.message, long);
+}
+
+#[test]
 fn stun_uri_scheme_is_case_insensitive_and_canonicalized_lowercase() {
     for uri in [
         "STUN:stun.example.org:3478",
@@ -866,6 +913,7 @@ fn uri_redaction_fails_closed_when_delimiters_precede_at() {
         "turn:turn-user?turn-pass@turn.example.org:3478?transport=udp",
         "turn:turn-user#turn-pass@turn.example.org:3478?transport=udp",
         "turn:turn-user\"turn-pass@turn.example.org:3478?transport=udp",
+        "turn:turn-user\"\"turn-pass@turn.example.org:3478?transport=udp",
         "turn:turn-user turn-pass@turn.example.org:3478?transport=udp",
         "turn:turn-user:turn-pass,part@turn.example.org:3478?transport=udp",
         "turn:turn-user:turn-pass;part@turn.example.org:3478?transport=udp",
@@ -900,6 +948,7 @@ fn uri_redaction_fails_closed_when_delimiters_precede_at() {
         "stun:stun-user?stun-pass@stun.example.org:3478",
         "stun:stun-user#stun-pass@stun.example.org:3478",
         "stun:stun-user\"stun-pass@stun.example.org:3478",
+        "stun:stun-user\"\"stun-pass@stun.example.org:3478",
         "stun:stun-user stun-pass@stun.example.org:3478",
         "stun:stun-user:stun-pass,part@stun.example.org:3478",
         "stun:stun-user:stun-pass;part@stun.example.org:3478",
@@ -928,6 +977,7 @@ fn uri_redaction_fails_closed_when_delimiters_precede_at() {
         "relay failed for turn:prov-user?prov-pass@turn.example.org:3478?transport=udp",
         "relay failed for turn:prov-user#prov-pass@turn.example.org:3478?transport=udp",
         "relay failed for turn:prov-user\"prov-pass@turn.example.org:3478?transport=udp",
+        "relay failed for turn:prov-user\"\"prov-pass@turn.example.org:3478?transport=udp",
         "relay failed for turn:prov-user prov-pass@turn.example.org:3478?transport=udp",
         "relay failed for turn:prov-user:prov-pass,part@turn.example.org:3478?transport=udp",
         "relay failed for turn:prov-user:prov-pass;part@turn.example.org:3478?transport=udp",

@@ -385,6 +385,23 @@ struct TtyTermiosGuard {
     original: nix::sys::termios::Termios,
 }
 
+impl TtyTermiosGuard {
+    fn new<F: AsFd>(fd: F) -> io::Result<Self> {
+        use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+
+        let original = tcgetattr(fd.as_fd())?;
+        let restore_fd = fd.as_fd().try_clone_to_owned()?;
+        let mut quiet = original.clone();
+        quiet.local_flags.remove(LocalFlags::ECHO);
+        let guard = Self {
+            fd: restore_fd,
+            original,
+        };
+        tcsetattr(fd.as_fd(), SetArg::TCSANOW, &quiet)?;
+        Ok(guard)
+    }
+}
+
 impl Drop for TtyTermiosGuard {
     fn drop(&mut self) {
         // Drop unread terminal input (for example the remainder of a pasted
@@ -396,6 +413,19 @@ impl Drop for TtyTermiosGuard {
             &self.original,
         );
     }
+}
+
+/// Disable terminal echo, then write and flush the prompt through an RAII
+/// guard. Constructing the guard first ensures the prompt is entered after
+/// echo is disabled and that echo is restored if writing or flushing fails.
+fn write_prompt_with_echo_off<T>(tty: &mut T, prompt_text: &str) -> io::Result<TtyTermiosGuard>
+where
+    T: Write + AsFd,
+{
+    let guard = TtyTermiosGuard::new(tty.as_fd())?;
+    tty.write_all(prompt_text.as_bytes())?;
+    tty.flush()?;
+    Ok(guard)
 }
 
 /// Check whether a controlling terminal is available for interactive SAS
@@ -418,7 +448,6 @@ fn prompt_tty_confirmation(
     cancel: &CancellationToken,
 ) -> io::Result<Option<bool>> {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
 
     if cancel.is_cancelled() {
         return Ok(None);
@@ -434,18 +463,9 @@ fn prompt_tty_confirmation(
     if !tty.is_terminal() {
         return Ok(None);
     }
-    tty.write_all(prompt_text.as_bytes())?;
-    tty.flush()?;
-    let original = tcgetattr(tty.as_fd())?;
-    let restore_fd = tty.as_fd().try_clone_to_owned()?;
-    let _guard = TtyTermiosGuard {
-        fd: restore_fd,
-        original: original.clone(),
-    };
-    let mut quiet = original;
-    quiet.local_flags.remove(LocalFlags::ECHO);
-    tcsetattr(tty.as_fd(), SetArg::TCSANOW, &quiet)?;
+    let _guard = write_prompt_with_echo_off(&mut tty, prompt_text)?;
     let mut bytes = Vec::new();
+    let mut invalid = false;
     let mut read_line = || -> io::Result<bool> {
         loop {
             if cancel.is_cancelled() {
@@ -469,12 +489,16 @@ fn prompt_tty_confirmation(
                 if *byte == b'\n' {
                     return Ok(true);
                 }
-                if *byte != b'\r' {
-                    bytes.push(*byte);
+                if *byte == b'\r' || invalid {
+                    continue;
                 }
-                if bytes.len() > 64 {
-                    return Ok(true);
+                if bytes.len() >= 64 {
+                    invalid = true;
+                    bytes.fill(0);
+                    bytes.clear();
+                    continue;
                 }
+                bytes.push(*byte);
             }
         }
     };
@@ -486,7 +510,7 @@ fn prompt_tty_confirmation(
     if !completed {
         return Ok(None);
     }
-    let accepted = parse_confirmation_answer(&String::from_utf8_lossy(&bytes));
+    let accepted = !invalid && parse_confirmation_answer(&String::from_utf8_lossy(&bytes));
     bytes.fill(0);
     Ok(Some(accepted))
 }
@@ -626,8 +650,6 @@ pub fn prompt_passphrase_blocking(
     if !tty.is_terminal() {
         return Ok(None);
     }
-    tty.write_all(prompt.as_bytes())?;
-    tty.flush()?;
     let original = match tcgetattr(tty.as_fd()) {
         Ok(termios) => termios,
         Err(_) => {
@@ -649,6 +671,8 @@ pub fn prompt_passphrase_blocking(
     let mut quiet = original;
     quiet.local_flags.remove(LocalFlags::ECHO);
     tcsetattr(tty.as_fd(), SetArg::TCSANOW, &quiet)?;
+    tty.write_all(prompt.as_bytes())?;
+    tty.flush()?;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 1];
     let mut overlong = false;
@@ -744,6 +768,8 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    use nix::sys::termios::{LocalFlags, Termios, tcgetattr};
 
     struct RestoreFlag(Arc<AtomicBool>);
 
@@ -872,5 +898,82 @@ mod tests {
             !status.success(),
             "child should have been killed: {status:?}"
         );
+    }
+
+    struct PromptWriteProbe {
+        inner: std::fs::File,
+        probe: std::fs::File,
+        echo_disabled_during_write: bool,
+        echo_disabled_during_flush: bool,
+        fail_write: bool,
+    }
+
+    impl Write for PromptWriteProbe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let termios = tcgetattr(self.probe.as_fd()).map_err(io::Error::from)?;
+            assert!(
+                !termios.local_flags.contains(LocalFlags::ECHO),
+                "prompt write ran while terminal echo was enabled"
+            );
+            self.echo_disabled_during_write = true;
+            if self.fail_write {
+                return Err(io::Error::other("injected prompt write failure"));
+            }
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let termios = tcgetattr(self.probe.as_fd()).map_err(io::Error::from)?;
+            assert!(
+                !termios.local_flags.contains(LocalFlags::ECHO),
+                "prompt flush ran while terminal echo was enabled"
+            );
+            self.echo_disabled_during_flush = true;
+            self.inner.flush()
+        }
+    }
+
+    impl AsFd for PromptWriteProbe {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.inner.as_fd()
+        }
+    }
+
+    fn prompt_write_probe(fail_write: bool) -> (std::fs::File, PromptWriteProbe, Termios) {
+        let pty = nix::pty::openpty(None, None).expect("open pty");
+        let master = std::fs::File::from(pty.master);
+        let inner = std::fs::File::from(pty.slave);
+        let probe = inner.try_clone().expect("clone pty slave probe");
+        let original = tcgetattr(probe.as_fd()).expect("original termios");
+        let writer = PromptWriteProbe {
+            inner,
+            probe: probe.try_clone().expect("clone pty slave for writes"),
+            echo_disabled_during_write: false,
+            echo_disabled_during_flush: false,
+            fail_write,
+        };
+        (master, writer, original)
+    }
+
+    #[test]
+    fn confirmation_prompt_write_and_flush_run_after_echo_disabled() {
+        let (_master, mut writer, original) = prompt_write_probe(false);
+        let guard = write_prompt_with_echo_off(&mut writer, "Confirm? [y/N] ").expect("prompt");
+        assert!(writer.echo_disabled_during_write);
+        assert!(writer.echo_disabled_during_flush);
+        let during = tcgetattr(writer.probe.as_fd()).expect("termios during prompt");
+        assert!(!during.local_flags.contains(LocalFlags::ECHO));
+        drop(guard);
+        let restored = tcgetattr(writer.probe.as_fd()).expect("termios restored");
+        assert_eq!(restored.local_flags, original.local_flags);
+    }
+
+    #[test]
+    fn confirmation_prompt_write_failure_restores_echo() {
+        let (_master, mut writer, original) = prompt_write_probe(true);
+        assert!(write_prompt_with_echo_off(&mut writer, "Confirm? [y/N] ").is_err());
+        let restored = tcgetattr(writer.probe.as_fd()).expect("termios restored");
+        assert!(restored.local_flags.contains(LocalFlags::ECHO));
+        assert_eq!(restored.local_flags, original.local_flags);
     }
 }

@@ -754,6 +754,55 @@ fn verify_cli_pty_interactive_prompt_confirm_false_submits_mismatch() {
 }
 
 #[test]
+fn verify_cli_pty_overlong_confirmation_declines_truncated_prefix() {
+    for input in [
+        format!("y{}n\n", " ".repeat(64)),
+        format!("yes{}n\n", " ".repeat(62)),
+    ] {
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let (socket, state, server) =
+            spawn_fake_verify_server_with_mode(&rt, &env, "default", VerifyMode::InteractivePrompt);
+        let mut session = PtySession::spawn(
+            &env,
+            &["--json", "verify", "--device", "ELEMENT_DEVICE"],
+            &[],
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                session.output_text().contains("Matches the other device?")
+            }),
+            "SAS prompt was not rendered on the controlling terminal: {}",
+            session.output_text()
+        );
+        session.write_input(&input);
+        let result = session.finish(Duration::from_secs(5));
+        assert_eq!(
+            result.status,
+            Some(10),
+            "overlong confirmation of {} bytes was not declined: {}",
+            input.len(),
+            result.output
+        );
+        assert!(
+            result.echo_enabled_after,
+            "terminal echo was not restored after overlong confirmation"
+        );
+        assert!(
+            result.output.contains("VERIFICATION_MISMATCH"),
+            "missing mismatch error: {}",
+            result.output
+        );
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.responds, 1);
+        assert_eq!(guard.confirmations, vec![false]);
+        drop(guard);
+        server.abort();
+        let _ = std::fs::remove_file(socket);
+    }
+}
+
+#[test]
 fn verify_cli_pty_signal_during_pending_sas_prompt_exits_130_and_restores_echo() {
     let env = TestEnv::new();
     let rt = build_rt();

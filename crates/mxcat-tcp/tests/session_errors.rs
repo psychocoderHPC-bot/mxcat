@@ -1105,3 +1105,136 @@ async fn connector_rechecks_authorization_after_open_ok() {
     assert_eq!(connector.active_streams(), 0);
     assert_eq!(connector.tracked_tasks(), 0);
 }
+
+struct GatedCloseTransport {
+    inner: Arc<MemoryTransport>,
+    close_entered: Notify,
+    close_release: Notify,
+}
+
+impl GatedCloseTransport {
+    fn new(inner: Arc<MemoryTransport>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            close_entered: Notify::new(),
+            close_release: Notify::new(),
+        })
+    }
+
+    fn release(&self) {
+        self.close_release.notify_one();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+}
+
+impl StreamTransport for GatedCloseTransport {
+    fn open_stream<'a>(&'a self, id: u64) -> BoxFuture<'a, Result<StreamChannel, TransportError>> {
+        Box::pin(async move { self.inner.open_stream(id).await })
+    }
+
+    fn accept_stream<'a>(&'a self) -> BoxFuture<'a, Result<Option<StreamChannel>, TransportError>> {
+        Box::pin(async move { self.inner.accept_stream().await })
+    }
+
+    fn close<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.close_entered.notify_one();
+            self.close_release.notified().await;
+            self.inner.close().await;
+        })
+    }
+}
+
+async fn gated_connector(seed: u8, port: u16) -> (Arc<GatedCloseTransport>, ConnectorSession) {
+    let (connector_transport, _peer_transport) = MemoryTransport::pair();
+    let gated = GatedCloseTransport::new(Arc::new(connector_transport));
+    let (connector_auth, _, generation) = authorized_session(seed, 1);
+    let lookup = Arc::new(TestLookup::loopback());
+    let local_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind connector listener");
+    let connector = ConnectorSession::new(
+        Arc::clone(&gated) as Arc<dyn StreamTransport>,
+        ConnectorListener::from_tokio(local_listener, loopback_bind(port)),
+        connector_auth,
+        generation,
+        ConnectorOptions::new(fast_config())
+            .with_interface_lookup(Arc::clone(&lookup) as Arc<dyn InterfaceLookup>),
+    )
+    .expect("connector session");
+    (gated, connector)
+}
+
+#[tokio::test]
+async fn connector_concurrent_shutdown_waits_for_gated_transport_close() {
+    let (gate, connector) = gated_connector(64, 42020).await;
+    let connector = Arc::new(connector);
+    let first = tokio::spawn({
+        let connector = Arc::clone(&connector);
+        async move { connector.shutdown().await }
+    });
+    let second = tokio::spawn({
+        let connector = Arc::clone(&connector);
+        async move { connector.shutdown().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.close_entered.notified())
+        .await
+        .expect("accept loop never reached transport close");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!first.is_finished(), "first shutdown returned before close");
+    assert!(
+        !second.is_finished(),
+        "concurrent shutdown returned before close"
+    );
+
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .expect("first shutdown timed out")
+        .expect("first shutdown task panicked");
+    tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .expect("second shutdown timed out")
+        .expect("second shutdown task panicked");
+    assert!(gate.is_closed(), "transport close did not complete");
+    assert_eq!(connector.active_streams(), 0);
+    assert_eq!(connector.tracked_tasks(), 0);
+}
+
+#[tokio::test]
+async fn connector_cancelled_shutdown_does_not_detach_cleanup() {
+    let (gate, connector) = gated_connector(65, 42021).await;
+    let connector = Arc::new(connector);
+    let first = tokio::spawn({
+        let connector = Arc::clone(&connector);
+        async move { connector.shutdown().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.close_entered.notified())
+        .await
+        .expect("accept loop never reached transport close");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!first.is_finished(), "first shutdown returned before close");
+    first.abort();
+    let _ = first.await;
+
+    let second = tokio::spawn({
+        let connector = Arc::clone(&connector);
+        async move { connector.shutdown().await }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !second.is_finished(),
+        "shutdown after a cancelled shutdown returned before cleanup"
+    );
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .expect("second shutdown timed out")
+        .expect("second shutdown task panicked");
+    assert!(gate.is_closed(), "transport close did not complete");
+    assert_eq!(connector.active_streams(), 0);
+    assert_eq!(connector.tracked_tasks(), 0);
+}
