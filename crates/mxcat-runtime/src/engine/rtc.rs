@@ -297,7 +297,7 @@ impl RtcStreamTransport {
 
     fn bridge_channel(
         &self,
-        channel: Arc<dyn RtcChannel>,
+        channel: &Arc<dyn RtcChannel>,
         id: u64,
     ) -> Result<StreamChannel, TransportError> {
         let _tasks_guard = self
@@ -321,7 +321,7 @@ impl RtcStreamTransport {
         let stats_in = Arc::clone(&self.stats);
 
         {
-            let channel = Arc::clone(&channel);
+            let channel = Arc::clone(channel);
             let closed = closed.clone();
             self.tasks.spawn(async move {
                 loop {
@@ -361,7 +361,7 @@ impl RtcStreamTransport {
         }
 
         {
-            let channel = Arc::clone(&channel);
+            let channel = Arc::clone(channel);
             let closed = closed.clone();
             self.tasks.spawn(async move {
                 loop {
@@ -415,32 +415,47 @@ impl StreamTransport for RtcStreamTransport {
                 .create_stream_channel(id)
                 .await
                 .map_err(map_transport_error)?;
-            self.bridge_channel(channel, id)
+            self.bridge_channel(&channel, id)
         })
     }
 
     fn accept_stream<'a>(&'a self) -> BoxFuture<'a, Result<Option<StreamChannel>, TransportError>> {
         Box::pin(async move {
-            if self.closed.is_cancelled() {
-                return Ok(None);
-            }
-            let Some(channel) = self
-                .peer
-                .next_stream_channel()
-                .await
-                .map_err(map_transport_error)?
-            else {
-                return Ok(None);
-            };
-            let id = parse_stream_label(channel.label()).ok_or_else(|| {
-                TransportError::InvalidLabel {
-                    label: channel.label().to_owned(),
+            loop {
+                if self.closed.is_cancelled() {
+                    return Ok(None);
                 }
-            })?;
-            match self.bridge_channel(channel, id) {
-                Ok(channel) => Ok(Some(channel)),
-                Err(TransportError::Closed) => Ok(None),
-                Err(error) => Err(error),
+                let channel = match self.peer.next_stream_channel().await {
+                    Ok(Some(channel)) => channel,
+                    Ok(None) => return Ok(None),
+                    // The RTC adapter reports per-channel open failures (for
+                    // example a channel closed before `wait_open` completed)
+                    // as negotiation errors. Skip the failed channel and keep
+                    // accepting instead of tearing down the session transport.
+                    Err(EngineError::Negotiation(_)) => continue,
+                    Err(error) => {
+                        let mapped = map_transport_error(error);
+                        return if mapped == TransportError::Closed {
+                            Ok(None)
+                        } else {
+                            Err(mapped)
+                        };
+                    }
+                };
+                let Some(id) = parse_stream_label(channel.label()) else {
+                    tracing::warn!("closing stream channel with malformed or unsupported label");
+                    let _ = channel.close().await;
+                    continue;
+                };
+                match self.bridge_channel(&channel, id) {
+                    Ok(channel) => return Ok(Some(channel)),
+                    Err(TransportError::Closed) => return Ok(None),
+                    Err(TransportError::InvalidLabel { .. }) => {
+                        let _ = channel.close().await;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         })
     }
@@ -740,18 +755,24 @@ mod webrtc_impl {
 
         fn next_stream_channel<'a>(&'a self) -> RtcFuture<'a, Option<Arc<dyn RtcChannel>>> {
             Box::pin(async move {
-                match self.session.next_stream_channel().await {
-                    Ok(channel) => {
-                        channel
-                            .wait_open()
-                            .await
-                            .map_err(|err| EngineError::Negotiation(err.to_string()))?;
-                        Ok(Some(
-                            Arc::new(WebrtcChannel { channel }) as Arc<dyn RtcChannel>
-                        ))
+                loop {
+                    match self.session.next_stream_channel().await {
+                        Ok(channel) => match channel.wait_open().await {
+                            Ok(()) => {
+                                return Ok(Some(
+                                    Arc::new(WebrtcChannel { channel }) as Arc<dyn RtcChannel>
+                                ));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "closing stream channel that failed before opening: {err}"
+                                );
+                                let _ = channel.close().await;
+                            }
+                        },
+                        Err(RtcError::Closed) => return Ok(None),
+                        Err(err) => return Err(map_rtc_error(err)),
                     }
-                    Err(RtcError::Closed) => Ok(None),
-                    Err(err) => Err(map_rtc_error(err)),
                 }
             })
         }
@@ -863,7 +884,8 @@ mod webrtc_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
     use std::time::Duration;
 
     struct TestClock {
@@ -1214,5 +1236,182 @@ mod tests {
             payload_len,
             "peer must not count undelivered rejected frame"
         );
+    }
+
+    struct ScriptedChannel {
+        label: String,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl ScriptedChannel {
+        fn pair(label: String) -> (Arc<dyn RtcChannel>, Arc<AtomicBool>) {
+            let closed = Arc::new(AtomicBool::new(false));
+            (
+                Arc::new(Self {
+                    label,
+                    closed: Arc::clone(&closed),
+                }) as Arc<dyn RtcChannel>,
+                closed,
+            )
+        }
+    }
+
+    impl RtcChannel for ScriptedChannel {
+        fn label(&self) -> &str {
+            &self.label
+        }
+
+        fn send<'a>(&'a self, _data: Vec<u8>) -> RtcFuture<'a, ()> {
+            Box::pin(async { std::future::pending::<Result<(), EngineError>>().await })
+        }
+
+        fn recv<'a>(&'a self) -> RtcFuture<'a, Option<Vec<u8>>> {
+            Box::pin(async { std::future::pending::<Result<Option<Vec<u8>>, EngineError>>().await })
+        }
+
+        fn close<'a>(&'a self) -> RtcFuture<'a, ()> {
+            let closed = Arc::clone(&self.closed);
+            Box::pin(async move {
+                closed.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    enum ScriptedResponse {
+        Channel(Arc<dyn RtcChannel>),
+        Error(EngineError),
+    }
+
+    struct ScriptedListenerPeer {
+        responses: Mutex<VecDeque<ScriptedResponse>>,
+    }
+
+    impl ScriptedListenerPeer {
+        fn new(responses: impl IntoIterator<Item = ScriptedResponse>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into_iter().collect()),
+            }
+        }
+    }
+
+    impl RtcPeer for ScriptedListenerPeer {
+        fn create_offer<'a>(&'a self) -> RtcFuture<'a, mxcat_rtc::LocalDescriptionSignal> {
+            Box::pin(async { Err(EngineError::Backend("unused in test".into())) })
+        }
+
+        fn accept_remote_description<'a>(
+            &'a self,
+            _remote: &'a mxcat_rtc::RemoteDescription,
+            _expected_fingerprint: &'a mxcat_rtc::DtlsFingerprint,
+        ) -> RtcFuture<'a, Option<mxcat_rtc::LocalDescriptionSignal>> {
+            Box::pin(async { Err(EngineError::Backend("unused in test".into())) })
+        }
+
+        fn add_remote_candidate<'a>(
+            &'a self,
+            _candidate: &'a mxcat_rtc::RemoteCandidate,
+        ) -> RtcFuture<'a, mxcat_rtc::CandidateOutcome> {
+            Box::pin(async { Err(EngineError::Backend("unused in test".into())) })
+        }
+
+        fn next_signaling_event<'a>(&'a self) -> RtcFuture<'a, mxcat_rtc::SignalingEvent> {
+            Box::pin(async { Err(EngineError::Backend("unused in test".into())) })
+        }
+
+        fn control_channel<'a>(&'a self) -> RtcFuture<'a, Arc<dyn RtcChannel>> {
+            Box::pin(async { Err(EngineError::Backend("unused in test".into())) })
+        }
+
+        fn wait_connected<'a>(&'a self) -> RtcFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn fingerprint_verified(&self) -> bool {
+            false
+        }
+
+        fn admit_streams<'a>(&'a self) -> RtcFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn create_stream_channel<'a>(&'a self, _id: u64) -> RtcFuture<'a, Arc<dyn RtcChannel>> {
+            Box::pin(async { Err(EngineError::Backend("unused in test".into())) })
+        }
+
+        fn next_stream_channel<'a>(&'a self) -> RtcFuture<'a, Option<Arc<dyn RtcChannel>>> {
+            Box::pin(async move {
+                let next = self
+                    .responses
+                    .lock()
+                    .expect("scripted peer mutex")
+                    .pop_front();
+                match next {
+                    Some(ScriptedResponse::Channel(channel)) => Ok(Some(channel)),
+                    Some(ScriptedResponse::Error(error)) => Err(error),
+                    None => Ok(None),
+                }
+            })
+        }
+
+        fn path_kind<'a>(&'a self) -> RtcFuture<'a, String> {
+            Box::pin(async { Ok("direct".to_owned()) })
+        }
+
+        fn close<'a>(&'a self) -> RtcFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn rtc_accept_skips_invalid_and_oversized_labels_until_valid_stream() {
+        let (malformed, malformed_closed) = ScriptedChannel::pair("mxcat.v1.tcp.01".to_owned());
+        let (oversized, oversized_closed) = ScriptedChannel::pair(stream_label(4097));
+        let (valid, _valid_closed) = ScriptedChannel::pair(stream_label(1));
+        let peer = Arc::new(ScriptedListenerPeer::new([
+            ScriptedResponse::Channel(malformed),
+            ScriptedResponse::Channel(oversized),
+            ScriptedResponse::Channel(valid),
+        ]));
+        let transport = RtcStreamTransport::new(peer, Arc::new(StreamByteStats::default()));
+
+        let accepted = tokio::time::timeout(Duration::from_secs(2), transport.accept_stream())
+            .await
+            .expect("accept timeout")
+            .expect("accept error")
+            .expect("valid stream");
+        assert_eq!(accepted.id(), 1);
+        assert_eq!(accepted.label(), "mxcat.v1.tcp.1");
+        assert!(malformed_closed.load(Ordering::SeqCst));
+        assert!(oversized_closed.load(Ordering::SeqCst));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), transport.accept_stream())
+                .await
+                .expect("end timeout")
+                .expect("end error")
+                .is_none()
+        );
+        transport.close().await;
+    }
+
+    #[tokio::test]
+    async fn rtc_accept_skips_early_closed_channel_until_valid_stream() {
+        let (valid, _valid_closed) = ScriptedChannel::pair(stream_label(2));
+        let peer = Arc::new(ScriptedListenerPeer::new([
+            ScriptedResponse::Error(EngineError::Negotiation(
+                "stream channel closed before open".into(),
+            )),
+            ScriptedResponse::Channel(valid),
+        ]));
+        let transport = RtcStreamTransport::new(peer, Arc::new(StreamByteStats::default()));
+
+        let accepted = tokio::time::timeout(Duration::from_secs(2), transport.accept_stream())
+            .await
+            .expect("accept timeout")
+            .expect("accept error")
+            .expect("valid stream");
+        assert_eq!(accepted.id(), 2);
+        assert_eq!(accepted.label(), "mxcat.v1.tcp.2");
+        transport.close().await;
     }
 }
