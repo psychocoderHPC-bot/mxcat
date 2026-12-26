@@ -99,6 +99,47 @@ fn redaction_removes_secrets_sdp_private_addresses_and_long_tokens() {
 }
 
 #[test]
+fn redaction_covers_uri_subdelimiters_and_escaped_quoted_secrets() {
+    // RFC 3986 sub-delimiters in userinfo must not end authority scanning
+    // before the '@'.
+    for (line, secret) in [
+        ("https://user:pa;ss@host.example/path", "pa;ss"),
+        ("turn:user:pa,ss@host.example:3478", "pa,ss"),
+        ("https://user:pa'ss@host.example", "pa'ss"),
+        ("turn:user:pa)ss@host.example", "pa)ss"),
+    ] {
+        let redacted = redact_log_line(line);
+        assert!(!redacted.contains(secret), "{line} leaked: {redacted}");
+        assert!(!redacted.contains("user"), "{line} leaked: {redacted}");
+        assert!(redacted.contains("<redacted>@host.example"), "{redacted}");
+    }
+
+    // Escaped quotes and backslashes inside JSON quoted values must not end
+    // redaction early.
+    let escaped = redact_log_line(r#"{"password":"abc\"def","ok":true}"#);
+    assert!(!escaped.contains("abc"), "{escaped}");
+    assert!(!escaped.contains("def"), "{escaped}");
+    assert!(escaped.contains("\"<redacted>\""), "{escaped}");
+    assert!(escaped.contains("\"ok\":true"), "{escaped}");
+
+    let trailing_backslash = redact_log_line(r#"{"password":"abc\\","tail":"visible"}"#);
+    assert!(!trailing_backslash.contains("abc"), "{trailing_backslash}");
+    assert!(
+        trailing_backslash.contains("\"<redacted>\""),
+        "{trailing_backslash}"
+    );
+    assert!(
+        trailing_backslash.contains("\"tail\":\"visible\""),
+        "{trailing_backslash}"
+    );
+
+    let mixed = redact_log_line(r#"{"secret":"pre\\\"MARK\\post","tail":1}"#);
+    assert!(!mixed.contains("pre\\"), "{mixed}");
+    assert!(!mixed.contains("MARK"), "{mixed}");
+    assert!(mixed.contains("\"tail\":1"), "{mixed}");
+}
+
+#[test]
 fn logging_dispatch_redacts_log_file_and_filters_level() {
     let env = TestEnv::new();
     let paths = env.paths("default");

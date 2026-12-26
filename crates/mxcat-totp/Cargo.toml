@@ -30,6 +30,9 @@ thiserror.workspace = true
 totp-rs.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.31.4", features = ["fs", "user"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { workspace = true, optional = true }
 

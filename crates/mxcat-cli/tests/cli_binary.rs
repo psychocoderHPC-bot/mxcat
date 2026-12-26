@@ -229,6 +229,90 @@ fn help_version_and_completions_are_offline() {
 }
 
 #[test]
+fn completions_ignore_forbidden_env_invalid_config_and_unsafe_log_file() {
+    let env = TestEnv::new();
+    let invalid_config = env.config_home.join("mxcat").join("config.toml");
+    fs::create_dir_all(invalid_config.parent().expect("config parent")).expect("config dir");
+    fs::write(&invalid_config, "not valid = [").expect("write invalid config");
+    let unsafe_log = env.base.join("unsafe.log");
+    fs::write(&unsafe_log, b"").expect("write unsafe log");
+    set_mode(&unsafe_log, 0o644);
+    let unsafe_log_arg = unsafe_log.to_str().expect("utf8 log path").to_owned();
+    let invalid_config_arg = invalid_config
+        .to_str()
+        .expect("utf8 config path")
+        .to_owned();
+
+    for shell in ["bash", "zsh", "fish"] {
+        let out = env.run_with_env(
+            &[
+                "--profile",
+                "completions-test",
+                "--log-file",
+                &unsafe_log_arg,
+                "completions",
+                "--shell",
+                shell,
+            ],
+            &[
+                ("MXCAT_ACCESS_TOKEN", "SECRETVALUE123"),
+                ("MXCAT_CONFIG", &invalid_config_arg),
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "shell {shell}: {}",
+            output_text(&out).1
+        );
+        let (stdout, stderr) = output_text(&out);
+        assert!(stderr.is_empty(), "shell {shell} stderr: {stderr}");
+        assert!(stdout.contains("mxcat"), "shell {shell} stdout: {stdout}");
+        assert!(!stdout.contains("SECRETVALUE123"));
+    }
+    assert_eq!(
+        fs::read(&unsafe_log).expect("read unsafe log"),
+        b"",
+        "completions must not initialize or write the log file"
+    );
+    assert!(!env.runtime_dir.join("mxcat").exists());
+
+    // Invalid default config alone must not affect offline completion output.
+    let default_config = env.run(&["completions", "--shell", "bash"]);
+    assert_eq!(
+        default_config.status.code(),
+        Some(0),
+        "stderr: {}",
+        output_text(&default_config).1
+    );
+    let (stdout, stderr) = output_text(&default_config);
+    assert!(stderr.is_empty(), "stderr: {stderr}");
+    assert!(stdout.contains("complete") || stdout.contains("_mxcat"));
+
+    // Unsafe log file alone must not create logging side effects either.
+    fs::remove_file(&invalid_config).expect("remove invalid config");
+    let log_only = env.run(&[
+        "--profile",
+        "completions-test",
+        "--log-file",
+        &unsafe_log_arg,
+        "completions",
+        "--shell",
+        "fish",
+    ]);
+    assert_eq!(
+        log_only.status.code(),
+        Some(0),
+        "stderr: {}",
+        output_text(&log_only).1
+    );
+    let (stdout, stderr) = output_text(&log_only);
+    assert!(stderr.is_empty(), "stderr: {stderr}");
+    assert!(stdout.contains("complete -c mxcat"));
+    assert_eq!(fs::read(&unsafe_log).expect("read unsafe log"), b"");
+}
+
+#[test]
 fn invalid_input_and_old_two_positional_exit_2() {
     let env = TestEnv::new();
 

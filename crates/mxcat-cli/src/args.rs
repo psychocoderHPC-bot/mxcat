@@ -469,8 +469,8 @@ pub struct ConnectArgs {
     #[arg(long = "startup-timeout", value_name = "DURATION")]
     pub startup_timeout: Option<String>,
 
-    /// Require TOTP verification. Bare `--2fa` uses the service name; an
-    /// explicit factor requires the equals form such as `--2fa=work`.
+    /// Require TOTP verification. Only bare `--2fa` is accepted; the
+    /// authenticated listener policy selects the TOTP factor.
     #[arg(
         long = "2fa",
         value_name = "NAME",

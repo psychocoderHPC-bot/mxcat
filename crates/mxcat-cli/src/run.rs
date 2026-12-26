@@ -85,6 +85,24 @@ where
         }
     };
 
+    if let Action::Completions { shell } = &invocation.action {
+        let mut stdout = io::stdout().lock();
+        let result =
+            crate::output::write_completion(&mut stdout, *shell).and_then(|()| stdout.flush());
+        match result {
+            Ok(()) => return EXIT_SUCCESS,
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return EXIT_SUCCESS,
+            Err(error) => {
+                let output = Output::detect(raw_json, raw_no_color);
+                let event = ErrorEvent::new(
+                    "OUTPUT_FAILURE",
+                    format!("failed to write completion script: {}", error.kind()),
+                );
+                return write_stderr_error(&output, &event);
+            }
+        }
+    }
+
     if invocation.signaling.is_local() && !cfg!(feature = "local-signaling") {
         let output = Output::detect(
             invocation.log.json,
@@ -132,22 +150,6 @@ where
     let signaling = resolved.invocation.signaling.clone();
     let action = resolved.effective_action();
     let settings = resolved.settings;
-    if let Action::Completions { shell } = &action {
-        let mut stdout = io::stdout().lock();
-        let result =
-            crate::output::write_completion(&mut stdout, *shell).and_then(|()| stdout.flush());
-        match result {
-            Ok(()) => return EXIT_SUCCESS,
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return EXIT_SUCCESS,
-            Err(error) => {
-                let event = ErrorEvent::new(
-                    "OUTPUT_FAILURE",
-                    format!("failed to write completion script: {}", error.kind()),
-                );
-                return write_stderr_error(&output, &event);
-            }
-        }
-    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1587,20 +1589,35 @@ fn emit_privacy_warning(output: &Output) -> Result<(), StdoutError> {
 
 const LOGIN_CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
 
-async fn login_cancel_bounded(client: &mut IpcClient, login_id: &str) -> bool {
-    matches!(
-        tokio::time::timeout(
-            LOGIN_CANCEL_TIMEOUT,
-            client.call(IpcRequest::LoginCancel {
-                login_id: login_id.to_owned(),
-            }),
-        )
-        .await,
-        Ok(Ok(IpcResult::LoginCancelled { .. }))
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginCancelStatus {
+    Cancelled,
+    NotPending,
+    Unacknowledged,
 }
 
-async fn login_cancel_bounded_fresh(paths: &ProfilePaths, login_id: &str) -> bool {
+fn classify_login_cancel_result(
+    result: Result<Result<IpcResult, mxcat_runtime::IpcError>, tokio::time::error::Elapsed>,
+) -> LoginCancelStatus {
+    match result {
+        Ok(Ok(IpcResult::LoginCancelled { .. })) => LoginCancelStatus::Cancelled,
+        Ok(Ok(IpcResult::LoginNotPending { .. })) => LoginCancelStatus::NotPending,
+        Ok(Ok(_)) | Ok(Err(_)) | Err(_) => LoginCancelStatus::Unacknowledged,
+    }
+}
+
+async fn login_cancel_bounded(client: &mut IpcClient, login_id: &str) -> LoginCancelStatus {
+    let result = tokio::time::timeout(
+        LOGIN_CANCEL_TIMEOUT,
+        client.call(IpcRequest::LoginCancel {
+            login_id: login_id.to_owned(),
+        }),
+    )
+    .await;
+    classify_login_cancel_result(result)
+}
+
+async fn login_cancel_bounded_fresh(paths: &ProfilePaths, login_id: &str) -> LoginCancelStatus {
     let result = tokio::time::timeout(LOGIN_CANCEL_TIMEOUT, async {
         let mut cancel_client = IpcClient::connect(&paths.socket_path).await?;
         cancel_client
@@ -1610,14 +1627,18 @@ async fn login_cancel_bounded_fresh(paths: &ProfilePaths, login_id: &str) -> boo
             .await
     })
     .await;
-    matches!(result, Ok(Ok(IpcResult::LoginCancelled { .. })))
+    classify_login_cancel_result(result)
 }
 
-fn login_interrupted_status(output: &Output, acknowledged: bool) -> i32 {
-    let message = if acknowledged {
-        "login cancelled; no session was stored"
-    } else {
-        "login interrupted; login cancellation was not acknowledged"
+fn login_interrupted_status(output: &Output, status: LoginCancelStatus) -> i32 {
+    let message = match status {
+        LoginCancelStatus::Cancelled => "login cancelled; no session was stored",
+        LoginCancelStatus::NotPending => {
+            "login interrupted; no pending login flow was cancelled (the login may have completed)"
+        }
+        LoginCancelStatus::Unacknowledged => {
+            "login interrupted; login cancellation was not acknowledged"
+        }
     };
     let event = ErrorEvent::new("INTERRUPTED", message);
     write_stderr_error(output, &event)

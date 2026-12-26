@@ -917,15 +917,16 @@ impl JobRegistry {
             }
         };
         let cancel = CancellationToken::new();
-        let (service_port, peer) = match spec {
+        let (local_port, service_port, peer) = match spec {
             LocalJobSpec::Listen(request) => (
+                None,
                 request
                     .target
                     .rsplit_once(':')
                     .and_then(|(_, port)| port.parse::<u16>().ok()),
                 None,
             ),
-            LocalJobSpec::Connect(request) => (request.port, None),
+            LocalJobSpec::Connect(request) => (request.port, None, None),
         };
         self.jobs.insert(
             job_id.clone(),
@@ -938,7 +939,7 @@ impl JobRegistry {
                 cancel: cancel.clone(),
                 subscribers,
                 state: "registered".to_owned(),
-                local_port: None,
+                local_port,
                 service_port,
                 peer,
                 path: None,
@@ -2685,7 +2686,7 @@ pub fn default_store_for(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_signaling::{LocalListenRequest, LocalSignalingSpecWire};
+    use crate::local_signaling::{LocalConnectRequest, LocalListenRequest, LocalSignalingSpecWire};
 
     fn minimal_local_listen(name: &str) -> LocalListenRequest {
         LocalListenRequest {
@@ -2705,6 +2706,66 @@ mod tests {
             signaling: LocalSignalingSpecWire::Matrix,
             authorization_method: None,
         }
+    }
+
+    fn minimal_local_connect(name: &str, port: Option<u16>) -> LocalConnectRequest {
+        LocalConnectRequest {
+            name: name.to_owned(),
+            bind: None,
+            interface: None,
+            port,
+            allow_from: Vec::new(),
+            device: None,
+            wait_ms: 0,
+            discovery_timeout_ms: 1_000,
+            ice: crate::ipc::IcePolicyWire {
+                no_stun: true,
+                turn: crate::ipc::TurnModeWire::Off,
+                relay_only: false,
+                ..crate::ipc::IcePolicyWire::default()
+            },
+            signaling: LocalSignalingSpecWire::Matrix,
+            authorization_method: None,
+        }
+    }
+
+    #[test]
+    fn local_connect_port_selector_sets_local_port_not_service_port() {
+        let mut registry = JobRegistry::new();
+        let connect_spec = LocalJobSpec::Connect(minimal_local_connect("connect", Some(28080)));
+        let (connect_id, _connect_cancel) = registry
+            .insert_local_job(
+                &connect_spec,
+                JobNamespace::Direct,
+                7,
+                BTreeMap::new(),
+                LocalJobStatus::new(mxcat_core::SignalingMode::Direct),
+            )
+            .expect("insert local connect");
+        let connect = registry
+            .status(Some(&connect_id), 7)
+            .expect("connect status")
+            .remove(0);
+        assert_eq!(connect.local_port, Some(28080));
+        assert_eq!(connect.service_port, None);
+        assert_eq!(connect.peer, None);
+
+        let listen_spec = LocalJobSpec::Listen(minimal_local_listen("listen"));
+        let (listen_id, _listen_cancel) = registry
+            .insert_local_job(
+                &listen_spec,
+                JobNamespace::Direct,
+                7,
+                BTreeMap::new(),
+                LocalJobStatus::new(mxcat_core::SignalingMode::Direct),
+            )
+            .expect("insert local listen");
+        let listen = registry
+            .status(Some(&listen_id), 7)
+            .expect("listen status")
+            .remove(0);
+        assert_eq!(listen.local_port, None);
+        assert_eq!(listen.service_port, Some(18080));
     }
 
     struct EmptyTestStore;

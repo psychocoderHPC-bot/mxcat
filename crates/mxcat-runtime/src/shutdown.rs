@@ -391,11 +391,11 @@ fn redact_uri_userinfo_line(line: &str) -> String {
             let mut authority_end = authority_start;
             while authority_end < bytes.len() {
                 let byte = bytes[authority_end];
+                // RFC 3986 sub-delimiters (including , ; ' ( )) are valid in
+                // userinfo and host, so only structural line delimiters end
+                // the authority scan before the last '@'.
                 if byte.is_ascii_whitespace()
-                    || matches!(
-                        byte,
-                        b'/' | b'?' | b'#' | b',' | b';' | b'"' | b'\'' | b'}' | b']' | b')' | b'>'
-                    )
+                    || matches!(byte, b'/' | b'?' | b'#' | b'"' | b'}' | b']' | b'>')
                 {
                     break;
                 }
@@ -499,18 +499,25 @@ fn redact_key(line: &str, key: &str) -> String {
                     .get(probe)
                     .copied()
                     .filter(|b| *b == b'"' || *b == b'\'');
-                if quote.is_some() {
+                if let Some(q) = quote {
+                    out.push(q);
                     probe += 1;
                 }
                 let mut end = probe;
                 while end < bytes.len() {
                     let b = bytes[end];
-                    if quote.is_some_and(|q| b == q) {
-                        break;
-                    }
-                    if quote.is_none()
-                        && (b.is_ascii_whitespace()
-                            || matches!(b, b',' | b'}' | b']' | b'&' | b';'))
+                    if let Some(q) = quote {
+                        if b == b'\\' {
+                            // Skip the escaped byte so \" and \\ do not end
+                            // the quoted value early.
+                            end = (end + 2).min(bytes.len());
+                            continue;
+                        }
+                        if b == q {
+                            break;
+                        }
+                    } else if b.is_ascii_whitespace()
+                        || matches!(b, b',' | b'}' | b']' | b'&' | b';')
                     {
                         break;
                     }

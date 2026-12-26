@@ -2074,6 +2074,9 @@ impl EngineHandler for RuntimeEngine {
 
     fn stop_job<'a>(&'a self, job_id: &'a str) -> EngineFuture<'a, ()> {
         Box::pin(async move {
+            // Serialize Stop with start/bind resolution so StopJobWait cannot
+            // overtake a StartJob still waiting on the lifecycle lock.
+            let _lifecycle = self.inner.lifecycle_lock.lock().await;
             let tx = self.inner.actor_tx.lock().expect("actor tx mutex").clone();
             let Some(tx) = tx else {
                 return;

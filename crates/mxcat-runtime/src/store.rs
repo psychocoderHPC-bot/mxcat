@@ -1519,6 +1519,11 @@ impl DeviceTrustState {
 
     /// Insert or replace a device record in deterministic order. Returns true
     /// when any persisted field changed. Validation runs before persistence.
+    ///
+    /// Inserting a new device at [`MAX_DEVICE_TRUST_RECORDS`] is rejected and
+    /// leaves the state unchanged, so the persisted retention bound can never
+    /// fail validation and poison approval state. Updating an existing device
+    /// is always allowed.
     pub fn upsert(&mut self, record: DeviceTrustRecord) -> bool {
         match self
             .devices
@@ -1532,6 +1537,7 @@ impl DeviceTrustState {
                     true
                 }
             }
+            Err(_) if self.devices.len() >= MAX_DEVICE_TRUST_RECORDS => false,
             Err(index) => {
                 self.devices.insert(index, record);
                 true

@@ -52,6 +52,7 @@ enum LoginMode {
     PendingForever,
     HoldLoginStart,
     HoldLoginPoll,
+    CommitThenHoldPoll,
     PollError,
     IgnoreCancel,
     Unsupported,
@@ -70,6 +71,7 @@ struct ServerState {
     login_seen: bool,
     release_login: bool,
     poll_seen: bool,
+    login_committed: bool,
 }
 
 fn spawn_fake_login_server(
@@ -172,6 +174,7 @@ fn spawn_fake_login_server(
                                     LoginMode::PendingForever
                                     | LoginMode::HoldLoginStart
                                     | LoginMode::HoldLoginPoll
+                                    | LoginMode::CommitThenHoldPoll
                                     | LoginMode::PollError
                                     | LoginMode::IgnoreCancel => now.saturating_add(600_000),
                                     LoginMode::BrowserPkceSuccess => now.saturating_add(600_000),
@@ -181,6 +184,7 @@ fn spawn_fake_login_server(
                                     LoginMode::Success
                                     | LoginMode::BrowserPkceSuccess
                                     | LoginMode::HoldLoginPoll
+                                    | LoginMode::CommitThenHoldPoll
                                     | LoginMode::PollError => 10,
                                     LoginMode::PendingForever
                                     | LoginMode::HoldLoginStart
@@ -237,20 +241,32 @@ fn spawn_fake_login_server(
                                 guard.polls += 1;
                                 guard.polls
                             };
-                            if matches!(mode, LoginMode::HoldLoginPoll) {
-                                state.lock().unwrap().poll_seen = true;
+                            if matches!(
+                                mode,
+                                LoginMode::HoldLoginPoll | LoginMode::CommitThenHoldPoll
+                            ) {
+                                {
+                                    let mut guard = state.lock().unwrap();
+                                    if matches!(mode, LoginMode::CommitThenHoldPoll) {
+                                        guard.login_committed = true;
+                                    }
+                                    guard.poll_seen = true;
+                                }
                                 loop {
                                     let mut probe = [0u8; 1];
-                                    match stream.try_read(&mut probe) {
+                                    let read = stream.try_read(&mut probe);
+                                    match read {
                                         Ok(0) => {
-                                            state.lock().unwrap().disconnects += 1;
+                                            let mut guard = state.lock().unwrap();
+                                            guard.disconnects += 1;
                                             return;
                                         }
                                         Ok(_) => {}
                                         Err(error)
                                             if error.kind() == std::io::ErrorKind::WouldBlock => {}
                                         Err(_) => {
-                                            state.lock().unwrap().disconnects += 1;
+                                            let mut guard = state.lock().unwrap();
+                                            guard.disconnects += 1;
                                             return;
                                         }
                                     }
@@ -319,7 +335,8 @@ fn spawn_fake_login_server(
                                 LoginMode::PendingForever
                                 | LoginMode::HoldLoginStart
                                 | LoginMode::IgnoreCancel
-                                | LoginMode::HoldLoginPoll => {
+                                | LoginMode::HoldLoginPoll
+                                | LoginMode::CommitThenHoldPoll => {
                                     IpcResponse::Ok {
                                         result: IpcResult::LoginPending {
                                             login_id,
@@ -362,8 +379,14 @@ fn spawn_fake_login_server(
                                     tokio::time::sleep(Duration::from_millis(5)).await;
                                 }
                             }
+                            let committed = matches!(mode, LoginMode::CommitThenHoldPoll)
+                                && state.lock().unwrap().login_committed;
                             IpcResponse::Ok {
-                                result: IpcResult::LoginCancelled { login_id },
+                                result: if committed {
+                                    IpcResult::LoginNotPending { login_id }
+                                } else {
+                                    IpcResult::LoginCancelled { login_id }
+                                },
                             }
                         }
                         other => IpcResponse::Error {
@@ -679,6 +702,48 @@ fn login_cli_ctrl_c_during_held_poll_sends_bounded_cancel_without_release() {
             >= 1),
         "held LoginPoll connection was not closed on signal"
     );
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn login_cli_ctrl_c_after_committed_login_does_not_claim_no_session() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_login_server(&rt, &env, "default", LoginMode::CommitThenHoldPoll);
+    let session = ChildSession::spawn(&env, &["--json", "login", "--user", "@you:example.org"]);
+    let warning_line = session.wait_line(Duration::from_secs(5));
+    let warning: serde_json::Value = serde_json::from_str(&warning_line).expect("json");
+    assert_eq!(warning["action"].as_str(), Some("warning"));
+    let line = session.wait_line(Duration::from_secs(5));
+    let event: serde_json::Value = serde_json::from_str(&line).expect("json");
+    assert_eq!(event["action"].as_str(), Some("login"));
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            state.lock().unwrap().login_committed
+        }),
+        "fake server did not commit the held LoginPoll"
+    );
+    send_signal(session.child.id(), "INT");
+    let (status, stdout_rest, stderr) = session.finish(Duration::from_secs(5));
+    assert_eq!(status.code(), Some(130));
+    assert!(stdout_rest.trim().is_empty(), "extra stdout: {stdout_rest}");
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(130));
+    let message = errors[0]["message"].as_str().unwrap();
+    assert!(
+        !message.contains("no session was stored"),
+        "post-commit interruption must not claim no session: {message}"
+    );
+    assert!(
+        message.contains("no pending login flow was cancelled"),
+        "message: {message}"
+    );
+    assert_no_login_secret(&stderr);
+    assert!(state.lock().unwrap().cancels >= 1);
     server.abort();
     let _ = std::fs::remove_file(socket);
 }

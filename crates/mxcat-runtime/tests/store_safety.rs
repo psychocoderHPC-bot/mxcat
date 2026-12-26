@@ -709,6 +709,46 @@ fn device_trust_state_is_versioned_validated_and_restored() {
 }
 
 #[test]
+fn device_trust_upsert_enforces_retention_without_poisoning() {
+    use mxcat_runtime::store::{
+        APPROVALS_POISON_FILE, DeviceTrustRecord, DeviceTrustState, MAX_DEVICE_TRUST_RECORDS,
+    };
+
+    let env = TestEnv::new();
+    let paths = env.paths("trust-cap");
+    let store = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
+    let mut state = DeviceTrustState::empty();
+    for index in 0..=MAX_DEVICE_TRUST_RECORDS {
+        let changed = state.upsert(DeviceTrustRecord {
+            device_id: format!("D{index:05}"),
+            key: None,
+            verified: false,
+            verification_reset: true,
+        });
+        assert_eq!(changed, index < MAX_DEVICE_TRUST_RECORDS);
+    }
+    assert_eq!(state.devices.len(), MAX_DEVICE_TRUST_RECORDS);
+    assert!(state.get("D00000").is_some());
+    assert!(
+        state
+            .get(&format!("D{MAX_DEVICE_TRUST_RECORDS:05}"))
+            .is_none()
+    );
+    // Updating an existing device at the retention cap remains allowed.
+    assert!(state.upsert(DeviceTrustRecord {
+        device_id: "D00000".into(),
+        key: None,
+        verified: true,
+        verification_reset: false,
+    }));
+    state.validate().unwrap();
+    store.save_device_trust(&state).unwrap();
+    assert_eq!(store.load_device_trust().unwrap(), state);
+    assert!(store.load_restored().is_ok());
+    assert!(!paths.profile_state_dir.join(APPROVALS_POISON_FILE).exists());
+}
+
+#[test]
 fn device_trust_file_rejects_corrupt_unknown_and_symlink() {
     use mxcat_runtime::store::{
         DEVICE_TRUST_FILE, DeviceTrustRecord, DeviceTrustState, STATE_SCHEMA_VERSION,
