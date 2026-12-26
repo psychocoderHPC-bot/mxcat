@@ -843,6 +843,7 @@ pub struct EnrollmentReplayRecord {
 /// owners, non-private files and group/world-writable parent directories.
 pub fn open_private_log_file(path: &Path) -> Result<File, StoreError> {
     validate_safe_absolute_path(path)?;
+    check_ancestors_no_symlink(path)?;
     let parent = path
         .parent()
         .ok_or(StoreError::InvalidMetadata("log parent"))?;
@@ -1939,6 +1940,10 @@ pub trait StateStore: Send + Sync {
     }
     /// Lock any runtime-installed key material.
     fn lock(&self) {}
+    /// Whether runtime key material is currently unlocked, independent of whether credentials exist.
+    fn key_material_unlocked(&self) -> bool {
+        !self.is_locked()
+    }
     /// Whether encrypted credentials exist but cannot be decrypted yet.
     fn is_locked(&self) -> bool {
         false
@@ -2039,6 +2044,10 @@ impl ProfileStateStore {
         }
     }
 
+    fn credentials_locked(&self) -> Result<bool, StoreError> {
+        Ok(self.credentials_file_present()? && !self.key_provider.is_unlocked())
+    }
+
     fn approvals_path(&self) -> PathBuf {
         self.root.join(APPROVALS_FILE)
     }
@@ -2105,15 +2114,15 @@ impl StateStore for ProfileStateStore {
         if let Some(reason) = self.active_credentials_revoked_reason()? {
             return Err(StoreError::CredentialsRevoked(reason));
         }
-        if self.is_locked() {
+        if self.credentials_locked()? {
             return Ok(None);
         }
         self.read_credentials_raw()
     }
 
     fn save_credentials(&self, credentials: &StoredCredentials) -> Result<(), StoreError> {
-        let credentials = credentials.normalized();
         credentials.validate()?;
+        let credentials = credentials.normalized();
         let mut bytes = serde_json::to_vec(&credentials).map_err(|_| StoreError::Corrupt)?;
         let result = self.secrets.save(CREDENTIALS_ENTRY, &bytes);
         bytes.fill(0);
@@ -2148,11 +2157,11 @@ impl StateStore for ProfileStateStore {
     }
 
     fn is_locked(&self) -> bool {
-        match self.credentials_file_present() {
-            Ok(true) => !self.key_provider.is_unlocked(),
-            Ok(false) => false,
-            Err(_) => true,
-        }
+        self.credentials_locked().unwrap_or(true)
+    }
+
+    fn key_material_unlocked(&self) -> bool {
+        self.key_provider.is_unlocked()
     }
 
     fn delete_credentials(&self) -> Result<(), StoreError> {

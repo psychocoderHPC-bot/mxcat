@@ -278,6 +278,65 @@ fn store_files_reject_symlinks_and_unsafe_permissions() {
 }
 
 #[test]
+fn credential_path_anomalies_are_not_masked_as_absent_or_locked() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let store = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
+    let credentials_path = paths.profile_state_dir.join("credentials.enc");
+
+    let outside = env.base.join("outside-credentials");
+    fs::write(&outside, b"not-credentials").unwrap();
+    set_mode(&outside, 0o600);
+    symlink(&outside, &credentials_path).unwrap();
+    assert_eq!(store.load_credentials(), Err(StoreError::Symlink));
+    assert_eq!(store.load_restored(), Err(StoreError::Symlink));
+    assert_eq!(fs::read(&outside).unwrap(), b"not-credentials");
+    fs::remove_file(&credentials_path).unwrap();
+
+    fs::create_dir(&credentials_path).unwrap();
+    set_mode(&credentials_path, 0o700);
+    assert_eq!(store.load_credentials(), Err(StoreError::NotRegularFile));
+    assert_eq!(store.load_restored(), Err(StoreError::NotRegularFile));
+    assert!(credentials_path.is_dir());
+}
+
+#[test]
+fn save_credentials_rejects_unsupported_schema_without_writing_file() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let store = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
+    let credentials_path = paths.profile_state_dir.join("credentials.enc");
+
+    for schema_version in [0, 99] {
+        let mut credentials = sample_credentials("UNSUPPORTED-SCHEMA-TOKEN");
+        credentials.schema_version = schema_version;
+        assert_eq!(
+            store.save_credentials(&credentials),
+            Err(StoreError::UnsupportedSchema(schema_version))
+        );
+        assert!(!credentials_path.exists());
+    }
+}
+
+#[test]
+fn log_file_rejects_symlinked_ancestor() {
+    let env = TestEnv::new();
+    let real_dir = env.base.join("real-log-root");
+    let nested = real_dir.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    set_mode(&real_dir, 0o700);
+    set_mode(&nested, 0o700);
+    let link_dir = env.base.join("linked-log-root");
+    symlink(&real_dir, &link_dir).unwrap();
+    let log = link_dir.join("nested").join("mxcat.log");
+    assert_eq!(
+        open_private_log_file(&log).unwrap_err(),
+        StoreError::Symlink
+    );
+    assert!(!nested.join("mxcat.log").exists());
+}
+
+#[test]
 fn log_file_rejects_symlinks_unsafe_modes_and_writable_parent() {
     let env = TestEnv::new();
     let paths = env.paths("default");

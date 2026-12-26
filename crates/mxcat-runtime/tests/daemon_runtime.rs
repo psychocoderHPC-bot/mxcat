@@ -11,9 +11,9 @@ use std::time::Duration;
 use common::*;
 use mxcat_runtime::{
     DaemonConfig, DaemonError, DaemonExitReason, EngineCommand, EngineContext, EngineFuture,
-    EngineHandler, IpcClient, IpcError, IpcRequest, IpcResult, JobContext, JobEventSender, JobInfo,
-    JobRegistry, JobSpec, ProfileStateStore, StateStore, StopResolution, connect_or_start,
-    resolve_stop_selector, try_connect,
+    EngineHandler, IpcClient, IpcError, IpcRequest, IpcResult, IpcServerError, JobContext,
+    JobEventSender, JobInfo, JobRegistry, JobSpec, ProfileStateStore, StateStore, StopResolution,
+    connect_or_start, resolve_stop_selector, try_connect,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -1056,4 +1056,33 @@ async fn shutdown_cancellation_wins_while_connections_are_continuously_acceptabl
     assert!(report.socket_removed);
     assert!(!paths.socket_path.exists());
     assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test]
+async fn daemon_shuts_down_engine_when_socket_bind_fails_after_restore() {
+    use std::os::unix::net::UnixListener as StdUnixListener;
+
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    paths.prepare_runtime().unwrap();
+    let prebound = StdUnixListener::bind(&paths.socket_path).unwrap();
+    set_mode(&paths.socket_path, 0o600);
+    let engine = Arc::new(MockEngine::new());
+    let engine_trait: Arc<dyn EngineHandler> = engine.clone();
+    let daemon = mxcat_runtime::Daemon::new(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine_trait,
+        env.store(&paths),
+    );
+    let error = daemon
+        .run_until(CancellationToken::new())
+        .await
+        .expect_err("prebound live socket must fail bind");
+    assert!(matches!(
+        error,
+        DaemonError::Socket(IpcServerError::ExistingPath)
+    ));
+    assert_eq!(engine.restore_calls(), 1);
+    assert_eq!(engine.data().shutdown_calls, 1);
+    drop(prebound);
 }
