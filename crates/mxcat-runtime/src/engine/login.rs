@@ -61,14 +61,23 @@ enum PendingLoginKind {
     },
 }
 
-/// Coherent prior credentials and live backend session captured before a
-/// re-login attempt so a rejected candidate cannot destroy the prior session.
+/// Coherent prior credentials and optional live backend session captured
+/// before a re-login attempt so a rejected candidate cannot destroy the prior
+/// session.
 #[derive(Clone)]
 pub struct PriorLoginSession {
-    /// Stored credentials that were live before the re-login attempt.
+    /// Stored credentials that were live or persisted before the re-login
+    /// attempt.
     pub credentials: StoredCredentials,
-    /// Exact backend session installed for those credentials.
-    pub session: InstalledSession,
+    /// Exact backend session installed for those credentials, when one was
+    /// attached.
+    pub session: Option<InstalledSession>,
+    /// Whether the runtime already held these credentials in memory before the
+    /// re-login attempt.
+    pub(crate) had_auth_credentials: bool,
+    /// Whether a persistent account binding existed before the re-login
+    /// attempt.
+    pub(crate) had_account_binding: bool,
 }
 
 /// One pending interactive login flow held by the daemon.

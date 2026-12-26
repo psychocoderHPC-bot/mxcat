@@ -615,6 +615,10 @@ struct JobEntry {
     job_id: String,
     name: String,
     role: JobRole,
+    /// A listener stays pending until its JobAccepted response is delivered;
+    /// disconnect before delivery cancels the unannounced startup instead of
+    /// leaving a hidden persistent listener.
+    delivery_pending: bool,
     namespace: JobNamespace,
     owner_connection_id: u64,
     cancel: CancellationToken,
@@ -857,6 +861,7 @@ impl JobRegistry {
                 job_id: job_id.clone(),
                 name,
                 role,
+                delivery_pending: false,
                 namespace,
                 owner_connection_id,
                 cancel: cancel.clone(),
@@ -933,6 +938,7 @@ impl JobRegistry {
                 job_id: job_id.clone(),
                 name,
                 role,
+                delivery_pending: false,
                 namespace,
                 owner_connection_id,
                 cancel: cancel.clone(),
@@ -953,6 +959,18 @@ impl JobRegistry {
             },
         );
         Ok((job_id, cancel))
+    }
+
+    fn mark_delivery_pending(&mut self, job_id: &str) {
+        if let Some(entry) = self.jobs.get_mut(job_id) {
+            entry.delivery_pending = true;
+        }
+    }
+
+    fn mark_delivery_complete(&mut self, job_id: &str) {
+        if let Some(entry) = self.jobs.get_mut(job_id) {
+            entry.delivery_pending = false;
+        }
     }
 
     fn set_local_completion(&mut self, job_id: &str, completion: oneshot::Receiver<()>) {
@@ -1258,7 +1276,8 @@ impl JobRegistry {
             .jobs
             .values()
             .filter(|entry| {
-                entry.role.cancels_on_disconnect() && entry.owner_connection_id == connection_id
+                (entry.role.cancels_on_disconnect() || entry.delivery_pending)
+                    && entry.owner_connection_id == connection_id
             })
             .map(|entry| entry.job_id.clone())
             .collect();
@@ -1735,6 +1754,9 @@ impl DaemonHandler {
                 subscribers,
                 initial_status,
             )?;
+            if role == JobRole::Listener {
+                registry.mark_delivery_pending(&job_id);
+            }
             registry.set_local_completion(&job_id, completion_rx);
             (job_id, cancel)
         };
@@ -1802,7 +1824,11 @@ impl DaemonHandler {
             let mut registry = self.state.registry();
             let mut subscribers = BTreeMap::new();
             subscribers.insert(ctx.connection_id, ctx.events.clone());
-            registry.insert_job(&spec, ctx.connection_id, subscribers)?
+            let (job_id, cancel) = registry.insert_job(&spec, ctx.connection_id, subscribers)?;
+            if role == JobRole::Listener {
+                registry.mark_delivery_pending(&job_id);
+            }
+            (job_id, cancel)
         };
         self.state.activity.touch();
         let job_ctx = JobContext {
@@ -2329,6 +2355,13 @@ impl IpcConnectionHandler for DaemonHandler {
             {
                 self.state.engine.login_started_delivered(login_id).await;
             }
+            if let IpcResponse::Ok {
+                result: IpcResult::JobAccepted { job, role, .. },
+            } = response
+                && role == JobRole::Listener.as_str()
+            {
+                self.state.registry().mark_delivery_complete(job);
+            }
         })
     }
 
@@ -2707,6 +2740,62 @@ mod tests {
         }
     }
 
+    fn minimal_listen(name: &str) -> ListenRequest {
+        ListenRequest {
+            name: name.to_owned(),
+            target: "127.0.0.1:18080".into(),
+            mode: crate::ipc::ListenerModeWire::Exclusive,
+            max_clients: None,
+            heartbeat_ms: 20_000,
+            timeout_ms: 120_000,
+            handshake_timeout_ms: 30_000,
+            ice: crate::ipc::IcePolicyWire {
+                no_stun: true,
+                turn: crate::ipc::TurnModeWire::Off,
+                relay_only: false,
+                ..crate::ipc::IcePolicyWire::default()
+            },
+        }
+    }
+
+    fn test_profile_paths(tag: &str) -> ProfilePaths {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-daemon-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ProfilePaths {
+            profile: "test".to_owned(),
+            config_path: base.join("config.toml"),
+            state_root: base.join("state"),
+            profile_state_dir: base.join("state/test"),
+            runtime_base: base.join("runtime"),
+            runtime_root: base.join("runtime/mxcat"),
+            runtime_dir: base.join("runtime/mxcat/test"),
+            socket_path: base.join("runtime/mxcat/test/daemon.sock"),
+            lock_path: base.join("runtime/mxcat/test/daemon.lock"),
+        }
+    }
+
+    fn test_daemon_state(tag: &str, engine: Arc<dyn EngineHandler>) -> Arc<DaemonState> {
+        let paths = test_profile_paths(tag);
+        Arc::new(DaemonState {
+            config: DaemonConfig::new(paths).expect("config"),
+            engine,
+            store: Arc::new(EmptyTestStore),
+            registry: Arc::new(Mutex::new(JobRegistry::new())),
+            activity: Arc::new(IdleTimer::new(Duration::from_secs(60))),
+            connection_counter: AtomicU64::new(1),
+            active_connections: AtomicU64::new(0),
+            idle_gate: Mutex::new(()),
+            shutdown: Shutdown::new(),
+            bound_account: None,
+        })
+    }
+
     struct EmptyTestStore;
 
     impl StateStore for EmptyTestStore {
@@ -2769,6 +2858,103 @@ mod tests {
         ) -> EngineFuture<'a, Result<(), IpcError>> {
             Box::pin(async { Ok(()) })
         }
+    }
+
+    struct PendingTestEngine;
+
+    impl EngineHandler for PendingTestEngine {
+        fn handle_command<'a>(
+            &'a self,
+            _ctx: &'a EngineContext,
+            _command: EngineCommand,
+        ) -> EngineFuture<'a, Result<IpcResult, IpcError>> {
+            Box::pin(async { Err(IpcError::invalid_request("unused")) })
+        }
+
+        fn start_job<'a>(
+            &'a self,
+            _ctx: &'a EngineContext,
+            _job: JobContext,
+            _spec: JobSpec,
+            cancel: CancellationToken,
+            _events: JobEventSender,
+        ) -> EngineFuture<'a, Result<(), IpcError>> {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn undelivered_listener_start_is_cancelled_on_connection_disconnect() {
+        let state = test_daemon_state("undelivered-listener", Arc::new(PendingTestEngine));
+        let handler = DaemonHandler {
+            state: state.clone(),
+        };
+        let (event_tx, _event_rx) = mpsc::channel(4);
+        let ctx = ConnectionContext {
+            connection_id: 7,
+            peer_uid: state.config.expected_uid,
+            profile: "test".to_owned(),
+            events: EventSink::new(event_tx),
+            disconnect: CancellationToken::new(),
+        };
+        let frame = RequestFrame::new(
+            crate::ipc::RequestId::generate(),
+            IpcRequest::Listen {
+                job: minimal_listen("pending"),
+            },
+        );
+        let reply = handler.handle_request(&ctx, frame).await;
+        assert!(matches!(
+            reply.response,
+            IpcResponse::Ok {
+                result: IpcResult::JobAccepted { .. }
+            }
+        ));
+        assert_eq!(state.registry().len(), 1);
+        handler.on_disconnect(&ctx).await;
+        assert!(
+            state.registry().is_empty(),
+            "listener must be cancelled when the client disconnects before JobAccepted delivery"
+        );
+    }
+
+    #[tokio::test]
+    async fn delivered_listener_survives_owner_disconnect() {
+        let state = test_daemon_state("delivered-listener", Arc::new(PendingTestEngine));
+        let handler = DaemonHandler {
+            state: state.clone(),
+        };
+        let (event_tx, _event_rx) = mpsc::channel(4);
+        let ctx = ConnectionContext {
+            connection_id: 7,
+            peer_uid: state.config.expected_uid,
+            profile: "test".to_owned(),
+            events: EventSink::new(event_tx),
+            disconnect: CancellationToken::new(),
+        };
+        let frame = RequestFrame::new(
+            crate::ipc::RequestId::generate(),
+            IpcRequest::Listen {
+                job: minimal_listen("delivered"),
+            },
+        );
+        let reply = handler.handle_request(&ctx, frame).await;
+        let response = reply.response;
+        let job = match &response {
+            IpcResponse::Ok {
+                result: IpcResult::JobAccepted { job, .. },
+            } => job.clone(),
+            other => panic!("unexpected Listen reply: {other:?}"),
+        };
+        handler.response_delivered(&ctx, &response).await;
+        handler.on_disconnect(&ctx).await;
+        assert!(
+            state.registry().status(Some(&job), 8).is_ok(),
+            "delivered listener must remain active after owner disconnect"
+        );
     }
 
     #[tokio::test]

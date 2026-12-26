@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::{CommandFactory, Parser};
@@ -2057,6 +2058,177 @@ where
     start_foreground_job_with_cancel(client, request, confirm, &cancel).await
 }
 
+const START_CANCEL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+const START_CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(4);
+
+enum ForegroundRequestCall {
+    Completed(Result<IpcResult, mxcat_runtime::IpcError>),
+    InterruptedBeforeSend,
+    InterruptedAfterSend(Result<IpcResult, mxcat_runtime::IpcError>),
+    InterruptedUnresponsive,
+}
+
+/// Send one foreground start request while tracking whether cancellation raced
+/// with a request that may already have reached the daemon. Once the request is
+/// polled, cancellation drains the in-flight response for a bounded grace
+/// window instead of dropping it and claiming that no job started.
+async fn call_foreground_request(
+    client: &mut IpcClient,
+    request: IpcRequest,
+    cancel: &CancellationToken,
+) -> ForegroundRequestCall {
+    if cancel.is_cancelled() {
+        return ForegroundRequestCall::InterruptedBeforeSend;
+    }
+    let polled = Arc::new(AtomicBool::new(false));
+    let polled_inner = Arc::clone(&polled);
+    let mut call = Box::pin(async move {
+        polled_inner.store(true, Ordering::SeqCst);
+        client.call(request).await
+    });
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            if !polled.load(Ordering::SeqCst) {
+                return ForegroundRequestCall::InterruptedBeforeSend;
+            }
+            match tokio::time::timeout(START_CANCEL_RESPONSE_TIMEOUT, &mut call).await {
+                Ok(result) => ForegroundRequestCall::InterruptedAfterSend(result),
+                Err(_) => ForegroundRequestCall::InterruptedUnresponsive,
+            }
+        }
+        result = &mut call => ForegroundRequestCall::Completed(result),
+    }
+}
+
+async fn call_foreground_with_unlock(
+    client: &mut IpcClient,
+    request: IpcRequest,
+    cancel: &CancellationToken,
+) -> ForegroundRequestCall {
+    match call_foreground_request(client, request.clone(), cancel).await {
+        ForegroundRequestCall::Completed(Err(error)) if error.code == "STORE_LOCKED" => {
+            let passphrase =
+                match prompt_passphrase_signal("Matrix profile store passphrase: ", cancel).await {
+                    Ok(Some(passphrase)) => passphrase,
+                    Ok(None) => return ForegroundRequestCall::Completed(Err(error)),
+                    Err(event) if event.code == "INTERRUPTED" => {
+                        return ForegroundRequestCall::InterruptedBeforeSend;
+                    }
+                    Err(event) if event.code == totp::INVALID_REQUEST => {
+                        return ForegroundRequestCall::Completed(Err(
+                            mxcat_runtime::IpcError::invalid_request(event.message),
+                        ));
+                    }
+                    Err(_) => return ForegroundRequestCall::Completed(Err(error)),
+                };
+            match call_or_interrupt(client, IpcRequest::Unlock { passphrase }, cancel).await {
+                Ok(_) => {}
+                Err(error) if error.code == "INTERRUPTED" => {
+                    return ForegroundRequestCall::InterruptedBeforeSend;
+                }
+                Err(error) => return ForegroundRequestCall::Completed(Err(error)),
+            }
+            call_foreground_request(client, request, cancel).await
+        }
+        other => other,
+    }
+}
+
+fn start_request_label(request: &IpcRequest) -> &'static str {
+    match request {
+        IpcRequest::Listen { .. }
+        | IpcRequest::ListenTotp { .. }
+        | IpcRequest::LocalListen { .. } => "listener",
+        IpcRequest::Connect { .. }
+        | IpcRequest::ConnectTotp { .. }
+        | IpcRequest::LocalConnect { .. } => "connector",
+        _ => "foreground",
+    }
+}
+
+fn start_request_name(request: &IpcRequest) -> Option<&str> {
+    match request {
+        IpcRequest::Listen { job } | IpcRequest::ListenTotp { job, .. } => Some(job.name.as_str()),
+        IpcRequest::LocalListen { job } => Some(job.name.as_str()),
+        IpcRequest::Connect { job } | IpcRequest::ConnectTotp { job, .. } => {
+            Some(job.name.as_str())
+        }
+        IpcRequest::LocalConnect { job } => Some(job.name.as_str()),
+        _ => None,
+    }
+}
+
+fn interrupted_job_start_uncertain(request: &IpcRequest) -> ErrorEvent {
+    let label = start_request_label(request);
+    let message = match start_request_name(request) {
+        Some(name) => format!(
+            "interrupted; the daemon did not confirm {label} job {name} startup before exit, so it may still be active in the daemon; check `mxcat status`"
+        ),
+        None => format!(
+            "interrupted; the daemon did not confirm {label} job startup before exit, so it may still be active in the daemon; check `mxcat status`"
+        ),
+    };
+    interrupted_event(&message)
+}
+
+enum StopCleanupOutcome {
+    Stopped,
+    NotFound,
+    Failed,
+}
+
+async fn stop_interrupted_start_job(client: &mut IpcClient, job: &str) -> StopCleanupOutcome {
+    let request = IpcRequest::Stop {
+        selector: StopSelectorWire::Job {
+            job: job.to_owned(),
+        },
+    };
+    match tokio::time::timeout(START_CANCEL_CLEANUP_TIMEOUT, client.call(request)).await {
+        Ok(Ok(IpcResult::Stopped { .. })) => StopCleanupOutcome::Stopped,
+        Ok(Err(error)) if error.code == "NOT_FOUND" => StopCleanupOutcome::NotFound,
+        _ => StopCleanupOutcome::Failed,
+    }
+}
+
+async fn interrupted_after_start_request(
+    client: &mut IpcClient,
+    request: &IpcRequest,
+    result: Result<IpcResult, mxcat_runtime::IpcError>,
+) -> ErrorEvent {
+    match result {
+        Ok(IpcResult::JobAccepted { job, name, role }) => {
+            let label = if role == "listener" {
+                "listener"
+            } else {
+                "connector"
+            };
+            match stop_interrupted_start_job(client, &job).await {
+                StopCleanupOutcome::Stopped => interrupted_event(&format!(
+                    "interrupted; {label} job {job} ({name}) started while cancelling and was stopped"
+                )),
+                StopCleanupOutcome::NotFound => interrupted_event(&format!(
+                    "interrupted; {label} job {job} ({name}) started while cancelling and already ended"
+                )),
+                StopCleanupOutcome::Failed => interrupted_event(&format!(
+                    "interrupted; {label} job {job} ({name}) started while cancelling and may still be active in the daemon; stop it with `mxcat stop --job {job}`"
+                )),
+            }
+        }
+        Ok(IpcResult::NetworkDisclosureRequired { .. }) => interrupted_event(
+            "interrupted; STUN/TURN disclosure was not confirmed and no job or network gathering was started",
+        ),
+        Ok(_) => interrupted_event("interrupted; startup request completed without a job ID"),
+        Err(error) if error.code == "INTERRUPTED" => {
+            interrupted_event("interrupted; no job was started")
+        }
+        Err(error) if error.code != "IPC_FAILURE" => {
+            interrupted_event("interrupted; no job was started")
+        }
+        Err(_) => interrupted_job_start_uncertain(request),
+    }
+}
+
 async fn start_foreground_job_with_cancel<F, Fut>(
     client: &mut IpcClient,
     request: &mut IpcRequest,
@@ -2072,15 +2244,24 @@ where
         if cancel.is_cancelled() {
             return Err(interrupted_event("interrupted; no job was started"));
         }
-        let result = call_with_unlock(client, request.clone(), cancel)
-            .await
-            .map_err(|error| {
+        let result = match call_foreground_with_unlock(client, request.clone(), cancel).await {
+            ForegroundRequestCall::Completed(result) => result.map_err(|error| {
                 if error.code == "INTERRUPTED" {
                     interrupted_event("interrupted; no job was started")
                 } else {
                     render::error_event_from_ipc(&error)
                 }
-            })?;
+            })?,
+            ForegroundRequestCall::InterruptedBeforeSend => {
+                return Err(interrupted_event("interrupted; no job was started"));
+            }
+            ForegroundRequestCall::InterruptedAfterSend(result) => {
+                return Err(interrupted_after_start_request(client, request, result).await);
+            }
+            ForegroundRequestCall::InterruptedUnresponsive => {
+                return Err(interrupted_job_start_uncertain(request));
+            }
+        };
         if let mxcat_runtime::IpcResult::NetworkDisclosureRequired { disclosure } = result {
             if prompted {
                 return Err(ErrorEvent::new(
@@ -2170,10 +2351,24 @@ async fn run_foreground(
     let accepted = if signaling.is_some() {
         // Local signaling jobs never prompt for Matrix store unlock or
         // STUN/TURN disclosure consent; host-only local ICE needs no consent.
-        match call_or_interrupt(client, request.clone(), cancel).await {
-            Ok(result) => result,
-            Err(error) => {
+        match call_foreground_request(client, request.clone(), cancel).await {
+            ForegroundRequestCall::Completed(Ok(result)) => result,
+            ForegroundRequestCall::Completed(Err(error)) => {
                 let event = render::error_event_from_ipc(&error);
+                return write_stderr_error(output, &event);
+            }
+            ForegroundRequestCall::InterruptedBeforeSend => {
+                return write_stderr_error(
+                    output,
+                    &interrupted_event("interrupted; no job was started"),
+                );
+            }
+            ForegroundRequestCall::InterruptedAfterSend(result) => {
+                let event = interrupted_after_start_request(client, &request, result).await;
+                return write_stderr_error(output, &event);
+            }
+            ForegroundRequestCall::InterruptedUnresponsive => {
+                let event = interrupted_job_start_uncertain(&request);
                 return write_stderr_error(output, &event);
             }
         }

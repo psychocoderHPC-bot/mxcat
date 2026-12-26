@@ -846,6 +846,96 @@ fn totp_replace_binding_rejects_generation_rollback_and_preserves_state() {
 }
 
 #[test]
+fn totp_rotations_reject_invalid_policy_without_partial_state() {
+    let log = Log::default();
+    let mut authorizer = new_authorizer();
+    let (pending_sid, pending_cid, _) = begin(&mut authorizer, 46, 46, 1_000);
+    let (issued_sid, issued_cid, _) = begin(&mut authorizer, 47, 47, 1_100);
+    let mut verifier = MockVerifier::new(
+        &log,
+        TotpVerificationOutcome::Approved {
+            consumed: TotpConsumedStep::new(77),
+        },
+    );
+    let mut recheck = MockRecheck::new(&log, TotpRecheckOutcome::Valid);
+    let capability = match authorizer.respond(
+        &response(issued_sid.clone(), issued_cid, "123456"),
+        MonotonicMs::from_millis(1_200),
+        &mut verifier,
+        &mut recheck,
+    ) {
+        TotpResponseOutcome::Approved { capability, .. } => capability,
+        other => panic!("expected approval, got {other:?}"),
+    };
+    assert!(capability.is_live());
+    assert_eq!(authorizer.pending_count(), 1);
+    assert_eq!(authorizer.live_session_count(), 1);
+    let original_binding = authorizer.policy_binding().clone();
+
+    let invalid_peer = DeviceId::new("BAD_PEER").expect("device");
+    authorizer.approve_peer(invalid_peer.clone(), "not valid key");
+    for error in [
+        authorizer
+            .rotate_factor_generation(FactorGeneration::new(2).unwrap())
+            .unwrap_err(),
+        authorizer
+            .rotate_policy_generation(PolicyGeneration::new(2).unwrap())
+            .unwrap_err(),
+        authorizer
+            .replace_binding(
+                TotpBinding::new(
+                    original_binding.service().clone(),
+                    original_binding.factor().clone(),
+                    original_binding.installation().clone(),
+                    FactorGeneration::new(2).unwrap(),
+                    PolicyGeneration::new(1).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.code(), ErrorCode::InvalidSpec);
+        assert_eq!(authorizer.policy_binding(), &original_binding);
+        assert_eq!(
+            authorizer.factor_generation(),
+            FactorGeneration::new(1).unwrap()
+        );
+        assert_eq!(
+            authorizer.policy_generation(),
+            PolicyGeneration::new(1).unwrap()
+        );
+        assert_eq!(
+            authorizer.pending_challenge(&pending_sid),
+            Some(&pending_cid)
+        );
+        assert!(capability.is_live());
+        assert_eq!(authorizer.pending_count(), 1);
+        assert_eq!(authorizer.live_session_count(), 1);
+        assert_eq!(
+            authorizer.consumed_step(&issued_sid),
+            Some(TotpConsumedStep::new(77))
+        );
+        assert!(authorizer.issued_session(&issued_sid).is_some());
+    }
+
+    assert_eq!(authorizer.revoke_peer(&invalid_peer), 0);
+    let invalidated = authorizer
+        .rotate_factor_generation(FactorGeneration::new(2).unwrap())
+        .expect("valid rotation");
+    assert_eq!(invalidated, 2);
+    assert_eq!(
+        authorizer.factor_generation(),
+        FactorGeneration::new(2).unwrap()
+    );
+    assert_eq!(authorizer.pending_challenge(&pending_sid), None);
+    assert!(!capability.is_live());
+    assert_eq!(authorizer.pending_count(), 0);
+    assert_eq!(authorizer.live_session_count(), 0);
+    assert_eq!(authorizer.consumed_step(&issued_sid), None);
+    assert!(authorizer.issued_session(&issued_sid).is_none());
+}
+
+#[test]
 fn totp_rate_and_replay_state_saturation_fail_closed() {
     let policy = TotpRateLimitPolicy::default();
     let peer = DeviceId::new("HOME_ID").unwrap();

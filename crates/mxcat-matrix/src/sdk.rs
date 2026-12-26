@@ -2183,6 +2183,8 @@ pub fn map_to_device_message(
     message: ToDeviceMessage,
     own_device: &DeviceId,
 ) -> Result<IncomingTransportEvent, RejectReason> {
+    mxcat_protocol::reject_duplicate_json_keys(message.raw.json().get().as_bytes())
+        .map_err(|_| RejectReason::MalformedPayload)?;
     let value: Value = message
         .raw
         .deserialize_as_unchecked::<Value>()
@@ -2519,6 +2521,23 @@ mod tests {
             service.receive_protocol(&directory, cleartext, 1_000),
             Err(RejectReason::Cleartext)
         );
+    }
+
+    #[test]
+    fn sdk_to_device_mapping_rejects_duplicate_json_keys_in_content() {
+        let raw_json = format!(
+            r#"{{"type":"{EVENT_TYPE_SIGNAL}","sender":"@alice:example.org","content":{{"v":1,"v":2,"kind":"discover"}}}}"#
+        );
+        let raw: Raw<AnyToDeviceEvent> = Raw::from_json_string(raw_json).expect("raw event json");
+        let message = ToDeviceMessage {
+            raw,
+            encryption_info: None,
+        };
+        let own = DeviceId::parse("LOCAL").unwrap();
+        assert!(matches!(
+            map_to_device_message(message, &own),
+            Err(RejectReason::MalformedPayload)
+        ));
     }
 
     #[tokio::test]
