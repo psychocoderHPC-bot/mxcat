@@ -402,12 +402,49 @@ fn enforce_owner(meta: &fs::Metadata) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn validate_ancestor_dir_meta(meta: &fs::Metadata) -> Result<(), StoreError> {
+    if meta.file_type().is_symlink() {
+        return Err(StoreError::Symlink);
+    }
+    if !meta.is_dir() {
+        return Err(StoreError::NotDirectory);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let uid = meta.uid();
+        let current = current_uid()?;
+        // Conventional ancestors such as / and /home are root-owned; the
+        // current user's own ancestors are also allowed, but arbitrary foreign
+        // owners are refused.
+        if uid != current && uid != 0 {
+            return Err(StoreError::UnsafeOwner);
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o022 != 0 {
+            // A root-owned sticky temporary root such as /tmp (1777) is a
+            // conventional shared ancestor; non-sticky writable directories
+            // (for example a 0770 group share) remain refused.
+            let root_owned_sticky_temp = uid == 0 && mode & 0o1000 != 0;
+            if !root_owned_sticky_temp {
+                return Err(StoreError::UnsafePermissions);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        enforce_owner(meta)?;
+    }
+    Ok(())
+}
+
 /// Create or validate a private directory (0700) owned by the current user.
 /// Missing ancestors are created privately; existing symlinks (including in
-/// ancestors), foreign owners and group/other permissions are refused.
+/// ancestors), foreign owners, group/other-writable existing ancestors and
+/// group/other permissions on the target are refused.
 pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
     validate_safe_absolute_path(path)?;
-    check_ancestors_no_symlink(path)?;
+    validate_ancestors(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             validate_private_dir_meta(&meta)?;
@@ -421,13 +458,7 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
     while let Some(current) = cursor {
         match fs::symlink_metadata(current) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(StoreError::Symlink);
-                }
-                if !meta.is_dir() {
-                    return Err(StoreError::NotDirectory);
-                }
-                enforce_owner(&meta)?;
+                validate_ancestor_dir_meta(&meta)?;
                 break;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -459,29 +490,23 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
 }
 
 /// Validate an existing private directory (owner, 0700-equivalent, no symlink
-/// at the path or in its ancestors) without creating anything.
+/// and no group/other-writable directory in its ancestors) without creating
+/// anything.
 pub fn validate_private_dir(path: &Path) -> Result<(), StoreError> {
     validate_safe_absolute_path(path)?;
-    check_ancestors_no_symlink(path)?;
+    validate_ancestors(path)?;
     let meta = fs::symlink_metadata(path)?;
     validate_private_dir_meta(&meta)
 }
 
-fn check_ancestors_no_symlink(path: &Path) -> Result<(), StoreError> {
+fn validate_ancestors(path: &Path) -> Result<(), StoreError> {
     let mut cursor = path.parent();
     while let Some(parent) = cursor {
         if parent.as_os_str().is_empty() {
             break;
         }
         match fs::symlink_metadata(parent) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(StoreError::Symlink);
-                }
-                if !meta.is_dir() {
-                    return Err(StoreError::NotDirectory);
-                }
-            }
+            Ok(meta) => validate_ancestor_dir_meta(&meta)?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
@@ -536,33 +561,32 @@ fn map_open_error(err: Errno) -> StoreError {
     }
 }
 
-/// Open an existing private regular file for reading without following
-/// symlinks or blocking if the path is replaced by a FIFO before open.
-pub fn open_private_read(path: &Path) -> Result<Option<File>, StoreError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
+fn open_private_read(path: &Path) -> Result<Option<File>, StoreError> {
+    validate_ancestors(path)?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => validate_private_dir_meta(&meta)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => validate_private_file(&meta)?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
-    };
-    validate_private_file(&meta)?;
-    let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
+    }
+    let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
     let fd = match open(path, flags, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::ENOENT) => return Ok(None),
         Err(err) => return Err(map_open_error(err)),
     };
     let file = File::from(fd);
-    let opened_meta = file.metadata()?;
-    validate_private_file(&opened_meta)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.dev() != opened_meta.dev() || meta.ino() != opened_meta.ino() {
-            return Err(StoreError::Io(
-                "private file changed while it was being opened".into(),
-            ));
-        }
-    }
+    let meta = file.metadata()?;
+    validate_private_file(&meta)?;
     Ok(Some(file))
 }
 
@@ -609,7 +633,7 @@ where
 {
     let parent = path.parent().ok_or(StoreError::InvalidMetadata("parent"))?;
     validate_safe_absolute_path(parent)?;
-    crate::store::check_ancestors_no_symlink(parent)?;
+    crate::store::validate_ancestors(parent)?;
     let parent_meta = fs::symlink_metadata(parent)?;
     validate_private_dir_meta(&parent_meta)?;
     let target_exists = match fs::symlink_metadata(path) {
@@ -839,10 +863,12 @@ pub struct EnrollmentReplayRecord {
     pub expires_at_ms: u64,
 }
 
-/// Open a private append-only diagnostic log file. Refuses symlinks, foreign
-/// owners, non-private files and group/world-writable parent directories.
+/// Open a private append-only diagnostic log file. Refuses symlinks (including
+/// ancestors), foreign owners, non-private files and group/world-writable
+/// parent or ancestor directories.
 pub fn open_private_log_file(path: &Path) -> Result<File, StoreError> {
     validate_safe_absolute_path(path)?;
+    validate_ancestors(path)?;
     let parent = path
         .parent()
         .ok_or(StoreError::InvalidMetadata("log parent"))?;
@@ -1861,8 +1887,26 @@ pub trait StateStore: Send + Sync {
     fn load_credentials(&self) -> Result<Option<StoredCredentials>, StoreError>;
     /// Atomically save encrypted credentials.
     fn save_credentials(&self, credentials: &StoredCredentials) -> Result<(), StoreError>;
-    /// Remove only credentials; approvals and policies remain.
+    /// Remove only credentials when the profile is unlocked; approvals and
+    /// policies remain. Implementations with runtime lock state preserve
+    /// `credentials.enc` while locked.
     fn delete_credentials(&self) -> Result<(), StoreError>;
+    /// Remove only credentials when unlocked, returning `false` without
+    /// unlinking while locked so Lock-racing cleanup keeps `credentials.enc`
+    /// for a later Unlock/restart.
+    fn delete_credentials_if_unlocked(&self) -> Result<bool, StoreError> {
+        if self.is_locked() {
+            return Ok(false);
+        }
+        self.delete_credentials()?;
+        Ok(true)
+    }
+    /// Remove credentials even while the runtime key store is locked. Reserved
+    /// for explicit logout and terminal fail-closed revocation; Lock-racing
+    /// cleanup must use [`Self::delete_credentials_if_unlocked`].
+    fn delete_credentials_while_locked(&self) -> Result<(), StoreError> {
+        self.delete_credentials()
+    }
     /// Load approvals, returning empty defaults when no file exists.
     fn load_approvals(&self) -> Result<ApprovalState, StoreError>;
     /// Persist approvals atomically.
@@ -2005,6 +2049,12 @@ impl ProfileStateStore {
     /// Profile paths backing this store.
     pub fn paths(&self) -> &ProfilePaths {
         &self.paths
+    }
+
+    fn unlink_credentials(&self) -> Result<(), StoreError> {
+        self.secrets.delete(CREDENTIALS_ENTRY)?;
+        self.clear_credentials_revoked()?;
+        Ok(())
     }
 
     /// Store root directory.
@@ -2156,9 +2206,22 @@ impl StateStore for ProfileStateStore {
     }
 
     fn delete_credentials(&self) -> Result<(), StoreError> {
-        self.secrets.delete(CREDENTIALS_ENTRY)?;
-        self.clear_credentials_revoked()?;
-        Ok(())
+        if self.is_locked() {
+            return Ok(());
+        }
+        self.unlink_credentials()
+    }
+
+    fn delete_credentials_if_unlocked(&self) -> Result<bool, StoreError> {
+        if self.is_locked() {
+            return Ok(false);
+        }
+        self.unlink_credentials()?;
+        Ok(true)
+    }
+
+    fn delete_credentials_while_locked(&self) -> Result<(), StoreError> {
+        self.unlink_credentials()
     }
 
     fn load_approvals(&self) -> Result<ApprovalState, StoreError> {

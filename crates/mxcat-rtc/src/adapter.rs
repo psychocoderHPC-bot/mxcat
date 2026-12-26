@@ -837,7 +837,9 @@ mod backend {
         SignalingEvent, candidate_address, candidate_kind_from_ice_type, candidate_protocol_is_udp,
         parse_candidate_line, sanitize_sdp, validate_data_only_sdp,
     };
-    use crate::channels::{CONTROL_LABEL, Channel, ChannelKind, parse_channel_label, stream_label};
+    use crate::channels::{
+        CONTROL_LABEL, Channel, ChannelKind, MAX_STREAM_ID, parse_channel_label, stream_label,
+    };
     use crate::network::{
         IpFamily, LocalPolicyViolation, LocalRtcPolicy, NetworkPolicy, ResolvedIceServers, TurnMode,
     };
@@ -930,51 +932,6 @@ mod backend {
             // offer reservation held rather than pretending retry is safe.
             if !self.committed && !self.mutating {
                 self.inner.offer_created.store(false, Ordering::Release);
-            }
-        }
-    }
-
-    struct RemoteDescriptionGuard {
-        inner: Arc<RtcSessionInner>,
-        expected_fingerprint: DtlsFingerprint,
-        mutating: bool,
-        committed: bool,
-    }
-
-    impl RemoteDescriptionGuard {
-        fn reserve(
-            inner: &Arc<RtcSessionInner>,
-            expected_fingerprint: &DtlsFingerprint,
-        ) -> Result<Self, RtcError> {
-            inner.begin_remote_description(expected_fingerprint)?;
-            Ok(Self {
-                inner: Arc::clone(inner),
-                expected_fingerprint: expected_fingerprint.clone(),
-                mutating: false,
-                committed: false,
-            })
-        }
-
-        fn enter_mutating(&mut self) {
-            self.mutating = true;
-        }
-
-        fn commit(mut self) {
-            self.committed = true;
-        }
-    }
-
-    impl Drop for RemoteDescriptionGuard {
-        fn drop(&mut self) {
-            if self.committed {
-                return;
-            }
-            if self.mutating {
-                self.inner
-                    .fail_closed_remote_description_drop(&self.expected_fingerprint);
-            } else {
-                self.inner
-                    .abort_remote_description(&self.expected_fingerprint);
             }
         }
     }
@@ -1736,7 +1693,7 @@ mod backend {
                 }
             };
             let Some(kind) = parse_channel_label(&label) else {
-                tracing::warn!("rejecting data channel with unrecognized label");
+                tracing::warn!(%label, "rejecting data channel with unrecognized label");
                 let _ = dc.close().await;
                 return;
             };
@@ -1915,42 +1872,6 @@ mod backend {
             let _ = self.shutdown_with_state(RtcConnectionState::Failed).await;
             self.abort_remote_description(expected_fingerprint);
             error
-        }
-
-        fn fail_closed_remote_description_drop(
-            self: &Arc<Self>,
-            expected_fingerprint: &DtlsFingerprint,
-        ) {
-            tracing::error!(
-                "remote description future dropped after stack mutation; failing closed"
-            );
-            self.closed.store(true, Ordering::Release);
-            self.cancel.cancel();
-            {
-                let mut remote_state = self
-                    .remote
-                    .lock()
-                    .expect("remote description mutex poisoned");
-                if remote_state.expected_fingerprint.as_ref() == Some(expected_fingerprint) {
-                    remote_state.expected_fingerprint = None;
-                }
-                remote_state.early_candidates.clear();
-            }
-            {
-                let _state_guard = self.state_guard.lock().expect("state mutex poisoned");
-                if !matches!(
-                    *self.state_tx.borrow(),
-                    RtcConnectionState::Failed | RtcConnectionState::Closed
-                ) {
-                    self.state_tx.send_replace(RtcConnectionState::Failed);
-                }
-            }
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let inner = Arc::clone(self);
-                handle.spawn(async move {
-                    let _ = inner.shutdown_with_state(RtcConnectionState::Failed).await;
-                });
-            }
         }
     }
 
@@ -2461,19 +2382,16 @@ mod backend {
             // remote description and start DTLS verification. Otherwise the first
             // connection callback can race the post-install store and report
             // "no expected remote DTLS fingerprint installed".
-            let mut guard = RemoteDescriptionGuard::reserve(&self.inner, expected_fingerprint)?;
-            guard.enter_mutating();
+            self.inner.begin_remote_description(expected_fingerprint)?;
             if let Err(err) = pc.set_remote_description(description).await {
                 // The stack can fail after partially applying the description
                 // and starting media/candidate processing, so the session must
                 // fail closed instead of releasing the reservation for retry.
                 let err = RtcError::InvalidSdp(err.to_string());
-                let err = self
+                return Err(self
                     .inner
                     .fail_remote_description_setup(expected_fingerprint, err)
-                    .await;
-                guard.commit();
-                return Err(err);
+                    .await);
             }
             // Prepare the listener answer and local description before marking
             // the remote description installed. A failure here leaves the
@@ -2508,12 +2426,10 @@ mod backend {
             let signal = match prepared {
                 Ok(signal) => signal,
                 Err(err) => {
-                    let err = self
+                    return Err(self
                         .inner
                         .fail_remote_description_setup(expected_fingerprint, err)
-                        .await;
-                    guard.commit();
-                    return Err(err);
+                        .await);
                 }
             };
             // Mark the remote description installed and drain queued early
@@ -2546,11 +2462,9 @@ mod backend {
                         .inner
                         .shutdown_with_state(RtcConnectionState::Failed)
                         .await;
-                    guard.commit();
                     return Err(RtcError::InvalidRemoteCandidate(err.to_string()));
                 }
             }
-            guard.commit();
             Ok(signal)
         }
 
@@ -2726,7 +2640,7 @@ mod backend {
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err(RtcError::Closed);
             }
-            if id == 0 {
+            if id == 0 || id > MAX_STREAM_ID {
                 return Err(RtcError::InvalidStreamId(id));
             }
             if let Some(violation) = self.inner.local_policy_error() {
@@ -3715,6 +3629,103 @@ mod backend {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn create_stream_channel_enforces_stream_id_bound() {
+            let connector = host_only_session(652, SessionRole::Connector).await;
+            fake_verified_admission(&connector);
+            for invalid in [0, MAX_STREAM_ID + 1, 5000, u64::MAX] {
+                let error = match connector.create_stream_channel(invalid).await {
+                    Ok(_) => panic!("out-of-range stream ID must be rejected"),
+                    Err(error) => error,
+                };
+                assert!(
+                    matches!(error, RtcError::InvalidStreamId(id) if id == invalid),
+                    "{error:?}"
+                );
+            }
+            let valid = connector
+                .create_stream_channel(MAX_STREAM_ID)
+                .await
+                .expect("4096 stream ID must be accepted");
+            assert_eq!(valid.label(), stream_label(MAX_STREAM_ID));
+            assert_eq!(connector.active_stream_count(), 1);
+            valid.close().await.expect("close stream");
+            connector.close().await.expect("close connector");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn malformed_incoming_labels_do_not_close_listener_session() {
+            let listener = host_only_session(653, SessionRole::Listener).await;
+            fake_verified_admission(&listener);
+            let pc = listener.inner.pc().expect("listener pc");
+            for invalid in [
+                "mxcat.v1.tcp.4097",
+                "mxcat.v1.tcp.5000",
+                "mxcat.v1.tcp.01",
+                "mxcat.v1.tcp.",
+                "not-a-mxcat-label",
+            ] {
+                let dc = pc
+                    .create_data_channel(
+                        invalid,
+                        Some(RTCDataChannelInit {
+                            ordered: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .expect("data channel");
+                listener.inner.handle_incoming_data_channel(dc).await;
+                assert!(
+                    !listener.inner.closed.load(Ordering::Acquire),
+                    "malformed label {invalid:?} closed the listener session"
+                );
+                assert_eq!(
+                    listener.active_stream_count(),
+                    0,
+                    "malformed label {invalid:?} reserved a stream"
+                );
+                assert!(
+                    listener
+                        .inner
+                        .streams
+                        .lock()
+                        .expect("stream bookkeeping mutex poisoned")
+                        .used_ids
+                        .is_empty(),
+                    "malformed label {invalid:?} leaked a stream ID"
+                );
+                let accepted =
+                    tokio::time::timeout(Duration::from_millis(50), listener.next_stream_channel())
+                        .await;
+                assert!(
+                    accepted.is_err(),
+                    "malformed label {invalid:?} was queued for acceptance"
+                );
+            }
+
+            let valid_dc = pc
+                .create_data_channel(
+                    &stream_label(1),
+                    Some(RTCDataChannelInit {
+                        ordered: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .expect("valid data channel");
+            listener.inner.handle_incoming_data_channel(valid_dc).await;
+            let accepted =
+                tokio::time::timeout(Duration::from_secs(2), listener.next_stream_channel())
+                    .await
+                    .expect("accept timeout")
+                    .expect("valid stream accepted after malformed channels");
+            assert_eq!(accepted.label(), stream_label(1));
+            assert!(!listener.inner.closed.load(Ordering::Acquire));
+            accepted.close().await.expect("close accepted");
+            listener.close().await.expect("close listener");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn stream_bookkeeping_prunes_dead_channels_and_bounds_ids() {
             let mut bookkeeping = StreamBookkeeping::new();
             for id in 1..=MAX_TRACKED_STREAM_IDS as u64 {
@@ -3908,71 +3919,6 @@ mod backend {
                 Err(RtcError::UnsolicitedReoffer)
             ));
             let _ = session.close().await;
-        }
-
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn remote_description_guard_clears_pre_mutation_drop_and_fails_closed_post_mutation()
-        {
-            let connector = host_only_session(721, SessionRole::Connector).await;
-            let listener = host_only_session(721, SessionRole::Listener).await;
-            let offer = connector.create_offer().await.expect("offer");
-            let expected = offer.fingerprint.clone();
-
-            let timed_out = tokio::time::timeout(Duration::from_millis(10), async {
-                let _guard = RemoteDescriptionGuard::reserve(&listener.inner, &expected)
-                    .expect("reserve remote description");
-                std::future::pending::<()>().await;
-            })
-            .await;
-            assert!(
-                timed_out.is_err(),
-                "pending pre-mutation future must time out"
-            );
-            {
-                let remote_state = listener
-                    .inner
-                    .remote
-                    .lock()
-                    .expect("remote description mutex poisoned");
-                assert!(
-                    remote_state.expected_fingerprint.is_none(),
-                    "dropping before stack mutation must release the reservation"
-                );
-                assert!(!remote_state.installed);
-            }
-            assert!(!listener.inner.closed.load(Ordering::Acquire));
-            assert_ne!(listener.connection_state(), RtcConnectionState::Failed);
-
-            let timed_out = tokio::time::timeout(Duration::from_millis(10), async {
-                let mut guard = RemoteDescriptionGuard::reserve(&listener.inner, &expected)
-                    .expect("retry reservation after pre-mutation drop");
-                guard.enter_mutating();
-                std::future::pending::<()>().await;
-            })
-            .await;
-            assert!(
-                timed_out.is_err(),
-                "pending post-mutation future must time out"
-            );
-            wait_failed_closed(&listener).await;
-            assert_eq!(listener.connection_state(), RtcConnectionState::Failed);
-            assert!(listener.inner.closed.load(Ordering::Acquire));
-            {
-                let remote_state = listener
-                    .inner
-                    .remote
-                    .lock()
-                    .expect("remote description mutex poisoned");
-                assert!(remote_state.expected_fingerprint.is_none());
-                assert!(remote_state.early_candidates.is_empty());
-                assert!(!remote_state.installed);
-            }
-            assert!(matches!(
-                listener.inner.begin_remote_description(&expected),
-                Err(RtcError::Closed)
-            ));
-            let _ = listener.close().await;
-            let _ = connector.close().await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -323,7 +323,41 @@ if grep -Fq -- '- `Classpath-exception-2.0`: ' "$notices"; then
   printf 'package-release selftest: WITH exception was treated as a license id\n' >&2
   exit 1
 fi
-licenses_tar="$exception_out/mxcat-0.1.0-licenses-x86_64-unknown-linux-musl.tar.gz"
+workspace_version="$(git -C "$repo_root" show HEAD:Cargo.toml | python3 -c '
+import re
+import sys
+text = sys.stdin.read()
+section = re.search(r"^\[workspace\.package\][ \t]*\r?\n(.*?)(?=^\[|\Z)", text, re.M | re.S)
+if not section:
+    raise SystemExit("package-release selftest: workspace.package section missing")
+match = re.search(r"^\s*version\s*=\s*[\"\x27]([^\"\x27]+)[\"\x27]", section.group(1), re.M)
+if not match:
+    raise SystemExit("package-release selftest: workspace.package.version missing")
+print(match.group(1))
+')"
+[[ -n "$workspace_version" ]] || {
+  printf 'package-release selftest: could not determine workspace version\n' >&2
+  exit 1
+}
+expected_licenses_archive="mxcat-${workspace_version}-licenses-x86_64-unknown-linux-musl.tar.gz"
+licenses_tar="$exception_out/$expected_licenses_archive"
+if [[ ! -f "$licenses_tar" ]]; then
+  shopt -s nullglob
+  candidates=("$exception_out"/mxcat-*-licenses-x86_64-unknown-linux-musl.tar.gz)
+  shopt -u nullglob
+  if ((${#candidates[@]} == 0)); then
+    printf 'package-release selftest: no licenses archive for x86_64-unknown-linux-musl in %s (expected %s)\n' \
+      "$exception_out" "$expected_licenses_archive" >&2
+  else
+    found=""
+    for candidate in "${candidates[@]}"; do
+      found+="${found:+, }$(basename -- "$candidate")"
+    done
+    printf 'package-release selftest: expected licenses archive %s, found %s\n' \
+      "$expected_licenses_archive" "$found" >&2
+  fi
+  exit 1
+fi
 license_entries="$(tar -tzf "$licenses_tar")"
 grep -q 'texts/GPL-2\.0-only\.txt' <<<"$license_entries"
 if grep -q 'Classpath-exception-2\.0' <<<"$license_entries"; then

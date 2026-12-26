@@ -258,7 +258,6 @@ enum FailClosedOutcome {
 
 enum PersistOutcome {
     Installed(StoredCredentials),
-    Locked,
     Superseded(Option<StoredCredentials>),
     Failed(crate::store::StoreError),
 }
@@ -531,8 +530,12 @@ impl EngineInner {
             self.revoke_refresh_owner();
         }
         let deletion_error = store.and_then(|store| {
-            self.delete_credentials_fail_closed(store.as_ref(), cleared_fingerprint)
-                .err()
+            self.delete_credentials_fail_closed(
+                store.as_ref(),
+                cleared_fingerprint,
+                super::LockedDeletionPolicy::Delete,
+            )
+            .err()
         });
         let status = if deletion_error.is_some() {
             AuthRefreshStatus::FailedClosed {
@@ -812,7 +815,6 @@ impl EngineInner {
                     .await;
                 match persist {
                     PersistOutcome::Installed(credentials) => Ok(credentials),
-                    PersistOutcome::Locked => Err(self.locked_refresh_error()),
                     PersistOutcome::Superseded(current) => superseded_result(current),
                     PersistOutcome::Failed(error) => {
                         self.fail_refresh_closed(
@@ -874,7 +876,6 @@ impl EngineInner {
                     .await;
                 match persist {
                     PersistOutcome::Installed(_) => Err(EngineError::Backend(message)),
-                    PersistOutcome::Locked => Err(self.locked_refresh_error()),
                     PersistOutcome::Superseded(current) => superseded_result(current),
                     PersistOutcome::Failed(error) => {
                         self.fail_refresh_closed(
@@ -954,48 +955,25 @@ impl EngineInner {
             (None, _) => false,
         };
         if let SnapshotCheck::Superseded(current) = check_refresh_snapshot_locked(&auth, observed) {
-            return PersistOutcome::Superseded(current);
-        }
-        if backend_changed {
-            return PersistOutcome::Superseded(auth.credentials.clone());
-        }
-        let identity = backend_session
-            .as_ref()
-            .map(|session| session.identity.clone())
-            .or_else(|| auth.own_identity.clone());
-        let generation = backend_session
-            .map(|session| session.generation)
-            .or(auth.own_session_generation);
-        let install = |auth: &mut AuthState, credentials: StoredCredentials| {
+            PersistOutcome::Superseded(current)
+        } else if backend_changed {
+            PersistOutcome::Superseded(auth.credentials.clone())
+        } else if let Err(error) = store.save_credentials(&credentials) {
+            PersistOutcome::Failed(error)
+        } else {
+            let identity = backend_session
+                .as_ref()
+                .map(|session| session.identity.clone())
+                .or_else(|| auth.own_identity.clone());
+            let generation = backend_session
+                .map(|session| session.generation)
+                .or(auth.own_session_generation);
             auth.credentials = Some(credentials.clone());
-            auth.own_identity = identity.clone();
+            auth.own_identity = identity;
             auth.own_session_generation = generation;
             auth.bump_credentials_epoch();
-            credentials
-        };
-        // Lock holds session_restore_lock across store.lock(), so a locked
-        // store here means Lock won the race with an in-flight backend
-        // refresh. Keep the rotated credentials in memory so the single-use
-        // refresh token is not lost and pause instead of failing closed.
-        if store.is_locked() {
-            let _ = install(&mut auth, credentials);
-            return PersistOutcome::Locked;
+            PersistOutcome::Installed(credentials)
         }
-        match store.save_credentials(&credentials) {
-            Ok(()) => PersistOutcome::Installed(install(&mut auth, credentials)),
-            Err(_) if store.is_locked() => {
-                let _ = install(&mut auth, credentials);
-                PersistOutcome::Locked
-            }
-            Err(error) => PersistOutcome::Failed(error),
-        }
-    }
-
-    fn locked_refresh_error(&self) -> EngineError {
-        if !self.auth_refresh_status().is_terminal() {
-            self.set_auth_refresh_status(AuthRefreshStatus::Locked);
-        }
-        EngineError::StoreLocked("profile store is locked; refresh paused".into())
     }
 }
 

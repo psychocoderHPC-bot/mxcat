@@ -30,7 +30,7 @@ pub use adapter::{
 pub use channels::Channel;
 pub use channels::{
     CONTROL_LABEL, ChannelConfig, ChannelError, ChannelKind, ConfigError, CreditConfig,
-    DEFAULT_MAX_FRAME_BYTES, STREAM_LABEL_PREFIX, SessionLimits, control_label,
+    DEFAULT_MAX_FRAME_BYTES, MAX_STREAM_ID, STREAM_LABEL_PREFIX, SessionLimits, control_label,
     parse_channel_label, stream_label,
 };
 pub use network::{

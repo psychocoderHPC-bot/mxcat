@@ -935,23 +935,32 @@ async fn call_with_unlock(
 ) -> Result<IpcResult, mxcat_runtime::IpcError> {
     match call_or_interrupt(client, request.clone(), cancel).await {
         Err(error) if error.code == "STORE_LOCKED" => {
-            let passphrase =
-                match prompt_passphrase_signal("Matrix profile store passphrase: ", cancel).await {
-                    Ok(Some(passphrase)) => passphrase,
-                    Ok(None) => return Err(error),
-                    Err(event) if event.code == "INTERRUPTED" => {
-                        return Err(interrupted_ipc_error());
-                    }
-                    Err(event) if event.code == totp::INVALID_REQUEST => {
-                        return Err(mxcat_runtime::IpcError::invalid_request(event.message));
-                    }
-                    Err(_) => return Err(error),
-                };
-            call_or_interrupt(client, IpcRequest::Unlock { passphrase }, cancel).await?;
+            unlock_locked_store(client, error, cancel).await?;
             call_or_interrupt(client, request, cancel).await
         }
         other => other,
     }
+}
+
+async fn unlock_locked_store(
+    client: &mut IpcClient,
+    locked_error: mxcat_runtime::IpcError,
+    cancel: &CancellationToken,
+) -> Result<(), mxcat_runtime::IpcError> {
+    let passphrase =
+        match prompt_passphrase_signal("Matrix profile store passphrase: ", cancel).await {
+            Ok(Some(passphrase)) => passphrase,
+            Ok(None) => return Err(locked_error),
+            Err(event) if event.code == "INTERRUPTED" => {
+                return Err(interrupted_ipc_error());
+            }
+            Err(event) if event.code == totp::INVALID_REQUEST => {
+                return Err(mxcat_runtime::IpcError::invalid_request(event.message));
+            }
+            Err(_) => return Err(locked_error),
+        };
+    call_or_interrupt(client, IpcRequest::Unlock { passphrase }, cancel).await?;
+    Ok(())
 }
 
 const MANAGEMENT_CODE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -1000,6 +1009,33 @@ async fn prompt_passphrase_signal(
         Err(client::PromptInterrupted) => {
             Err(interrupted_event("interrupted; no input was accepted"))
         }
+    }
+}
+
+/// Acquire a TOTP code and, after an on-demand unlocked retry, prompt for a
+/// fresh code instead of replaying the pre-unlock one.
+async fn call_with_unlock_and_fresh_code<F>(
+    client: &mut IpcClient,
+    prompt: &str,
+    cancel: &CancellationToken,
+    build: F,
+) -> Result<IpcResult, ErrorEvent>
+where
+    F: Fn(SecretText) -> IpcRequest,
+{
+    let code = acquire_tty_code(prompt.to_owned(), MANAGEMENT_CODE_TIMEOUT, cancel).await?;
+    match call_or_interrupt(client, build(code), cancel).await {
+        Ok(result) => Ok(result),
+        Err(error) if error.code == "STORE_LOCKED" => {
+            unlock_locked_store(client, error, cancel)
+                .await
+                .map_err(|error| render::error_event_from_ipc(&error))?;
+            let code = acquire_tty_code(prompt.to_owned(), MANAGEMENT_CODE_TIMEOUT, cancel).await?;
+            call_or_interrupt(client, build(code), cancel)
+                .await
+                .map_err(|error| render::error_event_from_ipc(&error))
+        }
+        Err(error) => Err(render::error_event_from_ipc(&error)),
     }
 }
 
@@ -1333,22 +1369,17 @@ async fn run_totp_management(
             }
         },
         TotpAction::Verify { name } => {
-            let code = match acquire_tty_code(
-                format!("Authenticator code for {name} [input hidden]: "),
-                MANAGEMENT_CODE_TIMEOUT,
-                cancel,
-            )
-            .await
-            {
-                Ok(code) => code,
-                Err(event) => return write_stderr_error(output, &event),
-            };
-            match call_with_unlock(client, IpcRequest::TotpVerify { name, code }, cancel).await {
-                Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
-                Err(error) => {
-                    let event = render::error_event_from_ipc(&error);
-                    write_stderr_error(output, &event)
+            let prompt = format!("Authenticator code for {name} [input hidden]: ");
+            let result = call_with_unlock_and_fresh_code(client, &prompt, cancel, |code| {
+                IpcRequest::TotpVerify {
+                    name: name.clone(),
+                    code,
                 }
+            })
+            .await;
+            match result {
+                Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
+                Err(event) => write_stderr_error(output, &event),
             }
         }
         TotpAction::Rotate {
@@ -1432,32 +1463,18 @@ async fn run_totp_management(
             {
                 return write_stderr_error(output, &event);
             }
-            let code = match acquire_tty_code(
-                format!("Authenticator code for {name} [input hidden]: "),
-                MANAGEMENT_CODE_TIMEOUT,
-                cancel,
-            )
-            .await
-            {
-                Ok(code) => code,
-                Err(event) => return write_stderr_error(output, &event),
-            };
-            match call_with_unlock(
-                client,
+            let prompt = format!("Authenticator code for {name} [input hidden]: ");
+            let result = call_with_unlock_and_fresh_code(client, &prompt, cancel, |code| {
                 IpcRequest::TotpRemove {
-                    name,
+                    name: name.clone(),
                     code,
                     confirmed: true,
-                },
-                cancel,
-            )
-            .await
-            {
-                Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
-                Err(error) => {
-                    let event = render::error_event_from_ipc(&error);
-                    write_stderr_error(output, &event)
                 }
+            })
+            .await;
+            match result {
+                Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
+                Err(event) => write_stderr_error(output, &event),
             }
         }
         TotpAction::Bind { service, factor } => {
@@ -1816,10 +1833,13 @@ fn interactive_required(output: &Output, detail: &str) -> i32 {
     write_stderr_error(output, &event)
 }
 
-fn emit_verify_waiting(output: &Output, state: &str) -> Result<(), StdoutError> {
+fn emit_verify_waiting(output: &Output, state: &str) -> i32 {
     let event = ResultEvent::new("verify_waiting", verification_waiting_message(state));
     let text = output.result_text(&event);
-    emit_stdout(output, &text)
+    match emit_stdout(output, &text) {
+        Ok(()) => EXIT_SUCCESS,
+        Err(error) => error.into_status(output),
+    }
 }
 
 async fn run_verify(
@@ -1849,8 +1869,11 @@ async fn run_verify(
     };
     let mut last_state = match &start {
         IpcResult::VerifyWaiting { state, .. } => {
-            if !quiet && let Err(error) = emit_verify_waiting(output, state) {
-                return error.into_status(output);
+            if !quiet {
+                let status = emit_verify_waiting(output, state);
+                if status != EXIT_SUCCESS {
+                    return status;
+                }
             }
             Some(state.clone())
         }
@@ -1886,8 +1909,11 @@ async fn run_verify(
         match poll {
             IpcResult::VerifyWaiting { state, .. } => {
                 if last_state.as_deref() != Some(state.as_str()) {
-                    if !quiet && let Err(error) = emit_verify_waiting(output, &state) {
-                        return error.into_status(output);
+                    if !quiet {
+                        let status = emit_verify_waiting(output, &state);
+                        if status != EXIT_SUCCESS {
+                            return status;
+                        }
                     }
                     last_state = Some(state);
                 }
@@ -1902,14 +1928,7 @@ async fn run_verify(
                 emojis, decimals, ..
             } => {
                 if prompted {
-                    cancel_verification(client, &device).await;
-                    let event = ErrorEvent::new(
-                        "VERIFICATION_UNSUPPORTED",
-                        format!(
-                            "daemon returned a repeated SAS verification prompt for device {device} after confirmation"
-                        ),
-                    );
-                    return write_stderr_error(output, &event);
+                    continue;
                 }
                 if !quiet {
                     let event = ResultEvent::new(
@@ -1975,8 +1994,11 @@ async fn run_verify(
                 };
                 if let IpcResult::VerifyWaiting { state, .. } = &response {
                     if last_state.as_deref() != Some(state.as_str()) {
-                        if !quiet && let Err(error) = emit_verify_waiting(output, state) {
-                            return error.into_status(output);
+                        if !quiet {
+                            let status = emit_verify_waiting(output, state);
+                            if status != EXIT_SUCCESS {
+                                return status;
+                            }
                         }
                         last_state = Some(state.clone());
                     }
