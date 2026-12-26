@@ -277,59 +277,147 @@ pub struct LocalMessage {
     /// Exact selected service name.
     pub service: ServiceName,
     /// Correlates a reply to a prior message.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub request_id: Option<RequestId>,
     /// Listener generation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub instance: Option<InstanceId>,
     /// One connect attempt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub attempt: Option<AttemptId>,
     /// Granted session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub session: Option<SessionId>,
     /// Offer TCP port.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub port: Option<Port>,
     /// Offer sharing mode.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub mode: Option<ServiceMode>,
     /// Offer availability.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub availability: Option<Availability>,
     /// Busy or reject reason.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub reason: Option<RefusalReason>,
     /// Optional busy/reject retry delay.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub retry_after_ms: Option<DurationMs>,
     /// Grant local authorization method marker.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub auth_method: Option<LocalAuthorizationMethod>,
     /// Handshake reservation deadline.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub handshake_limit_ms: Option<DurationMs>,
     /// Heartbeat interval.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub heartbeat_ms: Option<DurationMs>,
     /// Lease timeout.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub lease_timeout_ms: Option<DurationMs>,
     /// Inline SDP.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub sdp: Option<SdpText>,
     /// Fragmented SDP part.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub sdp_fragment: Option<SdpFragment>,
     /// DTLS fingerprints matching the SDP.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub dtls_fingerprints: Option<Vec<DtlsFingerprint>>,
     /// Batched ICE candidates.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub candidates: Option<Vec<IceCandidate>>,
     /// ICE generation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub ice_generation: Option<IceGeneration>,
+}
+
+/// Deserialize a present optional field while rejecting explicit JSON `null`.
+///
+/// `Option<T>` maps JSON `null` to `None`, which would make a present key
+/// indistinguishable from an absent one. `#[serde(default)]` still supplies
+/// `None` when the key is omitted.
+fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    match Option::<T>::deserialize(deserializer)? {
+        Some(value) => Ok(Some(value)),
+        None => Err(serde::de::Error::custom("optional field must not be null")),
+    }
 }
 
 const LOCAL_MESSAGE_FIELDS: usize = 18;

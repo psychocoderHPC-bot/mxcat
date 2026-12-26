@@ -671,6 +671,79 @@ async fn manual_transport_duplicate_id_and_invalid_label_are_rejected() {
     let _ = target_task.await;
 }
 
+#[tokio::test]
+async fn listener_survives_per_channel_invalid_label_errors_and_releases_budget() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let target_task = tokio::spawn(echo_target(target_listener));
+    let manual = Arc::new(ManualTransport::new());
+    let (_, _, generation) = authorized_session(37, 1);
+    let (listener_auth, _, _) = authorized_session(38, 1);
+    let pin = pin_literal_target(target_addr, generation, Duration::from_secs(5));
+    let listener = ListenerSession::new(
+        Arc::clone(&manual) as Arc<dyn StreamTransport>,
+        listener_auth,
+        generation,
+        loopback_bind(41005),
+        pin,
+        "127.0.0.1".parse().expect("loopback IP"),
+        fast_config(),
+    )
+    .expect("listener session");
+
+    // Per-channel invalid-label errors (including an oversize stream id) must
+    // not stop the session; the listener keeps accepting later channels.
+    manual.inject_error(TransportError::InvalidLabel {
+        label: stream_label(MAX_STREAM_ID + 1),
+    });
+    manual.inject_error(TransportError::InvalidLabel {
+        label: "mxcat.v1.tcp.01".to_owned(),
+    });
+    let mut valid = manual.connect_peer(1, stream_label(1));
+    valid
+        .send(Frame::Open {
+            receive_credit: INITIAL_RECEIVE_WINDOW,
+        })
+        .await
+        .expect("send valid OPEN");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), valid.recv())
+            .await
+            .expect("OPEN_OK timeout")
+            .expect("valid recv")
+            .expect("valid frame"),
+        Frame::OpenOk {
+            receive_credit: INITIAL_RECEIVE_WINDOW
+        }
+    );
+    wait_for(
+        "one active stream after rejected channels",
+        Duration::from_secs(2),
+        || listener.active_streams() == 1,
+    )
+    .await;
+    assert_eq!(
+        listener.session_reserved_bytes(),
+        INITIAL_RECEIVE_WINDOW as usize
+    );
+    assert!(!listener.is_stopped());
+    assert_eq!(listener.stop_reason(), None);
+
+    let _ = valid.close().await;
+    tokio::time::timeout(Duration::from_secs(3), listener.wait_idle())
+        .await
+        .expect("listener idle timeout");
+    assert_eq!(listener.active_streams(), 0);
+    assert_eq!(listener.session_reserved_bytes(), 0);
+    assert_eq!(listener.daemon_reserved_bytes(), 0);
+    assert!(!listener.is_stopped());
+    assert_eq!(listener.stop_reason(), None);
+    listener.shutdown().await;
+    assert_eq!(listener.tracked_tasks(), 0);
+    target_task.abort();
+    let _ = target_task.await;
+}
+
 async fn raw_open(transport: &MemoryTransport, id: u64) -> mxcat_tcp::StreamChannel {
     let channel = transport.open_stream(id).await.expect("open raw stream");
     assert_eq!(channel.label(), stream_label(id));

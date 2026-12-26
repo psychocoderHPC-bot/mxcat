@@ -3271,4 +3271,84 @@ mod tests {
         assert!(!registry.jobs[&second_id].subscribers.contains_key(&7));
         assert!(registry.jobs[&second_id].subscribers.contains_key(&8));
     }
+
+    #[tokio::test]
+    async fn start_job_reports_daemon_failure_when_actor_aborted_before_ack() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-start-job-abort-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = crate::store::ProfilePaths {
+            profile: "test".to_owned(),
+            config_path: base.join("config.toml"),
+            state_root: base.join("state"),
+            profile_state_dir: base.join("state/test"),
+            runtime_base: base.join("runtime"),
+            runtime_root: base.join("runtime/mxcat"),
+            runtime_dir: base.join("runtime/mxcat/test"),
+            socket_path: base.join("runtime/mxcat/test/daemon.sock"),
+            lock_path: base.join("runtime/mxcat/test/daemon.lock"),
+        };
+        let engine = crate::engine::RuntimeEngine::production();
+        let store: Arc<dyn StateStore> = Arc::new(EmptyTestStore);
+        let ctx = EngineContext {
+            profile: "test".to_owned(),
+            paths,
+            store,
+            connection_id: 7,
+            peer_uid: 1000,
+            strict_isolation: false,
+            local_test_harness: false,
+        };
+        let job = JobContext {
+            job_id: "l1".to_owned(),
+            name: "foo".to_owned(),
+            role: JobRole::Listener,
+            owner_connection_id: 7,
+        };
+        let spec = JobSpec::Listen(ListenRequest {
+            name: "foo".to_owned(),
+            target: "127.0.0.1:18080".to_owned(),
+            mode: crate::ipc::ListenerModeWire::Exclusive,
+            max_clients: None,
+            heartbeat_ms: 20_000,
+            timeout_ms: 120_000,
+            handshake_timeout_ms: 30_000,
+            ice: crate::ipc::IcePolicyWire {
+                no_stun: true,
+                turn: crate::ipc::TurnModeWire::Off,
+                relay_only: false,
+                ..crate::ipc::IcePolicyWire::default()
+            },
+        });
+        let events = JobEventSender {
+            registry: Arc::new(Mutex::new(JobRegistry::new())),
+            job_id: "l1".to_owned(),
+        };
+        let mut future =
+            std::pin::pin!(engine.start_job(&ctx, job, spec, CancellationToken::new(), events));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            future.as_mut().poll(&mut cx).is_pending(),
+            "start_job must wait for actor acknowledgement"
+        );
+        engine.abort_actor_for_test();
+        tokio::task::yield_now().await;
+        let error = match future.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(error)) => error,
+            std::task::Poll::Ready(Ok(())) => {
+                panic!("aborted actor must not report a clean job end")
+            }
+            std::task::Poll::Pending => {
+                panic!("closed actor channels must resolve start_job")
+            }
+        };
+        assert_eq!(error.code, "DAEMON_FAILURE");
+        assert_eq!(error.message, "engine actor stopped");
+        assert_eq!(error.exit_code(), 9);
+    }
 }

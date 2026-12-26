@@ -1511,6 +1511,11 @@ impl RuntimeEngine {
         self.inner.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn abort_actor_for_test(&self) {
+        self.inner.abort_actor();
+    }
+
     /// Wait for engine shutdown cancellation up to `timeout`.
     pub async fn wait_idle_timeout(&self, timeout: Duration) -> bool {
         tokio::time::timeout(timeout, self.inner.shutdown_token.cancelled())
@@ -1987,12 +1992,14 @@ impl EngineHandler for RuntimeEngine {
             })
             .await
             .map_err(|_| IpcError::daemon_failure("engine actor stopped"))?;
-            let _ = start_rx.await;
+            start_rx
+                .await
+                .map_err(|_| IpcError::daemon_failure("engine actor stopped"))?;
             drop(lifecycle);
             match reply_rx.await {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(error)) => Err(error),
-                Err(_) => Ok(()),
+                Err(_) => Err(IpcError::daemon_failure("engine actor stopped")),
             }
         })
     }
