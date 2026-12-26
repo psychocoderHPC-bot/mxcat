@@ -959,14 +959,14 @@ async fn wait_sender_capacity(sender: &mpsc::Sender<Frame>, expected: usize, wha
 }
 
 #[tokio::test]
-async fn high_water_read_pause_bounds_inbound_queue_and_resumes_below_low_water() {
+async fn high_water_drains_bounded_inbound_queue_and_replenishes_after_tcp_writes() {
     let config = StreamConfig::default();
     let chunk = 16 * 1024usize;
     assert_eq!(config.initial_receive_window, INITIAL_RECEIVE_WINDOW);
     // Small duplex buffer stalls the TCP writer while the peer sends four
     // 16 KiB frames (the full 64 KiB initial receive credit).
-    let (fwd, client_io) = spawn_single_with_duplex(config, 1024, 8).await;
-    let (mut client_read, mut client_write) = tokio::io::split(client_io);
+    let (mut fwd, client_io) = spawn_single_with_duplex(config, 1024, 8).await;
+    let (mut client_read, _client_write) = tokio::io::split(client_io);
     for _ in 0..4 {
         fwd.peer_tx
             .send(Frame::Data(vec![0xAB; chunk]))
@@ -974,53 +974,33 @@ async fn high_water_read_pause_bounds_inbound_queue_and_resumes_below_low_water(
             .expect("send inbound DATA");
     }
 
-    // Three frames reach the 48 KiB high-water mark; the fourth stays queued
-    // in the transport channel because reads pause there.
-    wait_sender_capacity(&fwd.peer_tx, 7, "three frames accepted then paused").await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(
-        fwd.peer_tx.capacity(),
-        7,
-        "fourth frame must not be read while reads are paused at high water"
-    );
+    // All four frames exceed high water but fit exactly in the advertised
+    // receive window, so they are drained into the bounded pending queue
+    // instead of staying in the transport channel behind control frames.
+    wait_sender_capacity(&fwd.peer_tx, 8, "full receive window drained").await;
+    expect_no_frame(&mut fwd.peer_rx, Duration::from_millis(80)).await;
 
-    // Drain exactly one frame. Queue occupancy reaches the 32 KiB low-water
-    // mark, which is still paused (resume strictly below half).
-    let mut buf = vec![0u8; chunk];
-    client_read
-        .read_exact(&mut buf)
-        .await
-        .expect("drain first frame");
-    assert!(buf.iter().all(|byte| *byte == 0xAB));
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(
-        fwd.peer_tx.capacity(),
-        7,
-        "reads must remain paused at exactly low water"
-    );
+    // Draining TCP lets each chunk complete and return its exact credit.
+    let mut written = 0usize;
+    for _ in 0..4 {
+        let mut buf = vec![0u8; chunk];
+        client_read
+            .read_exact(&mut buf)
+            .await
+            .expect("drain tcp frame");
+        assert!(buf.iter().all(|byte| *byte == 0xAB));
+        written += chunk;
+    }
+    assert_eq!(written, 4 * chunk);
+    let mut credited = 0u32;
+    while credited < written as u32 {
+        match recv_frame(&mut fwd.peer_rx).await {
+            Frame::WindowUpdate { increment } => credited += increment,
+            other => panic!("unexpected frame while draining inbound data: {other:?}"),
+        }
+    }
+    assert_eq!(credited, written as u32);
 
-    // Completing the second frame drops occupancy below low water and resumes
-    // transport reads, consuming the fourth frame.
-    let mut drain = vec![0u8; chunk - 1024];
-    client_read
-        .read_exact(&mut drain)
-        .await
-        .expect("drain second frame");
-    assert!(drain.iter().all(|byte| *byte == 0xAB));
-    wait_sender_capacity(&fwd.peer_tx, 8, "fourth frame read after resume").await;
-
-    // Remaining bytes of all four frames arrive byte-exact without a stall.
-    let mut remaining = vec![0u8; 4 * chunk - chunk - (chunk - 1024)];
-    client_read
-        .read_exact(&mut remaining)
-        .await
-        .expect("drain remaining frames");
-    assert!(remaining.iter().all(|byte| *byte == 0xAB));
-
-    client_write
-        .shutdown()
-        .await
-        .expect("shutdown client write");
     fwd.cancel.cancel();
     let result = tokio::time::timeout(Duration::from_secs(2), fwd.handle)
         .await
@@ -1355,4 +1335,104 @@ async fn data_after_fin_while_pending_data_blocks_tcp_write_is_rejected() {
         recv_frame(&mut fwd.peer_rx).await,
         Frame::Reset(CloseCode::Protocol)
     );
+}
+
+#[tokio::test]
+async fn peer_reset_is_observed_after_high_water_without_fin() {
+    let config = StreamConfig {
+        initial_receive_window: 16,
+        max_data_payload: 4,
+        ..StreamConfig::default()
+    };
+    let (fwd, _client_io) = spawn_single_with_duplex(config, 2, 8).await;
+    for _ in 0..4 {
+        fwd.peer_tx
+            .send(Frame::Data(vec![0x5a; 4]))
+            .await
+            .expect("send inbound DATA");
+    }
+    fwd.peer_tx
+        .send(Frame::Reset(CloseCode::Limit))
+        .await
+        .expect("send inbound RESET");
+    let result = tokio::time::timeout(Duration::from_secs(2), fwd.handle)
+        .await
+        .expect("forwarder timed out with blocked write and RESET behind DATA")
+        .expect("forwarder task panicked");
+    assert!(matches!(result, Err(ForwardError::Reset(CloseCode::Limit))));
+}
+
+#[tokio::test]
+async fn window_update_is_observed_while_reads_paused_unblocks_reverse_direction() {
+    let config = StreamConfig {
+        initial_receive_window: 16,
+        max_data_payload: 4,
+        ..StreamConfig::default()
+    };
+    let (mut fwd, client_io) = spawn_single_with_duplex(config, 2, 16).await;
+    let (_client_read, mut client_write) = tokio::io::split(client_io);
+    client_write
+        .write_all(&[0x77; 16])
+        .await
+        .expect("write initial local data");
+    let mut sent = 0usize;
+    while sent < 16 {
+        match recv_frame(&mut fwd.peer_rx).await {
+            Frame::Data(data) => sent += data.len(),
+            other => panic!("unexpected frame before credit exhaustion: {other:?}"),
+        }
+    }
+    let writer = tokio::spawn(async move {
+        client_write
+            .write_all(&[0x77; 4])
+            .await
+            .expect("write blocked local data");
+        client_write
+            .shutdown()
+            .await
+            .expect("shutdown blocked local write");
+    });
+
+    // Fill the inbound receive window past high water while the unread duplex
+    // target blocks the TCP writer.
+    for _ in 0..4 {
+        fwd.peer_tx
+            .send(Frame::Data(vec![0x33; 4]))
+            .await
+            .expect("send inbound DATA");
+    }
+    wait_sender_capacity(&fwd.peer_tx, 16, "inbound frames drained").await;
+
+    // The reverse direction needs this WINDOW_UPDATE behind the queued DATA.
+    fwd.peer_tx
+        .send(Frame::WindowUpdate { increment: 4 })
+        .await
+        .expect("send reverse WINDOW_UPDATE");
+
+    let mut remaining = Vec::new();
+    let mut saw_fin = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !saw_fin {
+            match fwd.peer_rx.recv().await.expect("transport channel closed") {
+                Frame::Data(data) => remaining.extend_from_slice(&data),
+                Frame::Fin => saw_fin = true,
+                Frame::WindowUpdate { .. } => {}
+                other => panic!("unexpected reverse frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("reverse direction did not make progress");
+    assert_eq!(remaining, vec![0x77; 4]);
+
+    tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .expect("local writer timed out")
+        .expect("local writer panicked");
+    fwd.cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), fwd.handle)
+        .await
+        .expect("cancelled forwarder timed out")
+        .expect("forwarder task panicked");
+    assert!(matches!(result, Err(ForwardError::Cancelled)));
 }

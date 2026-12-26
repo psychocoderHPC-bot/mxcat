@@ -29,6 +29,19 @@ const TOTP_DATA_ARTIFACT: &str = "totp";
 const VAULT_LOCK_FILE: &str = "totp.lock";
 const MAX_METADATA_BYTES: u64 = 1024 * 1024;
 const MAX_VAULT_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
+const AEAD_ALGORITHM: &str = "xchacha20poly1305";
+const KDF_ALGORITHM: &str = "argon2id";
+const ARGON2_VERSION: u32 = 0x13;
+const ARGON2_SALT_LEN: usize = 16;
+const XNONCE_LEN: usize = 24;
+const VAULT_KEY_LEN: usize = 32;
+const AEAD_TAG_LEN: usize = 16;
+const ARGON2_MIN_M_COST_KIB: u32 = 19 * 1024;
+const ARGON2_MAX_M_COST_KIB: u32 = 262_144;
+const ARGON2_MIN_T_COST: u32 = 2;
+const ARGON2_MAX_T_COST: u32 = 16;
+const ARGON2_MIN_P_COST: u32 = 1;
+const ARGON2_MAX_P_COST: u32 = 16;
 
 /// Result of validating listener metadata before policy mutation or acceptance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,10 +56,8 @@ struct AnchorFileMetadata {
     schema_version: u32,
     installation_id: String,
     data_generation: u64,
-    #[allow(dead_code)]
     wrapped_generation: u64,
-    #[allow(dead_code)]
-    proof: serde_json::Value,
+    proof: DataEnvelopeMetadata,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,16 +83,36 @@ struct StoreMarkerMetadata {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DataEnvelopeMetadata {
     schema_version: u32,
     namespace: String,
     generation: u64,
+    aead: String,
+    nonce: String,
+    ciphertext: String,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Argon2ParamsMetadata {
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WrappedKeyMetadata {
     schema_version: u32,
     generation: u64,
+    kdf: String,
+    kdf_version: u32,
+    kdf_params: Argon2ParamsMetadata,
+    salt: String,
+    aead: String,
+    nonce: String,
+    ciphertext: String,
 }
 
 #[derive(Debug, Default)]
@@ -140,6 +171,123 @@ fn path_exists(path: &Path) -> Result<bool, TotpRuntimeError> {
     }
 }
 
+/// Validate canonical padded standard Base64 and return the decoded length.
+fn validate_base64_standard(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    let value = |byte: u8| -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut decoded_len = 0usize;
+    let chunk_count = bytes.len() / 4;
+    for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let last = index + 1 == chunk_count;
+        let _first = value(chunk[0])?;
+        let second = value(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !last || chunk[3] != b'=' || second & 0x0f != 0 {
+                return None;
+            }
+            decoded_len += 1;
+        } else {
+            let third = value(chunk[2])?;
+            if chunk[3] == b'=' {
+                if !last || third & 0x03 != 0 {
+                    return None;
+                }
+                decoded_len += 2;
+            } else {
+                let _fourth = value(chunk[3])?;
+                decoded_len += 3;
+            }
+        }
+    }
+    Some(decoded_len)
+}
+
+fn validate_encoded_len(
+    value: &str,
+    exact: Option<usize>,
+    min: usize,
+) -> Result<(), TotpRuntimeError> {
+    let len = validate_base64_standard(value).ok_or(TotpRuntimeError::Storage)?;
+    if exact.is_some_and(|expected| len != expected) || len < min {
+        return Err(TotpRuntimeError::Storage);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_data_envelope_nonce_ciphertext(
+    nonce: &str,
+    ciphertext: &str,
+) -> Result<(), TotpRuntimeError> {
+    validate_encoded_len(nonce, Some(XNONCE_LEN), XNONCE_LEN)?;
+    validate_encoded_len(ciphertext, None, AEAD_TAG_LEN)?;
+    Ok(())
+}
+
+fn validate_data_envelope(
+    envelope: &DataEnvelopeMetadata,
+    artifact: &str,
+) -> Result<(), TotpRuntimeError> {
+    if envelope.schema_version != TOTP_VAULT_SCHEMA_VERSION {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    if envelope.namespace != artifact || envelope.generation == 0 {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    if envelope.aead != AEAD_ALGORITHM {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    validate_data_envelope_nonce_ciphertext(&envelope.nonce, &envelope.ciphertext)
+}
+
+fn validate_wrapped_key_envelope(envelope: &WrappedKeyMetadata) -> Result<(), TotpRuntimeError> {
+    if envelope.schema_version != TOTP_VAULT_SCHEMA_VERSION {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    if envelope.generation == 0 {
+        return Err(TotpRuntimeError::Storage);
+    }
+    if envelope.kdf != KDF_ALGORITHM || envelope.kdf_version != ARGON2_VERSION {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    let params = &envelope.kdf_params;
+    if params.m_cost_kib < ARGON2_MIN_M_COST_KIB
+        || params.m_cost_kib > ARGON2_MAX_M_COST_KIB
+        || params.t_cost < ARGON2_MIN_T_COST
+        || params.t_cost > ARGON2_MAX_T_COST
+        || params.p_cost < ARGON2_MIN_P_COST
+        || params.p_cost > ARGON2_MAX_P_COST
+        || params.m_cost_kib < params.p_cost.saturating_mul(8)
+    {
+        return Err(TotpRuntimeError::Storage);
+    }
+    if envelope.aead != AEAD_ALGORITHM {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    validate_encoded_len(&envelope.salt, Some(ARGON2_SALT_LEN), ARGON2_SALT_LEN)?;
+    validate_encoded_len(&envelope.nonce, Some(XNONCE_LEN), XNONCE_LEN)?;
+    validate_encoded_len(
+        &envelope.ciphertext,
+        Some(VAULT_KEY_LEN + AEAD_TAG_LEN),
+        VAULT_KEY_LEN + AEAD_TAG_LEN,
+    )?;
+    Ok(())
+}
+
 fn parse_envelope_generation(
     bytes: &[u8],
     artifact: &str,
@@ -148,22 +296,12 @@ fn parse_envelope_generation(
     if is_data {
         let envelope: DataEnvelopeMetadata =
             serde_json::from_slice(bytes).map_err(|_| TotpRuntimeError::Storage)?;
-        if envelope.schema_version != TOTP_VAULT_SCHEMA_VERSION {
-            return Err(TotpRuntimeError::Incompatible);
-        }
-        if envelope.namespace != artifact || envelope.generation == 0 {
-            return Err(TotpRuntimeError::Incompatible);
-        }
+        validate_data_envelope(&envelope, artifact)?;
         Ok(envelope.generation)
     } else {
         let envelope: WrappedKeyMetadata =
             serde_json::from_slice(bytes).map_err(|_| TotpRuntimeError::Storage)?;
-        if envelope.schema_version != TOTP_VAULT_SCHEMA_VERSION {
-            return Err(TotpRuntimeError::Incompatible);
-        }
-        if envelope.generation == 0 {
-            return Err(TotpRuntimeError::Storage);
-        }
+        validate_wrapped_key_envelope(&envelope)?;
         Ok(envelope.generation)
     }
 }
@@ -204,6 +342,11 @@ fn inspect_vault_artifact(
         return Err(TotpRuntimeError::Storage);
     }
     if let Some(backup_bytes) = read_private_file_limited(&backup_path, MAX_VAULT_ARTIFACT_BYTES)? {
+        if !is_data {
+            // VaultStore rejects any retained wrapped-key backup; a backup
+            // envelope would still unwrap with a superseded passphrase.
+            return Err(TotpRuntimeError::Storage);
+        }
         let backup_generation = parse_envelope_generation(&backup_bytes, artifact, is_data)?;
         if backup_generation > marker.generation {
             return Err(TotpRuntimeError::Storage);
@@ -267,6 +410,16 @@ fn load_anchor_metadata(path: &Path) -> Result<Option<AnchorFileMetadata>, TotpR
     {
         return Err(TotpRuntimeError::Storage);
     }
+    if anchor.proof.schema_version != TOTP_VAULT_SCHEMA_VERSION {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    if anchor.proof.namespace != "anchor" || anchor.proof.generation != anchor.data_generation {
+        return Err(TotpRuntimeError::Storage);
+    }
+    if anchor.proof.aead != AEAD_ALGORITHM {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    validate_data_envelope_nonce_ciphertext(&anchor.proof.nonce, &anchor.proof.ciphertext)?;
     Ok(Some(anchor))
 }
 

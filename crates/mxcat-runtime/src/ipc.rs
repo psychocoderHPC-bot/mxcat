@@ -3732,6 +3732,57 @@ async fn write_ipc_event<W: AsyncWrite + Unpin>(
     .await
 }
 
+fn is_local_frame_error(error: &IpcError) -> bool {
+    matches!(error.code.as_str(), "OVERSIZED_FRAME" | "MALFORMED_FRAME")
+}
+
+/// Deliver one asynchronous event without tearing down the connection when
+/// the event cannot be encoded within the IPC frame bound. Transport failures
+/// still close the connection.
+async fn deliver_ipc_event<W: AsyncWrite + Unpin>(writer: &mut W, event: IpcEvent) -> bool {
+    match write_ipc_event(writer, event).await {
+        Ok(()) => true,
+        Err(error) if is_local_frame_error(&error) => {
+            tracing::warn!(
+                code = %error.code,
+                "dropping oversized or unencodable IPC event without closing the connection"
+            );
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+enum ResponseWriteOutcome {
+    Delivered(Box<IpcResponse>),
+    Failed,
+}
+
+/// Write one response frame. Serialization and frame-bound failures happen
+/// before any header is written, so they are converted into a bounded
+/// structured error response with the same request ID and keep the
+/// connection usable. Transport failures end the connection.
+async fn deliver_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: ResponseFrame,
+) -> ResponseWriteOutcome {
+    match write_serialized(writer, &response).await {
+        Ok(()) => ResponseWriteOutcome::Delivered(Box::new(response.response)),
+        Err(error) if is_local_frame_error(&error) => {
+            let error_response = ResponseFrame {
+                protocol: IPC_PROTOCOL_VERSION,
+                id: response.id,
+                response: IpcResponse::Error { error },
+            };
+            match write_serialized(writer, &error_response).await {
+                Ok(()) => ResponseWriteOutcome::Delivered(Box::new(error_response.response)),
+                Err(_) => ResponseWriteOutcome::Failed,
+            }
+        }
+        Err(_) => ResponseWriteOutcome::Failed,
+    }
+}
+
 async fn recv_critical(rx: &mut Option<mpsc::Receiver<IpcEvent>>) -> Option<IpcEvent> {
     match rx {
         Some(receiver) => receiver.recv().await,
@@ -3821,7 +3872,7 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
             maybe_critical = recv_critical(&mut priority_rx), if priority_open => {
                 match maybe_critical {
                     Some(event) => {
-                        if write_ipc_event(&mut writer, event).await.is_err() {
+                        if !deliver_ipc_event(&mut writer, event).await {
                             break 'connection;
                         }
                     }
@@ -3832,7 +3883,7 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
             maybe_event = event_rx.recv(), if events_open => {
                 match maybe_event {
                     Some(event) => {
-                        if write_ipc_event(&mut writer, event).await.is_err() {
+                        if !deliver_ipc_event(&mut writer, event).await {
                             break 'connection;
                         }
                     }
@@ -3959,7 +4010,7 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
                     maybe_critical = recv_critical(&mut priority_rx), if priority_open => {
                         match maybe_critical {
                             Some(event) => {
-                                if write_ipc_event(&mut writer, event).await.is_err() {
+                                if !deliver_ipc_event(&mut writer, event).await {
                                     break None;
                                 }
                             }
@@ -3969,7 +4020,7 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
                     maybe_event = event_rx.recv(), if events_open => {
                         match maybe_event {
                             Some(event) => {
-                                if write_ipc_event(&mut writer, event).await.is_err() {
+                                if !deliver_ipc_event(&mut writer, event).await {
                                     break None;
                                 }
                             }
@@ -3982,21 +4033,43 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
         let Some(reply) = reply else {
             break 'connection;
         };
-        if let Some(private) = reply.private
-            && (private.request_id() != &id
-                || write_private_frame(&mut writer, &private).await.is_err())
-        {
-            break;
+        if let Some(private) = reply.private {
+            if private.request_id() != &id {
+                break;
+            }
+            match write_private_frame(&mut writer, &private).await {
+                Ok(()) => {}
+                Err(error) if is_local_frame_error(&error) => {
+                    let error_response = ResponseFrame {
+                        protocol: IPC_PROTOCOL_VERSION,
+                        id,
+                        response: IpcResponse::Error { error },
+                    };
+                    if write_serialized(&mut writer, &error_response)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    handler
+                        .response_delivered(&ctx, &error_response.response)
+                        .await;
+                    continue 'connection;
+                }
+                Err(_) => break,
+            }
         }
         let response = ResponseFrame {
             protocol: IPC_PROTOCOL_VERSION,
             id,
             response: reply.response,
         };
-        if write_serialized(&mut writer, &response).await.is_err() {
-            break;
+        match deliver_response(&mut writer, response).await {
+            ResponseWriteOutcome::Delivered(delivered) => {
+                handler.response_delivered(&ctx, delivered.as_ref()).await;
+            }
+            ResponseWriteOutcome::Failed => break,
         }
-        handler.response_delivered(&ctx, &response.response).await;
     }
     ctx.disconnect.cancel();
     handler.on_disconnect(&ctx).await;
@@ -4746,6 +4819,149 @@ mod tests {
             let decoded = PrivateRequestFrame::decode_body(&body).expect("decode max frame");
             assert_eq!(decoded.request(), &request);
         }
+    }
+
+    struct OversizedThenPongHandler {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl IpcConnectionHandler for OversizedThenPongHandler {
+        fn handle_request<'a>(
+            &'a self,
+            _ctx: &'a ConnectionContext,
+            _frame: RequestFrame,
+        ) -> HandlerFuture<'a> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let server_version = if call == 0 {
+                    "x".repeat(MAX_IPC_FRAME_BYTES + 1024)
+                } else {
+                    "alive".to_owned()
+                };
+                HandlerReply::json(IpcResponse::Ok {
+                    result: IpcResult::Pong {
+                        server_version,
+                        protocol: IPC_PROTOCOL_VERSION,
+                        supported_features: Vec::new(),
+                    },
+                })
+            })
+        }
+    }
+
+    struct AlwaysPongHandler;
+
+    impl IpcConnectionHandler for AlwaysPongHandler {
+        fn handle_request<'a>(
+            &'a self,
+            _ctx: &'a ConnectionContext,
+            _frame: RequestFrame,
+        ) -> HandlerFuture<'a> {
+            Box::pin(async {
+                HandlerReply::json(IpcResponse::Ok {
+                    result: IpcResult::Pong {
+                        server_version: "alive".to_owned(),
+                        protocol: IPC_PROTOCOL_VERSION,
+                        supported_features: Vec::new(),
+                    },
+                })
+            })
+        }
+    }
+
+    fn test_connection_context(
+        connection_id: u64,
+    ) -> (ConnectionContext, mpsc::Receiver<IpcEvent>) {
+        let (event_tx, event_rx) = mpsc::channel(4);
+        (
+            ConnectionContext {
+                connection_id,
+                peer_uid: 0,
+                profile: "test".into(),
+                events: EventSink::new(event_tx),
+                disconnect: CancellationToken::new(),
+            },
+            event_rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn oversized_handler_response_returns_structured_error_and_keeps_connection_alive() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let (ctx, event_rx) = test_connection_context(1);
+        let handler = Arc::new(OversizedThenPongHandler {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let serve = tokio::spawn(serve_connection(
+            server_stream,
+            ctx,
+            event_rx,
+            handler,
+            IpcConnectionConfig::default(),
+            CancellationToken::new(),
+        ));
+        let mut client = IpcClient::from_stream(client_stream);
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.call_with_id(
+                RequestId::new("oversized-response").unwrap(),
+                IpcRequest::Ping,
+            ),
+        )
+        .await
+        .expect("response timeout")
+        .expect_err("oversized response must produce a structured error");
+        assert_eq!(first.code, "OVERSIZED_FRAME");
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.call(IpcRequest::Ping),
+        )
+        .await
+        .expect("follow-up timeout")
+        .expect("follow-up ping succeeds on the same connection");
+        assert!(
+            matches!(second, IpcResult::Pong { server_version, .. } if server_version == "alive")
+        );
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), serve)
+            .await
+            .expect("serve shutdown timeout")
+            .expect("serve join");
+    }
+
+    #[tokio::test]
+    async fn oversized_event_is_dropped_without_closing_connection() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let (ctx, event_rx) = test_connection_context(2);
+        assert!(ctx.events.try_send(IpcEvent::JobEnded {
+            job: "j".repeat(MAX_IPC_FRAME_BYTES + 1024),
+            status: "failed".into(),
+            error: None,
+        }));
+        let serve = tokio::spawn(serve_connection(
+            server_stream,
+            ctx,
+            event_rx,
+            Arc::new(AlwaysPongHandler),
+            IpcConnectionConfig::default(),
+            CancellationToken::new(),
+        ));
+        let mut client = IpcClient::from_stream(client_stream);
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.call(IpcRequest::Ping),
+        )
+        .await
+        .expect("response timeout after oversized event")
+        .expect("connection survives oversized event");
+        assert!(
+            matches!(response, IpcResult::Pong { server_version, .. } if server_version == "alive")
+        );
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), serve)
+            .await
+            .expect("serve shutdown timeout")
+            .expect("serve join");
     }
 
     struct PendingHandler {

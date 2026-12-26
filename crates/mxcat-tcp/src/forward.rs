@@ -1136,33 +1136,21 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
             continue;
         }
 
-        let can_read = if remote_fin_pending {
-            // Keep reading control frames while buffered DATA drains to TCP so
-            // a peer RESET can abort a blocked local writer. DATA after FIN is
-            // still rejected in the frame handler below.
-            true
-        } else {
-            let state = shared.state.lock().await;
-            if shared.stop.is_cancelled() {
-                return shared.stop_result();
-            }
-            !state.flow.reads_paused() || state.flow.queued_bytes() == 0
-        };
-        let has_current = current.is_some();
-        if !can_read && !has_current {
-            // No queued data and reads paused is unreachable with a positive
-            // window; fail closed instead of spinning if invariants break.
-            shared.stop.cancel();
-            return Err(ForwardError::TransportClosed);
+        // Always drain inbound frames while forwarding. Pausing transport
+        // reads at the high-water mark would hide peer RESET, WINDOW_UPDATE,
+        // FIN and FIN_ACK behind buffered DATA and deadlock a blocked writer or
+        // reverse direction. Accepted DATA stays bounded by the advertised
+        // receive credit/window and the pre-reserved inbound queue budget.
+        if shared.stop.is_cancelled() {
+            return shared.stop_result();
         }
-
         let step = if let Some(chunk) = current.as_ref() {
             let write_data = &chunk.data[chunk.offset..];
             tokio::select! {
                 biased;
                 () = shared.stop.cancelled() => return shared.stop_result(),
                 result = tcp_write.write(write_data) => DownlinkStep::Wrote(result),
-                frame = transport_in.recv(), if can_read => DownlinkStep::Frame(frame),
+                frame = transport_in.recv() => DownlinkStep::Frame(frame),
                 _ = shared.transport_closed.closed() => {
                     shared.stop.cancel();
                     return Err(ForwardError::TransportClosed);

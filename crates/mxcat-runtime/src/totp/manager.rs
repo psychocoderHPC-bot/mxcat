@@ -14,8 +14,9 @@ use mxcat_core::{
     TotpBinding, TotpFactorName, TotpInstallationId, TotpListenerPolicy,
 };
 use mxcat_totp::{
-    DataEnvelope, FailureWindow, KeyNamespace, PassphraseVault, RateState, ReplayState,
-    RotationMetadata, TotpSeed, VaultBackend, VaultError, VaultStore, validate_wall_time,
+    AeadAlgorithm, DataEnvelope, FailureWindow, KeyNamespace, PassphraseVault, RateState,
+    ReplayState, RotationMetadata, TotpSeed, VaultBackend, VaultError, VaultStore,
+    validate_wall_time,
 };
 use nix::fcntl::{Flock, FlockArg};
 use secrecy::SecretString;
@@ -639,11 +640,21 @@ fn parse_anchor_file(bytes: &[u8]) -> Result<(Anchor, AnchorFile), TotpRuntimeEr
         wrapped_generation: file.wrapped_generation,
     };
     validate_anchor_fields(&anchor)?;
+    if file.proof.schema_version != TOTP_VAULT_SCHEMA_VERSION {
+        return Err(TotpRuntimeError::Incompatible);
+    }
     if file.proof.namespace != KeyNamespace::Anchor
         || file.proof.generation != anchor.data_generation
     {
         return Err(TotpRuntimeError::Storage);
     }
+    if !matches!(file.proof.aead, AeadAlgorithm::XChaCha20Poly1305) {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    super::guard::validate_data_envelope_nonce_ciphertext(
+        &file.proof.nonce,
+        &file.proof.ciphertext,
+    )?;
     Ok((anchor, file))
 }
 
@@ -1591,41 +1602,43 @@ impl TotpService {
         let name = match &kind {
             PendingKind::NewProfile { name, .. } | PendingKind::Rotate { name, .. } => name.clone(),
         };
-        // Require an unlocked, readable vault before creating a pending seed.
+        // Validate factor state and stage the pending seed in one exclusive
+        // transaction under the inner lock so lock()/purge_connection() cannot
+        // run between validation and insertion and leave a stale seed behind.
         // A rotation is bound to the factor generation observed when staged, so
         // a stale pending seed can never apply to a newer generation.
-        let staged_generation = self.read_data(now_mono_ms, |data| match &kind {
-            PendingKind::Rotate { .. } => data
-                .factor(&name)
-                .map(|factor| Some(factor.generation))
-                .ok_or(TotpRuntimeError::NotFound),
-            PendingKind::NewProfile { .. } => {
-                if data.factor(&name).is_some() {
-                    Err(TotpRuntimeError::AlreadyExists)
-                } else {
-                    Ok(None)
+        self.transact(now_mono_ms, |inner, data, _generation, _key| {
+            let staged_generation = match &kind {
+                PendingKind::Rotate { .. } => data
+                    .factor(&name)
+                    .map(|factor| Some(factor.generation))
+                    .ok_or(TotpRuntimeError::NotFound)?,
+                PendingKind::NewProfile { .. } => {
+                    if data.factor(&name).is_some() {
+                        return Err(TotpRuntimeError::AlreadyExists);
+                    }
+                    None
                 }
-            }
-        })??;
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self::pending_slot_available(&mut inner, &name, now_mono_ms)?;
-        let seed = Zeroizing::new(random_bytes::<SEED_BYTES>()?);
-        let enrollment_id = random_hex_16()?;
-        let nonce = random_hex_16()?;
-        Ok(Self::insert_pending_entry(
-            &mut inner,
-            kind,
-            connection_id,
-            now_mono_ms,
-            warning,
-            seed,
-            enrollment_id,
-            nonce,
-            staged_generation,
-        ))
+            };
+            Self::pending_slot_available(inner, &name, now_mono_ms)?;
+            let seed = Zeroizing::new(random_bytes::<SEED_BYTES>()?);
+            let enrollment_id = random_hex_16()?;
+            let nonce = random_hex_16()?;
+            Ok((
+                Self::insert_pending_entry(
+                    inner,
+                    kind,
+                    connection_id,
+                    now_mono_ms,
+                    warning,
+                    seed,
+                    enrollment_id,
+                    nonce,
+                    staged_generation,
+                ),
+                false,
+            ))
+        })
     }
 
     /// Begin a new random profile enrollment. The seed stays in memory only.

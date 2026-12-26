@@ -3375,3 +3375,220 @@ fn concurrent_rotate_confirm_and_begin_never_stage_after_generation_advances() {
     let listing = service.list(&ServicePolicyState::empty(), 0);
     assert_eq!(listing.profiles[0].generation, generation);
 }
+
+fn wait_for_inner_held(service: &TotpService) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if service.inner.try_lock().is_err() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "init_begin did not acquire the inner lock before the deadline"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn init_begin_serializes_with_lock_across_the_profile_lock_boundary() {
+    let env = TestEnv::new("init-lock-race");
+    let now = 1_700_000_010u64;
+    let service = std::sync::Arc::new(env.service());
+    let root = service.inner.lock().expect("inner").root.clone();
+    let held = acquire_lock(&root).expect("hold profile lock");
+    let init_service = std::sync::Arc::clone(&service);
+    let init = std::thread::spawn(move || init_service.init_begin("race", None, None, 42, now));
+    wait_for_inner_held(&service);
+    let lock_service = std::sync::Arc::clone(&service);
+    let locker = std::thread::spawn(move || lock_service.lock());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    drop(held);
+    let started = init.join().expect("init join");
+    locker.join().expect("lock join");
+    assert!(!service.is_unlocked(), "lock must leave the vault locked");
+    assert_eq!(service.pending_count(), 0);
+    match started {
+        Ok(started) => assert!(
+            service
+                .enrollment_qr(&started.enrollment_id, &started.nonce, 42, now)
+                .is_err()
+        ),
+        Err(error) => assert_eq!(error, TotpRuntimeError::Locked),
+    }
+}
+
+#[test]
+fn init_begin_serializes_with_purge_connection_across_the_profile_lock_boundary() {
+    let env = TestEnv::new("init-purge-race");
+    let now = 1_700_000_010u64;
+    let service = std::sync::Arc::new(env.service());
+    let root = service.inner.lock().expect("inner").root.clone();
+    let held = acquire_lock(&root).expect("hold profile lock");
+    let init_service = std::sync::Arc::clone(&service);
+    let init = std::thread::spawn(move || init_service.init_begin("race", None, None, 77, now));
+    wait_for_inner_held(&service);
+    let purge_service = std::sync::Arc::clone(&service);
+    let purger = std::thread::spawn(move || purge_service.purge_connection(77));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    drop(held);
+    let started = init
+        .join()
+        .expect("init join")
+        .expect("init_begin succeeds before purge serializes");
+    purger.join().expect("purge join");
+    assert!(
+        service.is_unlocked(),
+        "purge_connection must not lock the vault"
+    );
+    assert_eq!(service.pending_count(), 0);
+    assert_eq!(
+        service
+            .enrollment_qr(&started.enrollment_id, &started.nonce, 77, now)
+            .unwrap_err(),
+        TotpRuntimeError::EnrollmentFailed
+    );
+}
+
+#[test]
+fn guard_rejects_forged_anchor_proof_after_restoring_pre_binding_state() {
+    let env = TestEnv::new("guard-anchor-proof");
+    let now = 1_700_000_010u64;
+    let service = env.service();
+    let _seed = confirm_new_profile(&service, "work", now, 3);
+    let anchor_path = service.inner.lock().expect("inner").anchor_path.clone();
+    let anchor_dir = anchor_path.parent().expect("anchor dir").to_path_buf();
+    let backup = env.base.join("pre-binding-state");
+    let anchor_backup = env.base.join("pre-binding-anchors");
+    copy_tree(&env.paths.state_root, &backup);
+    copy_tree(&anchor_dir, &anchor_backup);
+    let bound = ServiceName::new("bound").expect("service");
+    let _ = service
+        .resolve_listener(&bound, Some("work"), None, 0)
+        .expect("bind service");
+    let anchor_bytes = fs::read(&anchor_path).expect("anchor bytes");
+    let mut forged: AnchorFile = serde_json::from_slice(&anchor_bytes).expect("anchor file");
+    assert_eq!(forged.data_generation, 2);
+    copy_tree(&backup, &env.paths.state_root);
+    copy_tree(&anchor_backup, &anchor_dir);
+    forged.data_generation = 1;
+    fs::write(
+        &anchor_path,
+        serde_json::to_vec(&forged).expect("encode forged anchor"),
+    )
+    .expect("write forged anchor");
+    assert_eq!(
+        crate::totp::guard_listener_metadata(&env.paths, "bound").unwrap_err(),
+        TotpRuntimeError::Storage,
+        "stale proof generation must fail closed after restoring pre-binding state"
+    );
+
+    // With the proof generation matched to the restored state, the guard
+    // baseline accepts; malformed proof envelopes must then fail closed.
+    let mut value: serde_json::Value = serde_json::from_slice(&anchor_bytes).expect("anchor json");
+    value["data_generation"] = serde_json::json!(1);
+    value["proof"]["generation"] = serde_json::json!(1);
+    fs::write(
+        &anchor_path,
+        serde_json::to_vec(&value).expect("encode baseline anchor"),
+    )
+    .expect("write baseline anchor");
+    crate::totp::guard_listener_metadata(&env.paths, "bound")
+        .expect("structurally valid anchor baseline");
+
+    let malformed = [serde_json::json!(null)];
+    let mut null_proof = value.clone();
+    null_proof["proof"] = malformed[0].clone();
+    let mut wrong_namespace = value.clone();
+    wrong_namespace["proof"]["namespace"] = serde_json::json!("totp");
+    let mut wrong_schema = value.clone();
+    wrong_schema["proof"]["schema_version"] = serde_json::json!(2);
+    let mut wrong_aead = value.clone();
+    wrong_aead["proof"]["aead"] = serde_json::json!("aes-gcm");
+    let mut short_nonce = value.clone();
+    short_nonce["proof"]["nonce"] = serde_json::json!("AAAA");
+    let mut missing_ciphertext = value.clone();
+    missing_ciphertext["proof"]
+        .as_object_mut()
+        .expect("proof object")
+        .remove("ciphertext");
+    for (label, candidate) in [
+        ("null proof", null_proof),
+        ("wrong namespace", wrong_namespace),
+        ("wrong schema", wrong_schema),
+        ("wrong aead", wrong_aead),
+        ("short nonce", short_nonce),
+        ("missing ciphertext", missing_ciphertext),
+    ] {
+        fs::write(
+            &anchor_path,
+            serde_json::to_vec(&candidate).expect("encode malformed anchor"),
+        )
+        .expect("write malformed anchor");
+        assert!(
+            crate::totp::guard_listener_metadata(&env.paths, "bound").is_err(),
+            "guard must reject {label}"
+        );
+    }
+}
+
+#[test]
+fn guard_rejects_incomplete_vault_envelopes_and_wrapped_key_backup() {
+    let env = TestEnv::new("guard-vault-envelopes");
+    let now = 1_700_000_010u64;
+    let service = env.service();
+    let _seed = confirm_new_profile(&service, "work", now, 3);
+    let _ = service
+        .resolve_listener(
+            &ServiceName::new("bound").expect("service"),
+            Some("work"),
+            None,
+            0,
+        )
+        .expect("bind service");
+    let root = service.inner.lock().expect("inner").root.clone();
+    // Use an unbound service so only metadata/artifact validation matters.
+    let check = |service: &str| crate::totp::guard_listener_metadata(&env.paths, service);
+    check("other").expect("valid vault metadata baseline");
+
+    let data_path = root.join("totp.vault");
+    let data_bytes = fs::read(&data_path).expect("data envelope");
+    let mut data_value: serde_json::Value = serde_json::from_slice(&data_bytes).expect("data json");
+    data_value
+        .as_object_mut()
+        .expect("data object")
+        .remove("ciphertext");
+    fs::write(
+        &data_path,
+        serde_json::to_vec(&data_value).expect("encode data"),
+    )
+    .expect("write incomplete data envelope");
+    assert!(check("other").is_err());
+    fs::write(&data_path, &data_bytes).expect("restore data envelope");
+
+    let key_path = root.join("vault-key.vault");
+    let key_bytes = fs::read(&key_path).expect("key envelope");
+    let mut key_value: serde_json::Value = serde_json::from_slice(&key_bytes).expect("key json");
+    key_value
+        .as_object_mut()
+        .expect("key object")
+        .remove("salt");
+    fs::write(
+        &key_path,
+        serde_json::to_vec(&key_value).expect("encode key"),
+    )
+    .expect("write incomplete key envelope");
+    assert!(check("other").is_err());
+    fs::write(&key_path, &key_bytes).expect("restore key envelope");
+    check("other").expect("restored vault metadata baseline");
+
+    let backup_path = root.join("vault-key.vault.bak");
+    fs::write(&backup_path, &key_bytes).expect("write wrapped-key backup");
+    set_mode(&backup_path, 0o600);
+    assert!(
+        check("other").is_err(),
+        "guard must reject vault-key.vault.bak like VaultStore"
+    );
+    fs::remove_file(&backup_path).expect("remove wrapped-key backup");
+    check("other").expect("baseline after removing wrapped-key backup");
+}

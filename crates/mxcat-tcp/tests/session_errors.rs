@@ -10,7 +10,7 @@
 mod session_common;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mxcat_protocol::codec::{CloseCode, Frame};
 use mxcat_tcp::{
@@ -1104,4 +1104,106 @@ async fn connector_rechecks_authorization_after_open_ok() {
     connector.shutdown().await;
     assert_eq!(connector.active_streams(), 0);
     assert_eq!(connector.tracked_tasks(), 0);
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn listener_open_deadline_bounds_target_dial_and_releases_slot() {
+    let (backlog_listener, addr) = session_common::full_backlog_listener();
+    backlog_listener
+        .set_nonblocking(true)
+        .expect("nonblocking backlog listener");
+    let backlog_listener = TcpListener::from_std(backlog_listener).expect("tokio backlog listener");
+    let _filler = std::net::TcpStream::connect(addr).expect("fill listen backlog");
+
+    let (connector_transport, listener_transport) = MemoryTransport::pair();
+    let connector_transport = Arc::new(connector_transport);
+    let listener_transport = Arc::new(listener_transport);
+    let (connector_auth, _, generation) = authorized_session(65, 1);
+    let (listener_auth, _, _) = authorized_session(66, 1);
+    let lookup = Arc::new(TestLookup::loopback());
+    let local_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind connector listener");
+    let mut config = fast_config();
+    config.open_deadline = Duration::from_millis(200);
+    let connector = ConnectorSession::new(
+        Arc::clone(&connector_transport) as Arc<dyn StreamTransport>,
+        ConnectorListener::from_tokio(local_listener, loopback_bind(42020)),
+        connector_auth,
+        generation,
+        ConnectorOptions::new(config.clone())
+            .with_interface_lookup(Arc::clone(&lookup) as Arc<dyn InterfaceLookup>),
+    )
+    .expect("connector session");
+    let pin = pin_literal_target(addr, generation, Duration::from_secs(1));
+    let listener = ListenerSession::new(
+        Arc::clone(&listener_transport) as Arc<dyn StreamTransport>,
+        listener_auth,
+        generation,
+        loopback_bind(42021),
+        pin,
+        "127.0.0.1".parse().expect("loopback IP"),
+        config,
+    )
+    .expect("listener session");
+
+    // Free the full backlog only after the handshake deadline: an abandoned
+    // dial must not connect to the target once capacity opens.
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (first, _) = tokio::time::timeout(Duration::from_secs(1), backlog_listener.accept())
+            .await
+            .expect("filler accept timed out")
+            .expect("filler accept failed");
+        drop(first);
+        match tokio::time::timeout(Duration::from_millis(1200), backlog_listener.accept()).await {
+            Err(_) => true,
+            Ok(Ok(_)) => false,
+            Ok(Err(error)) => panic!("backlog accept failed: {error:?}"),
+        }
+    });
+
+    let started = Instant::now();
+    let mut app = connect_local(connector.local_addr()).await;
+    let mut byte = [0u8; 1];
+    let app_result = tokio::time::timeout(Duration::from_secs(2), app.read(&mut byte))
+        .await
+        .expect("connector timeout on local socket");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(app_result, Ok(0) | Err(_)),
+        "local socket stayed open after open timeout: {app_result:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(150),
+        "connector timed out too early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "connector timeout exceeded listener open_deadline: {elapsed:?}"
+    );
+    let no_late_target = tokio::time::timeout(Duration::from_secs(3), release)
+        .await
+        .expect("backlog release task timed out")
+        .expect("backlog release task panicked");
+    assert!(
+        no_late_target,
+        "abandoned listener dial connected to the target after the deadline"
+    );
+    wait_for("listener stream cleanup", Duration::from_secs(2), || {
+        listener.active_streams() == 0 && listener.tracked_tasks() == 0
+    })
+    .await;
+    drop(app);
+    connector.wait_idle().await;
+    listener.wait_idle().await;
+    connector.shutdown().await;
+    listener.shutdown().await;
+    assert_eq!(connector.active_streams(), 0);
+    assert_eq!(listener.active_streams(), 0);
+    assert_eq!(listener.session_reserved_bytes(), 0);
+    assert_eq!(listener.daemon_reserved_bytes(), 0);
+    assert_eq!(listener.tracked_tasks(), 0);
+    drop(_filler);
 }

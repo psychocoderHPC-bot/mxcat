@@ -32,7 +32,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
@@ -420,7 +420,7 @@ pub struct EncryptedFileStore<K: KeyProvider> {
 impl<K: KeyProvider> EncryptedFileStore<K> {
     /// Opens or creates a private store directory. Refuses unsafe directories.
     pub fn open(root: impl AsRef<Path>, key_provider: K) -> Result<Self, StoreError> {
-        let root = root.as_ref().to_path_buf();
+        let root = normalize_private_path(root.as_ref())?;
         prepare_private_dir(&root)?;
         Ok(Self { root, key_provider })
     }
@@ -634,8 +634,9 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
 
 #[cfg(not(unix))]
 fn validate_non_unix_root(root: &Path) -> Result<bool, StoreError> {
-    check_ancestors_no_symlink(root)?;
-    match fs::symlink_metadata(root) {
+    let root = normalize_private_path(root)?;
+    check_ancestors_no_symlink(&root)?;
+    match fs::symlink_metadata(&root) {
         Ok(meta) => {
             validate_private_directory_meta(&meta)?;
             Ok(true)
@@ -650,8 +651,6 @@ fn validate_non_unix_root(root: &Path) -> Result<bool, StoreError> {
 /// ancestor can redirect entry operations.
 #[cfg(unix)]
 fn open_private_root_dir(root: &Path) -> Result<Option<File>, StoreError> {
-    use std::path::Component;
-
     use nix::errno::Errno;
     use nix::fcntl::{OFlag, open, openat};
     use nix::sys::stat::Mode;
@@ -737,8 +736,34 @@ pub fn ensure_private_directory(path: &Path) -> Result<(), StoreError> {
     prepare_private_dir(path)
 }
 
+/// Lexically normalizes a private path by removing trailing separators and
+/// interior `.` components, while rejecting parent traversal that could walk
+/// through a symlink ancestor after the lexical check.
+fn normalize_private_path(path: &Path) -> Result<PathBuf, StoreError> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {
+                if normalized.as_os_str().is_empty() {
+                    normalized.push(".");
+                }
+            }
+            Component::ParentDir => {
+                return Err(StoreError::Unavailable(
+                    "store root must not contain parent traversal".into(),
+                ));
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    Ok(normalized)
+}
+
 fn check_ancestors_no_symlink(path: &Path) -> Result<(), StoreError> {
-    let mut cursor = path.parent();
+    let normalized = normalize_private_path(path)?;
+    let mut cursor = normalized.parent();
     while let Some(parent) = cursor {
         if parent.as_os_str().is_empty() {
             break;
@@ -783,8 +808,9 @@ fn validate_private_directory_meta(meta: &fs::Metadata) -> Result<(), StoreError
 }
 
 fn prepare_private_dir(path: &Path) -> Result<(), StoreError> {
-    check_ancestors_no_symlink(path)?;
-    match fs::symlink_metadata(path) {
+    let path = normalize_private_path(path)?;
+    check_ancestors_no_symlink(&path)?;
+    match fs::symlink_metadata(&path) {
         Ok(meta) => {
             validate_private_directory_meta(&meta)?;
             return Ok(());
@@ -793,7 +819,7 @@ fn prepare_private_dir(path: &Path) -> Result<(), StoreError> {
         Err(err) => return Err(err.into()),
     }
     let mut missing = Vec::new();
-    let mut cursor = Some(path);
+    let mut cursor = Some(path.as_path());
     while let Some(current) = cursor {
         match fs::symlink_metadata(current) {
             Ok(meta) => {
@@ -829,19 +855,21 @@ fn prepare_private_dir(path: &Path) -> Result<(), StoreError> {
         let meta = fs::symlink_metadata(dir)?;
         validate_private_directory_meta(&meta)?;
     }
-    check_ancestors_no_symlink(path)?;
-    let meta = fs::symlink_metadata(path)?;
+    check_ancestors_no_symlink(&path)?;
+    let meta = fs::symlink_metadata(&path)?;
     validate_private_directory_meta(&meta)
 }
 
 /// Validates an existing private tree before an SDK opens it or writes into
 /// it. Refuses symlinks, foreign ownership, unsafe directory modes, unsafe
 /// existing file modes and unsupported file types.
+#[allow(dead_code)]
 pub(crate) fn validate_private_tree(root: &Path) -> Result<(), StoreError> {
-    check_ancestors_no_symlink(root)?;
-    let meta = fs::symlink_metadata(root)?;
+    let root = normalize_private_path(root)?;
+    check_ancestors_no_symlink(&root)?;
+    let meta = fs::symlink_metadata(&root)?;
     validate_private_directory_meta(&meta)?;
-    for entry in fs::read_dir(root)? {
+    for entry in fs::read_dir(&root)? {
         let entry = entry?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
@@ -867,8 +895,9 @@ pub(crate) fn validate_private_tree(root: &Path) -> Result<(), StoreError> {
 /// private (0700-equivalent), refusing symlinks, foreign ownership and
 /// unsupported file types.
 pub fn harden_private_tree(root: &Path) -> Result<(), StoreError> {
-    check_ancestors_no_symlink(root)?;
-    harden_private_tree_inner(root)
+    let root = normalize_private_path(root)?;
+    check_ancestors_no_symlink(&root)?;
+    harden_private_tree_inner(&root)
 }
 
 fn harden_private_tree_inner(root: &Path) -> Result<(), StoreError> {
@@ -949,6 +978,7 @@ pub(crate) enum PostRenameSyncPolicy {
     /// Keep the newly renamed entry even when directory fsync fails and return
     /// a committed error so security markers remain visible for fail-closed
     /// reopen checks.
+    #[allow(dead_code)]
     KeepCommitted,
 }
 
@@ -997,15 +1027,17 @@ pub(crate) fn atomic_replace_private_file_with_policy(
     bytes: &[u8],
     policy: PostRenameSyncPolicy,
 ) -> Result<(), StoreError> {
-    check_ancestors_no_symlink(parent)?;
-    let parent_meta = fs::symlink_metadata(parent)?;
+    let parent = normalize_private_path(parent)?;
+    let target = normalize_private_path(target)?;
+    check_ancestors_no_symlink(&parent)?;
+    let parent_meta = fs::symlink_metadata(&parent)?;
     validate_private_directory_meta(&parent_meta)?;
-    if target.parent() != Some(parent) {
+    if target.parent() != Some(parent.as_path()) {
         return Err(StoreError::InvalidName);
     }
-    let target_exists = match fs::symlink_metadata(target) {
+    let target_exists = match fs::symlink_metadata(&target) {
         Ok(meta) => {
-            validate_private_file(target, &meta)?;
+            validate_private_file(&target, &meta)?;
             true
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
@@ -1044,7 +1076,7 @@ pub(crate) fn atomic_replace_private_file_with_policy(
     }
     let backup_path = if target_exists {
         let backup = parent.join(unique_temp_name(".tmp-bak")?);
-        if let Err(error) = fs::hard_link(target, &backup) {
+        if let Err(error) = fs::hard_link(&target, &backup) {
             let _ = fs::remove_file(&tmp_path);
             return Err(error.into());
         }
@@ -1052,14 +1084,14 @@ pub(crate) fn atomic_replace_private_file_with_policy(
     } else {
         None
     };
-    if let Err(error) = fs::rename(&tmp_path, target) {
+    if let Err(error) = fs::rename(&tmp_path, &target) {
         let _ = fs::remove_file(&tmp_path);
         if let Some(backup) = &backup_path {
             let _ = fs::remove_file(backup);
         }
         return Err(error.into());
     }
-    let sync_result = sync_dir(parent).or_else(|first| sync_dir(parent).map_err(|_| first));
+    let sync_result = sync_dir(&parent).or_else(|first| sync_dir(&parent).map_err(|_| first));
     if sync_result.is_ok() {
         if let Some(backup) = backup_path {
             let _ = fs::remove_file(backup);
@@ -1077,9 +1109,9 @@ pub(crate) fn atomic_replace_private_file_with_policy(
             ))
         }
         PostRenameSyncPolicy::Rollback => {
-            let rollback_result = rollback_committed_target(&backup_path, target);
+            let rollback_result = rollback_committed_target(&backup_path, &target);
             if rollback_result.is_ok() {
-                let _ = sync_dir(parent);
+                let _ = sync_dir(&parent);
                 if let Some(backup) = &backup_path {
                     let _ = fs::remove_file(backup);
                 }
@@ -1475,6 +1507,71 @@ mod tests {
             0o644,
             "file behind symlinked ancestor must not be chmodded"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn symlinked_root_with_trailing_slash_or_dot_is_rejected() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-root-symlink-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+        let outside = base.join("outside");
+        ensure_private_directory(&outside).unwrap();
+        let tree = outside.join("tree");
+        ensure_private_directory(&tree).unwrap();
+        let loose = tree.join("loose.db");
+        fs::write(&loose, b"x").unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).unwrap();
+        let link = base.join("link");
+        symlink(&tree, &link).unwrap();
+
+        let trailing_slash = PathBuf::from(format!("{}/", link.display()));
+        let trailing_dot = link.join(".");
+        for candidate in [trailing_slash, trailing_dot] {
+            assert_eq!(
+                ensure_private_directory(&candidate),
+                Err(StoreError::Symlink),
+                "ensure_private_directory must reject {candidate:?}"
+            );
+            let provider = PassphraseKeyProvider::with_iterations("p", 1000).unwrap();
+            assert!(
+                matches!(
+                    EncryptedFileStore::open(&candidate, provider),
+                    Err(StoreError::Symlink)
+                ),
+                "open must reject {candidate:?}"
+            );
+            assert_eq!(
+                validate_private_tree(&candidate),
+                Err(StoreError::Symlink),
+                "validate_private_tree must reject {candidate:?}"
+            );
+            assert_eq!(
+                harden_private_tree(&candidate),
+                Err(StoreError::Symlink),
+                "harden_private_tree must reject {candidate:?}"
+            );
+            assert_eq!(
+                atomic_replace_private_file_with_policy(
+                    &candidate,
+                    &candidate.join("entry.enc"),
+                    b"x",
+                    PostRenameSyncPolicy::Rollback,
+                ),
+                Err(StoreError::Symlink),
+                "atomic replace must reject {candidate:?}"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&loose).unwrap().permissions().mode() & 0o777,
+                0o644,
+                "file behind symlinked root must not be chmodded"
+            );
+            assert!(!tree.join("entry.enc").exists());
+        }
         let _ = fs::remove_dir_all(&base);
     }
 
