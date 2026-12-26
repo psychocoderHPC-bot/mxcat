@@ -110,6 +110,19 @@ pub struct TrustChangeOutcome {
     pub audit_changed: bool,
 }
 
+/// Trust/reset state captured when an explicit SAS verification starts.
+///
+/// Completion must compare this snapshot with current state so a trust reset
+/// or Reset-marker mutation that happens during the live flow cannot be
+/// confused with a Reset that already existed at flow start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VerificationTrustSnapshot {
+    /// Whether an explicit verification Reset existed at flow start.
+    pub started_reset: bool,
+    /// Per-device trust/reset mutation generation at flow start.
+    pub generation: u64,
+}
+
 /// Result of checking one authenticated enrollment message against the
 /// consumed-ID cache. A newly accepted message carries the bounded snapshot
 /// that must be persisted fail-closed before side effects.
@@ -166,6 +179,10 @@ pub struct AuthState {
     /// directory snapshot and re-check it under the approval gate before
     /// applying a stale snapshot.
     pub trust_epoch: u64,
+    /// Per-device trust/reset mutation generations captured by active SAS
+    /// verification flows. Repeated resets for an already-reset device still
+    /// advance this generation even when persisted fields are unchanged.
+    device_trust_generations: BTreeMap<String, u64>,
     /// Whether `device_trust` changed since the last successful persistence.
     device_trust_dirty: bool,
 }
@@ -200,6 +217,7 @@ impl AuthState {
             outgoing_requests: BTreeMap::new(),
             restore_complete: false,
             trust_epoch: 0,
+            device_trust_generations: BTreeMap::new(),
             device_trust_dirty: false,
         }
     }
@@ -207,6 +225,31 @@ impl AuthState {
     /// Advance the trust-state generation after a trust-relevant mutation.
     pub fn bump_trust_epoch(&mut self) {
         self.trust_epoch = self.trust_epoch.wrapping_add(1);
+    }
+
+    /// Advance one device's trust/reset mutation generation.
+    pub(crate) fn bump_device_trust_generation(&mut self, device_id: &str) {
+        let generation = self
+            .device_trust_generations
+            .entry(device_id.to_owned())
+            .or_insert(0);
+        *generation = generation.wrapping_add(1);
+    }
+
+    /// Current trust/reset mutation generation for one device.
+    pub fn device_trust_generation(&self, device_id: &str) -> u64 {
+        self.device_trust_generations
+            .get(device_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Capture the trust/reset baseline for a starting SAS verification flow.
+    pub fn verification_trust_snapshot(&self, device: &str) -> VerificationTrustSnapshot {
+        VerificationTrustSnapshot {
+            started_reset: self.device_verification_reset(device),
+            generation: self.device_trust_generation(device),
+        }
     }
 
     /// Advance the credential generation after credentials are replaced or
@@ -264,8 +307,20 @@ impl AuthState {
         self.approvals = state.approvals;
         self.policies = state.policies;
         self.audit_log = state.audit_log;
+        let restored_device_ids: Vec<String> = state
+            .device_trust
+            .devices
+            .iter()
+            .map(|record| record.device_id.clone())
+            .collect();
         self.device_trust = state.device_trust;
         self.device_trust_dirty = false;
+        let mut invalidated_devices: BTreeSet<String> =
+            self.device_trust_generations.keys().cloned().collect();
+        invalidated_devices.extend(restored_device_ids);
+        for device_id in invalidated_devices {
+            self.bump_device_trust_generation(&device_id);
+        }
         // Enforce the design section 4.2 provenance chain on restore: an
         // approver must be a directly approved local root whose pinned key
         // matches persisted continuity state, and delegated grants derived
@@ -321,14 +376,29 @@ impl AuthState {
         verified: bool,
         verification_reset: bool,
     ) -> bool {
-        let changed = self.device_trust.upsert(DeviceTrustRecord {
+        let previous = self.device_trust.get(device_id).cloned();
+        let record = DeviceTrustRecord {
             device_id: device_id.to_owned(),
             key,
             verified,
             verification_reset,
-        });
+        };
+        let changed = self.device_trust.upsert(record.clone());
         if changed {
             self.device_trust_dirty = true;
+            let trust_reset_changed = match &previous {
+                Some(prior) => {
+                    prior.key.as_ref() != record.key.as_ref()
+                        || prior.verification_reset != record.verification_reset
+                        || (prior.verified && !record.verified)
+                }
+                // A new verification/reset record invalidates active flows; a
+                // first-time verified snapshot alone does not.
+                None => record.verification_reset || !record.verified,
+            };
+            if trust_reset_changed {
+                self.bump_device_trust_generation(device_id);
+            }
         }
         changed
     }
@@ -340,6 +410,9 @@ impl AuthState {
                 .and_then(|record| record.key.clone())
         });
         let _ = self.set_device_trust(device_id, key, false, true);
+        // A reset event advances the generation even when the device already
+        // held an identical persisted Reset record.
+        self.bump_device_trust_generation(device_id);
     }
 
     /// Clear all session-bound state and advance the trust epoch.
@@ -352,6 +425,17 @@ impl AuthState {
         self.own_identity = None;
         self.own_session_generation = None;
         self.devices.clear();
+        let mut invalidated_devices: BTreeSet<String> =
+            self.device_trust_generations.keys().cloned().collect();
+        invalidated_devices.extend(
+            self.device_trust
+                .devices
+                .iter()
+                .map(|record| record.device_id.clone()),
+        );
+        for device_id in invalidated_devices {
+            self.bump_device_trust_generation(&device_id);
+        }
         self.adapter = None;
         self.clear_transient_enrollment_state();
         self.bump_trust_epoch();
@@ -458,28 +542,16 @@ impl AuthState {
             })
     }
 
-    /// Validate that a completed SAS confirmation may mark `device` verified
-    /// without mutating trust state. Callers revalidate under the approval gate
-    /// after any backend await before calling [`Self::mark_device_verified`].
-    pub fn validate_device_verified(
+    fn validate_device_verification_target(
         &mut self,
         device: &str,
         expected_key_fingerprint: &str,
-        started_reset: bool,
-    ) -> Result<(), EngineError> {
-        self.verified_device_target(device, expected_key_fingerprint, started_reset)
-            .map(|_| ())
-    }
-
-    fn verified_device_target(
-        &mut self,
-        device: &str,
-        expected_key_fingerprint: &str,
-        started_reset: bool,
+        snapshot: VerificationTrustSnapshot,
     ) -> Result<(MatrixDeviceId, DeviceKey), EngineError> {
         let device_id = MatrixDeviceId::parse(device)
             .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
         let trust_reset = self.device_trust.is_reset(device);
+        let current_generation = self.device_trust_generation(device);
         let adapter = self.ensure_adapter()?;
         let Some(record) = adapter.directory.get(&device_id).cloned() else {
             return Err(EngineError::TrustRequired(
@@ -499,8 +571,13 @@ impl AuthState {
                 "device key changed during verification; verification cannot restore trust".into(),
             ));
         }
+        if current_generation != snapshot.generation {
+            return Err(EngineError::TrustRequired(
+                "device trust state changed during verification; verify again".into(),
+            ));
+        }
         let current_reset = record.verification == VerificationState::Reset || trust_reset;
-        if current_reset && !started_reset {
+        if current_reset != snapshot.started_reset {
             return Err(EngineError::TrustRequired(
                 "device verification state changed during verification; verify again".into(),
             ));
@@ -508,22 +585,37 @@ impl AuthState {
         Ok((device_id, key))
     }
 
+    /// Validate all auth-adjacent device trust, Reset and key conditions for
+    /// completing an explicit SAS verification without mutating state.
+    pub fn validate_device_verification(
+        &mut self,
+        device: &str,
+        expected_key_fingerprint: &str,
+        snapshot: VerificationTrustSnapshot,
+    ) -> Result<(), EngineError> {
+        self.validate_device_verification_target(device, expected_key_fingerprint, snapshot)
+            .map(|_| ())
+    }
+
     /// Explicitly mark a device verified after a completed SAS confirmation.
     ///
     /// `expected_key_fingerprint` is the full SHA-256 key fingerprint captured
-    /// when the SAS flow started. Completion fails closed with `TrustRequired` if the directory
-    /// key rotated, a session was revoked, or a new Reset appeared during the
-    /// flow; a Reset that already existed for the captured key at start is the
-    /// fresh verification requested after rotation and may be cleared. Callers
-    /// hold the approval gate and persist the result.
+    /// when the SAS flow started, and `snapshot` captures the per-device
+    /// trust/reset generation and Reset state at that time. Completion fails
+    /// closed with `TrustRequired` if the directory key rotated, a session was
+    /// revoked, a trust reset/mutation occurred, or the Reset state changed
+    /// during the flow; a Reset that already existed for the captured key at
+    /// start is the fresh verification requested after rotation and may be
+    /// cleared only when unchanged. Callers hold the approval gate and persist
+    /// the result.
     pub fn mark_device_verified(
         &mut self,
         device: &str,
         expected_key_fingerprint: &str,
-        started_reset: bool,
+        snapshot: VerificationTrustSnapshot,
     ) -> Result<(), EngineError> {
         let (device_id, key) =
-            self.verified_device_target(device, expected_key_fingerprint, started_reset)?;
+            self.validate_device_verification_target(device, expected_key_fingerprint, snapshot)?;
         let adapter = self.ensure_adapter()?;
         adapter
             .directory
@@ -856,8 +948,8 @@ impl AuthState {
             .iter()
             .map(|device| (device.device_id.clone(), device.clone()))
             .collect();
-        let mut changed = self.devices != snapshot_devices;
-        self.devices = snapshot_devices;
+        let prior_devices = std::mem::replace(&mut self.devices, snapshot_devices);
+        let mut changed = prior_devices != self.devices;
         if self.own_user_id().is_none() {
             if changed {
                 self.bump_trust_epoch();
@@ -868,6 +960,7 @@ impl AuthState {
         let approvers = self.approvals.approvers.clone();
         let prior_trust = self.device_trust.clone();
         let mut trust_updates: Vec<(String, Option<String>, bool, bool)> = Vec::new();
+        let mut trust_generation_bumps: BTreeSet<String> = BTreeSet::new();
         let adapter_result = (|| -> Result<(), EngineError> {
             let adapter = self.ensure_adapter()?;
             let directory_epoch = adapter.directory.epoch();
@@ -876,6 +969,12 @@ impl AuthState {
                 let Ok(device_id) = MatrixDeviceId::parse(&device.device_id) else {
                     continue;
                 };
+                if prior_devices.get(&device.device_id).is_some_and(|prior| {
+                    prior.key.as_ref() != device.key.as_ref()
+                        || (prior.verified && !device.verified)
+                }) {
+                    trust_generation_bumps.insert(device.device_id.clone());
+                }
                 let key = device
                     .key
                     .as_deref()
@@ -894,6 +993,9 @@ impl AuthState {
                     || update.session_revoked
                 {
                     changed = true;
+                }
+                if update.key_changed || update.verification_reset || update.session_revoked {
+                    trust_generation_bumps.insert(device.device_id.clone());
                 }
                 let prior = prior_trust.get(device.device_id.as_str());
                 let mut reset_required = prior.is_some_and(|record| record.verification_reset);
@@ -924,6 +1026,7 @@ impl AuthState {
                         && adapter.directory.reset_verification(&device_id).is_ok()
                     {
                         changed = true;
+                        trust_generation_bumps.insert(device.device_id.clone());
                     }
                 } else if device.verified
                     && let Some(key) = &key
@@ -1024,6 +1127,9 @@ impl AuthState {
                     changed = true;
                 }
             }
+            for device_id in &trust_generation_bumps {
+                self.bump_device_trust_generation(device_id);
+            }
             reconcile_outcome = self.reconcile_approvals_inner(devices, now);
             if reconcile_outcome.approvals_changed || reconcile_outcome.audit_changed {
                 changed = true;
@@ -1101,6 +1207,9 @@ impl AuthState {
         if changed_ids.is_empty() {
             return TrustChangeOutcome::default();
         }
+        for device_id in &changed_ids {
+            self.bump_device_trust_generation(device_id);
+        }
         let current_approvers: BTreeSet<&str> = self
             .approvals
             .approvers
@@ -1147,6 +1256,9 @@ impl AuthState {
     ) -> TrustChangeOutcome {
         let own_device = self.own_device_id().unwrap_or_else(|| "local".to_owned());
         let boot_generation = self.boot_generation;
+        for device in revoked {
+            self.bump_device_trust_generation(device);
+        }
         if let Some(adapter) = self.adapter.as_mut() {
             for device in revoked {
                 if let Ok(device_id) = MatrixDeviceId::parse(device) {
@@ -1759,6 +1871,7 @@ impl AuthState {
                 approved_at_ms: now,
             });
         }
+        self.bump_device_trust_generation(&request.requester_device);
         self.bump_trust_epoch();
         Ok((request, true))
     }
@@ -1836,6 +1949,10 @@ impl AuthState {
             let _ = adapter
                 .enrollment
                 .remove_approver(&mut adapter.directory, &approver);
+        }
+        self.bump_device_trust_generation(device_id);
+        for device_id in &before {
+            self.bump_device_trust_generation(device_id);
         }
         self.bump_trust_epoch();
         Ok((record, before))
@@ -2519,8 +2636,10 @@ mod tests {
             restored.trust_epoch, epoch_after_sync,
             "unchanged sync must not bump epoch while Reset persists"
         );
+        let verification_snapshot = restored.verification_trust_snapshot("PEER");
+        assert!(verification_snapshot.started_reset);
         restored
-            .mark_device_verified("PEER", &new_key.full_fingerprint(), true)
+            .mark_device_verified("PEER", &new_key.full_fingerprint(), verification_snapshot)
             .unwrap();
         assert_eq!(
             restored
@@ -2555,6 +2674,84 @@ mod tests {
             VerificationState::Verified
         );
         assert_eq!(restored.trust_epoch, epoch_after_verify);
+    }
+
+    #[test]
+    fn verification_rejects_trust_reset_during_flow_when_reset_existed_at_start() {
+        let old_key = DeviceKey::parse("curve-key-peer-old").unwrap();
+        let new_key = DeviceKey::parse("curve-key-peer-new").unwrap();
+        let id = MatrixDeviceId::parse("PEER").unwrap();
+        let mut state = state_with_own_identity();
+        state
+            .sync_devices(&[directory_device("PEER", &old_key, true)], 10)
+            .unwrap();
+        state
+            .sync_devices(&[directory_device("PEER", &new_key, true)], 20)
+            .unwrap();
+        assert!(state.device_trust.is_reset("PEER"));
+        let snapshot = state.verification_trust_snapshot("PEER");
+        assert!(snapshot.started_reset);
+
+        // A second trust/reset mutation for the same device and key happens
+        // while the original SAS flow is still live.
+        let affected: BTreeSet<String> = ["PEER".to_owned()].into_iter().collect();
+        let outcome = state.apply_trust_change(&affected, 30);
+        assert!(outcome.revoked_devices.contains(&"PEER".to_owned()));
+
+        let error = state
+            .mark_device_verified("PEER", &new_key.full_fingerprint(), snapshot)
+            .expect_err("trust reset during SAS flow must require new verification");
+        assert!(matches!(error, EngineError::TrustRequired(_)));
+        assert!(state.device_trust.is_reset("PEER"));
+        let record = state
+            .device_trust
+            .get("PEER")
+            .expect("persisted trust record");
+        assert!(!record.verified);
+        assert_eq!(record.key.as_deref(), Some(new_key.as_str()));
+        assert_eq!(
+            state
+                .adapter
+                .as_ref()
+                .unwrap()
+                .directory
+                .get(&id)
+                .unwrap()
+                .verification,
+            VerificationState::Reset
+        );
+    }
+
+    #[test]
+    fn verification_snapshot_allows_normal_flow_success() {
+        let key = DeviceKey::parse("curve-key-peer").unwrap();
+        let id = MatrixDeviceId::parse("PEER").unwrap();
+        let mut state = state_with_own_identity();
+        state
+            .sync_devices(&[directory_device("PEER", &key, true)], 10)
+            .unwrap();
+        let snapshot = state.verification_trust_snapshot("PEER");
+        assert!(!snapshot.started_reset);
+        state
+            .mark_device_verified("PEER", &key.full_fingerprint(), snapshot)
+            .unwrap();
+        assert_eq!(
+            state
+                .adapter
+                .as_ref()
+                .unwrap()
+                .directory
+                .get(&id)
+                .unwrap()
+                .verification,
+            VerificationState::Verified
+        );
+        let record = state
+            .device_trust
+            .get("PEER")
+            .expect("persisted trust record");
+        assert!(record.verified);
+        assert!(!record.verification_reset);
     }
 
     #[test]

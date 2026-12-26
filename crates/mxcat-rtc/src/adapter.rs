@@ -849,7 +849,9 @@ mod backend {
         SignalingEvent, candidate_address, candidate_kind_from_ice_type, candidate_protocol_is_udp,
         parse_candidate_line, sanitize_sdp, validate_data_only_sdp,
     };
-    use crate::channels::{CONTROL_LABEL, Channel, ChannelKind, parse_channel_label, stream_label};
+    use crate::channels::{
+        CONTROL_LABEL, Channel, ChannelKind, MAX_STREAM_ID, parse_channel_label, stream_label,
+    };
     use crate::network::{
         IpFamily, LocalPolicyViolation, LocalRtcPolicy, NetworkPolicy, ResolvedIceServers, TurnMode,
     };
@@ -1871,7 +1873,7 @@ mod backend {
                 }
             };
             let Some(kind) = parse_channel_label(&label) else {
-                tracing::warn!("rejecting data channel with unrecognized label");
+                tracing::warn!(%label, "rejecting data channel with unrecognized label");
                 let _ = dc.close().await;
                 return;
             };
@@ -2889,7 +2891,7 @@ mod backend {
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err(RtcError::Closed);
             }
-            if id == 0 {
+            if id == 0 || id > MAX_STREAM_ID {
                 return Err(RtcError::InvalidStreamId(id));
             }
             if let Some(violation) = self.inner.local_policy_error() {
@@ -3958,6 +3960,103 @@ mod backend {
                 .begin_remote_description(&expected)
                 .expect("retry after failed stack install");
             let _ = session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn create_stream_channel_enforces_stream_id_bound() {
+            let connector = host_only_session(652, SessionRole::Connector).await;
+            fake_verified_admission(&connector);
+            for invalid in [0, MAX_STREAM_ID + 1, 5000, u64::MAX] {
+                let error = match connector.create_stream_channel(invalid).await {
+                    Ok(_) => panic!("out-of-range stream ID must be rejected"),
+                    Err(error) => error,
+                };
+                assert!(
+                    matches!(error, RtcError::InvalidStreamId(id) if id == invalid),
+                    "{error:?}"
+                );
+            }
+            let valid = connector
+                .create_stream_channel(MAX_STREAM_ID)
+                .await
+                .expect("4096 stream ID must be accepted");
+            assert_eq!(valid.label(), stream_label(MAX_STREAM_ID));
+            assert_eq!(connector.active_stream_count(), 1);
+            valid.close().await.expect("close stream");
+            connector.close().await.expect("close connector");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn malformed_incoming_labels_do_not_close_listener_session() {
+            let listener = host_only_session(653, SessionRole::Listener).await;
+            fake_verified_admission(&listener);
+            let pc = listener.inner.pc().expect("listener pc");
+            for invalid in [
+                "mxcat.v1.tcp.4097",
+                "mxcat.v1.tcp.5000",
+                "mxcat.v1.tcp.01",
+                "mxcat.v1.tcp.",
+                "not-a-mxcat-label",
+            ] {
+                let dc = pc
+                    .create_data_channel(
+                        invalid,
+                        Some(RTCDataChannelInit {
+                            ordered: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .expect("data channel");
+                listener.inner.handle_incoming_data_channel(dc).await;
+                assert!(
+                    !listener.inner.closed.load(Ordering::Acquire),
+                    "malformed label {invalid:?} closed the listener session"
+                );
+                assert_eq!(
+                    listener.active_stream_count(),
+                    0,
+                    "malformed label {invalid:?} reserved a stream"
+                );
+                assert!(
+                    listener
+                        .inner
+                        .streams
+                        .lock()
+                        .expect("stream bookkeeping mutex poisoned")
+                        .used_ids
+                        .is_empty(),
+                    "malformed label {invalid:?} leaked a stream ID"
+                );
+                let accepted =
+                    tokio::time::timeout(Duration::from_millis(50), listener.next_stream_channel())
+                        .await;
+                assert!(
+                    accepted.is_err(),
+                    "malformed label {invalid:?} was queued for acceptance"
+                );
+            }
+
+            let valid_dc = pc
+                .create_data_channel(
+                    &stream_label(1),
+                    Some(RTCDataChannelInit {
+                        ordered: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .expect("valid data channel");
+            listener.inner.handle_incoming_data_channel(valid_dc).await;
+            let accepted =
+                tokio::time::timeout(Duration::from_secs(2), listener.next_stream_channel())
+                    .await
+                    .expect("accept timeout")
+                    .expect("valid stream accepted after malformed channels");
+            assert_eq!(accepted.label(), stream_label(1));
+            assert!(!listener.inner.closed.load(Ordering::Acquire));
+            accepted.close().await.expect("close accepted");
+            listener.close().await.expect("close listener");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
