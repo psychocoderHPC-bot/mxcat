@@ -152,6 +152,21 @@ impl RefreshBackend {
     fn generation(&self) -> u64 {
         self.state.lock().unwrap().generation
     }
+
+    fn install_live(&self) -> InstalledSession {
+        let mut state = self.state.lock().unwrap();
+        state.next_generation += 1;
+        state.generation = state.next_generation;
+        let identity = state.identity.clone().unwrap_or_else(|| OwnIdentity {
+            user_id: "@alice:example.org".into(),
+            device_id: "DEV1".into(),
+            device_key: Some("curve-key-reinstalled".into()),
+        });
+        InstalledSession {
+            identity,
+            generation: state.generation,
+        }
+    }
 }
 
 impl MatrixBackend for RefreshBackend {
@@ -1303,6 +1318,57 @@ async fn concurrent_refresh_failure_is_shared_without_duplicate_backend_call() {
             .expose(),
         "OLD-TOKEN"
     );
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotated_refresh_fails_closed_when_backend_session_generation_changes() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-backend-generation-change",
+        10_000,
+        short_policy(),
+        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    let gate = fixture.backend.block_next_refresh();
+    fixture
+        .backend
+        .push(refreshed("ROTATED-TOKEN", 10_800, None));
+    let engine = fixture.engine.clone();
+    let ctx = fixture.context();
+    let task = tokio::spawn(async move { engine.refresh_session(&ctx).await });
+    fixture.backend.started.notified().await;
+    let generation_before = fixture.backend.generation();
+    assert_eq!(
+        fixture.engine.own_session_generation(),
+        Some(generation_before),
+        "engine must be bound to the live backend session generation before rotation"
+    );
+    let installed = fixture.backend.install_live();
+    assert!(installed.generation > generation_before);
+    gate.add_permits(1);
+    let error = task
+        .await
+        .expect("refresh join")
+        .expect_err("backend session rotation must fail refresh closed");
+    assert!(
+        matches!(error, EngineError::LoginRequired(_)),
+        "expected typed fail-closed error, got {error:?}"
+    );
+    assert!(
+        fixture.store.load_credentials().unwrap().is_none(),
+        "fail-closed rotation must not leave stale stored credentials"
+    );
+    assert!(matches!(
+        fixture.engine.auth_refresh_status(),
+        AuthRefreshStatus::FailedClosed { reason, .. }
+            if reason.contains("backend session changed")
+    ));
+    assert_eq!(fixture.backend.calls(), 1);
     let report = fixture.shutdown().await;
     assert_eq!(report.remaining_tasks, 0);
 }

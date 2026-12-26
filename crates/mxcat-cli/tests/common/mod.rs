@@ -884,10 +884,12 @@ impl PtySession {
     }
 
     pub fn write_input(&mut self, data: &str) {
+        self.write_input_bytes(data.as_bytes());
+    }
+
+    pub fn write_input_bytes(&mut self, data: &[u8]) {
         use std::io::Write;
-        self.master
-            .write_all(data.as_bytes())
-            .expect("write pty input");
+        self.master.write_all(data).expect("write pty input");
         self.master.flush().expect("flush pty input");
     }
 

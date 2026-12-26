@@ -988,10 +988,7 @@ async fn prompt_passphrase_signal(
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => {
             let message = if error.kind() == io::ErrorKind::InvalidInput {
-                format!(
-                    "passphrase input is invalid; the maximum length is {} bytes",
-                    client::MAX_PASSPHRASE_BYTES
-                )
+                error.to_string()
             } else {
                 "failed to read the passphrase from the controlling terminal".to_owned()
             };
