@@ -14,8 +14,8 @@ use mxcat_protocol::{
 use mxcat_runtime::store::{AUDIT_FILE, ApprovedDevice, AuditDecision, AuditLog};
 use mxcat_runtime::{
     ApprovalRequestInfo, DaemonConfig, DaemonError, DaemonExitReport, EngineError, IpcClient,
-    IpcRequest, IpcResult, MatrixBackend, ProductionMatrixBackend, ProfilePaths, RuntimeEngine,
-    StateStore,
+    IpcRequest, IpcResult, MatrixBackend, ProductionMatrixBackend, ProfilePaths, ProfileStateStore,
+    RuntimeEngine, SecretText, StateStore, UnlockablePassphraseKeyProvider,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -64,6 +64,16 @@ async fn spawn_device(
 ) -> DeviceRuntime {
     let paths = env.paths(profile);
     let store = env.store(&paths);
+    spawn_device_with_store(hub, paths, device, key, store).await
+}
+
+async fn spawn_device_with_store(
+    hub: &Arc<LoopbackHub>,
+    paths: ProfilePaths,
+    device: &str,
+    key: &str,
+    store: Arc<dyn StateStore>,
+) -> DeviceRuntime {
     let engine = Arc::new(RuntimeEngine::with_backends(
         LoopbackBackend::new(hub.clone(), loopback_identity(USER, device, key)),
         LoopbackRtcBackend::new(hub.clone(), device),
@@ -1555,6 +1565,444 @@ async fn request_access_rejects_unverified_requester_before_sending() {
     work.cancel.cancel();
     assert_eq!(new.handle.await.unwrap().unwrap().remaining_tasks, 0);
     assert_eq!(work.handle.await.unwrap().unwrap().remaining_tasks, 0);
+    let _env = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locked_profile_rejects_enrollment_and_approval_commands_without_side_effects() {
+    let env = EngineEnv::new("enroll-lock-guard");
+    let hub = LoopbackHub::new();
+    let listener_key = "curve-key-LISTENER-LOCK";
+    let connector_key = "curve-key-CONNECTOR-LOCK";
+    hub.add_device(USER, "LISTENER1", listener_key, Some("listener"), true);
+    hub.add_device(USER, "CONNECTOR1", connector_key, Some("connector"), true);
+    let listener_fp = key_fingerprint(listener_key);
+    let connector_fp = key_fingerprint(connector_key);
+
+    let listener_paths = env.paths("listener");
+    let listener_store_impl = ProfileStateStore::open(
+        &listener_paths,
+        Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+    )
+    .expect("open listener store");
+    listener_store_impl
+        .unlock("lock-guard-passphrase")
+        .expect("unlock listener store");
+    listener_store_impl
+        .save_credentials(&credentials_for(USER, "LISTENER1"))
+        .unwrap();
+    listener_store_impl
+        .save_approvals(&approvals_for(&[("CONNECTOR1", &connector_fp)]))
+        .unwrap();
+    let listener_store: Arc<dyn StateStore> = Arc::new(listener_store_impl);
+
+    let connector_paths = env.paths("connector");
+    {
+        let store = env.store(&connector_paths);
+        store
+            .save_credentials(&credentials_for(USER, "CONNECTOR1"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[("LISTENER1", &listener_fp)]))
+            .unwrap();
+    }
+
+    let mut listener = spawn_device_with_store(
+        &hub,
+        listener_paths,
+        "LISTENER1",
+        listener_key,
+        listener_store.clone(),
+    )
+    .await;
+    let mut connector = spawn_device(&env, &hub, "connector", "CONNECTOR1", connector_key).await;
+
+    let requested = connector
+        .client
+        .call(IpcRequest::RequestAccess {
+            device: "LISTENER1".into(),
+        })
+        .await
+        .unwrap();
+    let IpcResult::AccessRequested { request, .. } = requested else {
+        panic!("expected AccessRequested");
+    };
+    let prompt = wait_for_approval(&mut listener.client, "CONNECTOR1", None).await;
+    assert_eq!(prompt.request, request);
+    wait_until(Duration::from_secs(3), || async {
+        let audit_persisted = listener_store.load_audit_log().is_ok_and(|log| {
+            log.records.iter().any(|record| {
+                record.request_id.as_deref() == Some(request.as_str())
+                    && record.decision == AuditDecision::Requested
+            })
+        });
+        let challenge_sent = hub
+            .sent_enrollments()
+            .iter()
+            .any(|(sender, recipient, message)| {
+                sender == "LISTENER1"
+                    && recipient == "CONNECTOR1"
+                    && message.kind == EnrollmentKind::EnrollmentChallenge
+            });
+        audit_persisted && challenge_sent
+    })
+    .await;
+
+    let approvals_before = listener_store.load_approvals().unwrap();
+    let audit_before = listener_store.load_audit_log().unwrap();
+    let list_calls_before = hub.list_devices_calls_for("LISTENER1");
+    let sent_before = hub.sent_enrollments().len();
+    let synced_before = hub.approvals_synced_to("LISTENER1");
+
+    let locked = listener.client.call(IpcRequest::Lock).await.unwrap();
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(listener_store.is_locked());
+
+    for request in [
+        IpcRequest::Approve {
+            request: prompt.request.clone(),
+        },
+        IpcRequest::Deny {
+            request: prompt.request.clone(),
+        },
+        IpcRequest::RequestAccess {
+            device: "CONNECTOR1".into(),
+        },
+        IpcRequest::ApproverAdd {
+            device: "CONNECTOR1".into(),
+        },
+        IpcRequest::ApproverRemove {
+            device: "CONNECTOR1".into(),
+        },
+        IpcRequest::ApproverList,
+        IpcRequest::Approvals,
+        IpcRequest::Revoke {
+            device: "CONNECTOR1".into(),
+        },
+        IpcRequest::Trust {
+            device: "CONNECTOR1".into(),
+        },
+        IpcRequest::Verify {
+            device: "CONNECTOR1".into(),
+        },
+        IpcRequest::VerifyPoll {
+            device: "CONNECTOR1".into(),
+            include_symbols: true,
+        },
+        IpcRequest::VerifyRespond {
+            device: "CONNECTOR1".into(),
+            confirm: true,
+        },
+        IpcRequest::VerifyCancel {
+            device: "CONNECTOR1".into(),
+        },
+    ] {
+        let error = listener
+            .client
+            .call(request)
+            .await
+            .expect_err("locked profile command must fail");
+        assert_eq!(error.code, "STORE_LOCKED", "unexpected error: {error:?}");
+        assert_eq!(error.exit_code(), 3);
+    }
+
+    assert!(listener_store.is_locked());
+    assert_eq!(listener_store.load_approvals().unwrap(), approvals_before);
+    assert_eq!(listener_store.load_audit_log().unwrap(), audit_before);
+    assert_eq!(
+        hub.list_devices_calls_for("LISTENER1"),
+        list_calls_before,
+        "locked enrollment/verifier commands must not call backend list_devices"
+    );
+    assert_eq!(
+        hub.sent_enrollments().len(),
+        sent_before,
+        "locked commands must not send enrollment messages"
+    );
+    assert_eq!(
+        hub.approvals_synced_to("LISTENER1"),
+        synced_before,
+        "locked commands must not sync approvals to the backend"
+    );
+
+    let unlocked = listener
+        .client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("lock-guard-passphrase"),
+        })
+        .await
+        .expect("unlock listener");
+    assert!(matches!(unlocked, IpcResult::Unlocked { .. }));
+    match listener.client.call(IpcRequest::Approvals).await.unwrap() {
+        IpcResult::Approvals { requests } => {
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].request, prompt.request);
+            assert_eq!(requests[0].device, "CONNECTOR1");
+        }
+        other => panic!("expected approvals, got {other:?}"),
+    }
+    listener
+        .client
+        .call(IpcRequest::Approve {
+            request: prompt.request,
+        })
+        .await
+        .expect("pending request survives failed locked decisions");
+
+    listener.cancel.cancel();
+    connector.cancel.cancel();
+    assert_eq!(listener.handle.await.unwrap().unwrap().remaining_tasks, 0);
+    assert_eq!(connector.handle.await.unwrap().unwrap().remaining_tasks, 0);
+    let _env = env;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_unlockable_device(
+    env: &EngineEnv,
+    hub: &Arc<LoopbackHub>,
+    profile: &str,
+    device: &str,
+    key: &str,
+    passphrase: &str,
+    peer: &str,
+    peer_key: &str,
+) -> DeviceRuntime {
+    let paths = env.paths(profile);
+    let store_impl = ProfileStateStore::open(
+        &paths,
+        Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+    )
+    .expect("open unlockable store");
+    store_impl.unlock(passphrase).expect("unlock store");
+    store_impl
+        .save_credentials(&credentials_for(USER, device))
+        .unwrap();
+    let peer_fp = key_fingerprint(peer_key);
+    store_impl
+        .save_approvals(&approvals_for(&[(peer, &peer_fp)]))
+        .unwrap();
+    let store: Arc<dyn StateStore> = Arc::new(store_impl);
+    spawn_device_with_store(hub, paths, device, key, store).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_waits_for_inflight_request_access_before_locking() {
+    let env = EngineEnv::new("enroll-lock-request-access-race");
+    let hub = LoopbackHub::new();
+    let connector_key = "curve-key-CONNECTOR-RACE";
+    let listener_key = "curve-key-LISTENER-RACE";
+    hub.add_device(USER, "CONNECTOR1", connector_key, Some("connector"), true);
+    hub.add_device(USER, "LISTENER1", listener_key, Some("listener"), true);
+    let _listener_inbox = LoopbackBackend::new(
+        hub.clone(),
+        loopback_identity(USER, "LISTENER1", listener_key),
+    );
+    let mut connector = spawn_unlockable_device(
+        &env,
+        &hub,
+        "connector",
+        "CONNECTOR1",
+        connector_key,
+        "race-passphrase",
+        "LISTENER1",
+        listener_key,
+    )
+    .await;
+
+    let gate = hub.block_next_list_devices("CONNECTOR1");
+    let request_paths = connector.paths.clone();
+    let request_task = tokio::spawn(async move {
+        let mut client = ready_client(&request_paths).await;
+        client
+            .call(IpcRequest::RequestAccess {
+                device: "LISTENER1".into(),
+            })
+            .await
+    });
+    assert!(
+        gate.wait_entered(Duration::from_secs(3)).await,
+        "RequestAccess must pause in backend list_devices"
+    );
+    let lock_paths = connector.paths.clone();
+    let mut lock_task = tokio::spawn(async move {
+        let mut client = ready_client(&lock_paths).await;
+        client.call(IpcRequest::Lock).await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut lock_task)
+            .await
+            .is_err(),
+        "Lock must wait for the in-flight unlocked command to finish"
+    );
+    gate.release();
+    let requested = request_task
+        .await
+        .expect("request join")
+        .expect("request completes before lock");
+    assert!(matches!(requested, IpcResult::AccessRequested { .. }));
+    let locked = lock_task.await.expect("lock join").expect("lock result");
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(connector.store.is_locked());
+
+    let sent_after_lock = hub.sent_enrollments().len();
+    let approvals_after_lock = connector.store.load_approvals().unwrap();
+    let audit_after_lock = connector.store.load_audit_log().unwrap();
+    assert_eq!(
+        sent_after_lock, 1,
+        "request access sends before Lock returns"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(hub.sent_enrollments().len(), sent_after_lock);
+    assert_eq!(
+        connector.store.load_approvals().unwrap(),
+        approvals_after_lock
+    );
+    assert_eq!(connector.store.load_audit_log().unwrap(), audit_after_lock);
+    let blocked = connector
+        .client
+        .call(IpcRequest::RequestAccess {
+            device: "LISTENER1".into(),
+        })
+        .await
+        .expect_err("new unlocked command after Lock returns must fail closed");
+    assert_eq!(blocked.code, "STORE_LOCKED");
+
+    for device in [connector] {
+        device.cancel.cancel();
+        assert_eq!(device.handle.await.unwrap().unwrap().remaining_tasks, 0);
+    }
+    let _env = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_waits_for_inflight_approve_verification_before_locking() {
+    let env = EngineEnv::new("enroll-lock-approve-race");
+    let hub = LoopbackHub::new();
+    let listener_key = "curve-key-LISTENER-APPROVE-RACE";
+    let connector_key = "curve-key-CONNECTOR-APPROVE-RACE";
+    hub.add_device(USER, "LISTENER1", listener_key, Some("listener"), true);
+    hub.add_device(USER, "CONNECTOR1", connector_key, Some("connector"), true);
+    // Keep the requester's inbox open without a daemon consuming the
+    // confirmation asynchronously after Lock returns.
+    let _connector_inbox = LoopbackBackend::new(
+        hub.clone(),
+        loopback_identity(USER, "CONNECTOR1", connector_key),
+    );
+    let mut listener = spawn_unlockable_device(
+        &env,
+        &hub,
+        "listener",
+        "LISTENER1",
+        listener_key,
+        "approve-passphrase",
+        "CONNECTOR1",
+        connector_key,
+    )
+    .await;
+
+    let now = now_ms();
+    let request_message = EnrollmentMessage {
+        v: 1,
+        kind: EnrollmentKind::EnrollmentRequest,
+        id: proto_id(0xa1),
+        to: proto_device("LISTENER1"),
+        sent_ms: TimestampMs::from_millis(now),
+        ttl_ms: DurationMs::from_millis(ENROLL_TTL_MS),
+        request_id: None,
+        instance: None,
+        challenge: None,
+        requester_device: Some(proto_device("CONNECTOR1")),
+        requester_key: Some(PeerKey::new(connector_key).unwrap()),
+        approver: Some(proto_device("LISTENER1")),
+        confirmation_phrase: None,
+        single_use: Some(true),
+    };
+    hub.deliver_enrollment_message("CONNECTOR1", "LISTENER1", request_message)
+        .unwrap();
+    let prompt = wait_for_approval(&mut listener.client, "CONNECTOR1", None).await;
+    wait_until(Duration::from_secs(3), || async {
+        let audit_persisted = listener.store.load_audit_log().is_ok_and(|log| {
+            log.records.iter().any(|record| {
+                record.request_id.as_deref() == Some(prompt.request.as_str())
+                    && record.decision == AuditDecision::Requested
+            })
+        });
+        let challenge_sent = hub
+            .sent_enrollments()
+            .iter()
+            .any(|(sender, recipient, message)| {
+                sender == "LISTENER1"
+                    && recipient == "CONNECTOR1"
+                    && message.kind == EnrollmentKind::EnrollmentChallenge
+            });
+        audit_persisted && challenge_sent
+    })
+    .await;
+
+    let gate = hub.block_next_list_devices("LISTENER1");
+    let approve_paths = listener.paths.clone();
+    let approve_request = prompt.request.clone();
+    let approve_task = tokio::spawn(async move {
+        let mut client = ready_client(&approve_paths).await;
+        client
+            .call(IpcRequest::Approve {
+                request: approve_request,
+            })
+            .await
+    });
+    assert!(
+        gate.wait_entered(Duration::from_secs(3)).await,
+        "Approve must pause in backend list_devices requester verification"
+    );
+    let lock_paths = listener.paths.clone();
+    let mut lock_task = tokio::spawn(async move {
+        let mut client = ready_client(&lock_paths).await;
+        client.call(IpcRequest::Lock).await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut lock_task)
+            .await
+            .is_err(),
+        "Lock must wait for the in-flight Approve to finish"
+    );
+    gate.release();
+    let approved = approve_task
+        .await
+        .expect("approve join")
+        .expect("approve completes before lock");
+    assert!(matches!(approved, IpcResult::Approved { .. }));
+    let locked = lock_task.await.expect("lock join").expect("lock result");
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(listener.store.is_locked());
+
+    let sent_after_lock = hub.sent_enrollments().len();
+    let approvals_after_lock = listener.store.load_approvals().unwrap();
+    let audit_after_lock = listener.store.load_audit_log().unwrap();
+    assert!(
+        audit_after_lock.records.iter().any(|record| {
+            record.request_id.as_deref() == Some(prompt.request.as_str())
+                && record.decision == AuditDecision::Approved
+        }),
+        "approval audit commit must happen before Lock returns"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(hub.sent_enrollments().len(), sent_after_lock);
+    assert_eq!(
+        listener.store.load_approvals().unwrap(),
+        approvals_after_lock
+    );
+    assert_eq!(listener.store.load_audit_log().unwrap(), audit_after_lock);
+    let blocked = listener
+        .client
+        .call(IpcRequest::Approve {
+            request: prompt.request,
+        })
+        .await
+        .expect_err("new unlocked command after Lock returns must fail closed");
+    assert_eq!(blocked.code, "STORE_LOCKED");
+
+    listener.cancel.cancel();
+    assert_eq!(listener.handle.await.unwrap().unwrap().remaining_tasks, 0);
     let _env = env;
 }
 

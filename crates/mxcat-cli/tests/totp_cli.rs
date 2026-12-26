@@ -1730,7 +1730,12 @@ mod feature_on {
     struct AdminState {
         list_calls: usize,
         unlock_calls: usize,
+        unlock_passphrases: Vec<String>,
         lock_init: bool,
+        verify_locked: bool,
+        remove_locked: bool,
+        verify_codes: Vec<String>,
+        remove_calls: Vec<(String, bool)>,
         init_calls: usize,
         init_cancels: Vec<(String, String)>,
         init_confirms: Vec<String>,
@@ -1768,7 +1773,12 @@ mod feature_on {
         let state = Arc::new(Mutex::new(AdminState {
             list_calls: 0,
             unlock_calls: 0,
+            unlock_passphrases: Vec::new(),
             lock_init: false,
+            verify_locked: false,
+            remove_locked: false,
+            verify_codes: Vec::new(),
+            remove_calls: Vec::new(),
             init_calls: 0,
             init_cancels: Vec::new(),
             init_confirms: Vec::new(),
@@ -1842,14 +1852,62 @@ mod feature_on {
                                     }
                                 }
                             }
-                            IpcRequest::Unlock { .. } => {
-                                state.lock().unwrap().unlock_calls += 1;
+                            IpcRequest::Unlock { passphrase } => {
+                                let mut guard = state.lock().unwrap();
+                                guard.unlock_calls += 1;
+                                guard
+                                    .unlock_passphrases
+                                    .push(passphrase.expose().to_owned());
+                                guard.verify_locked = false;
+                                guard.remove_locked = false;
                                 IpcResponse::Ok {
                                     result: IpcResult::Unlocked {
                                         user: None,
                                         device: None,
                                         homeserver: None,
                                     },
+                                }
+                            }
+                            IpcRequest::TotpVerify { name, code } => {
+                                let mut guard = state.lock().unwrap();
+                                guard.verify_codes.push(code.expose().to_owned());
+                                if guard.verify_locked {
+                                    IpcResponse::Error {
+                                        error: IpcError::new(
+                                            "STORE_LOCKED",
+                                            "profile store is locked",
+                                            mxcat_core::ExitStatus::LoginOrTrustRequired,
+                                            false,
+                                        ),
+                                    }
+                                } else {
+                                    IpcResponse::Ok {
+                                        result: IpcResult::TotpVerified { name },
+                                    }
+                                }
+                            }
+                            IpcRequest::TotpRemove {
+                                name,
+                                code,
+                                confirmed,
+                            } => {
+                                let mut guard = state.lock().unwrap();
+                                guard
+                                    .remove_calls
+                                    .push((code.expose().to_owned(), confirmed));
+                                if guard.remove_locked {
+                                    IpcResponse::Error {
+                                        error: IpcError::new(
+                                            "STORE_LOCKED",
+                                            "profile store is locked",
+                                            mxcat_core::ExitStatus::LoginOrTrustRequired,
+                                            false,
+                                        ),
+                                    }
+                                } else {
+                                    IpcResponse::Ok {
+                                        result: IpcResult::TotpRemoved { name },
+                                    }
                                 }
                             }
                             IpcRequest::TotpInitCancel {
@@ -2685,6 +2743,126 @@ mod feature_on {
             let guard = state.lock().unwrap();
             assert_eq!(guard.list_calls, 2);
             assert_eq!(guard.bind_reauth, vec![Some("B".repeat(1024))]);
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn locked_verify_and_remove_reacquire_fresh_code_after_unlock() {
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let code_marker = "Authenticator code for work";
+        let passphrase_marker = "Matrix profile store passphrase";
+
+        let (state, server) = spawn_admin_server(&rt, &env, "passphrase");
+        state.lock().unwrap().verify_locked = true;
+        let mut session =
+            common::PtySession::spawn(&env, &["--json", "2fa", "verify", "-n", "work"], &[]);
+        assert!(
+            common::wait_until(std::time::Duration::from_secs(5), || {
+                session.output_text().matches(code_marker).count() == 1 && !session.echo_enabled()
+            }),
+            "first code prompt did not appear: {}",
+            session.output_text()
+        );
+        session.write_input("111111\n");
+        assert!(
+            common::wait_until(std::time::Duration::from_secs(5), || {
+                session.output_text().contains(passphrase_marker) && !session.echo_enabled()
+            }),
+            "unlock prompt did not appear after STORE_LOCKED: {}",
+            session.output_text()
+        );
+        assert_eq!(
+            session.output_text().matches(code_marker).count(),
+            1,
+            "passphrase prompt must precede the fresh code prompt: {}",
+            session.output_text()
+        );
+        session.write_input("SYNTHETIC-PASS\n");
+        assert!(
+            common::wait_until(std::time::Duration::from_secs(5), || {
+                session.output_text().matches(code_marker).count() >= 2 && !session.echo_enabled()
+            }),
+            "fresh code prompt did not appear after unlock: {}",
+            session.output_text()
+        );
+        session.write_input("222222\n");
+        let result = session.finish(std::time::Duration::from_secs(10));
+        assert_eq!(result.status, Some(0), "verify output: {}", result.output);
+        assert!(
+            !result.output.contains("111111") && !result.output.contains("222222"),
+            "verify echoed a code: {}",
+            result.output
+        );
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.unlock_passphrases, vec!["SYNTHETIC-PASS".to_owned()]);
+            assert_eq!(
+                guard.verify_codes,
+                vec!["111111".to_owned(), "222222".to_owned()],
+                "unlocked verify must carry the post-unlock code"
+            );
+        }
+        server.abort();
+
+        let (state, server) = spawn_admin_server(&rt, &env, "passphrase");
+        state.lock().unwrap().remove_locked = true;
+        let mut session =
+            common::PtySession::spawn(&env, &["--json", "2fa", "remove", "-n", "work"], &[]);
+        assert!(
+            common::wait_until(std::time::Duration::from_secs(5), || {
+                session.output_text().contains("Remove TOTP profile work")
+            }),
+            "confirmation prompt did not appear: {}",
+            session.output_text()
+        );
+        session.write_input("y\n");
+        assert!(
+            common::wait_until(std::time::Duration::from_secs(5), || {
+                session.output_text().matches(code_marker).count() == 1 && !session.echo_enabled()
+            }),
+            "first code prompt did not appear: {}",
+            session.output_text()
+        );
+        session.write_input("333333\n");
+        assert!(
+            common::wait_until(std::time::Duration::from_secs(5), || {
+                session.output_text().contains(passphrase_marker) && !session.echo_enabled()
+            }),
+            "unlock prompt did not appear after STORE_LOCKED: {}",
+            session.output_text()
+        );
+        assert_eq!(
+            session.output_text().matches(code_marker).count(),
+            1,
+            "passphrase prompt must precede the fresh code prompt: {}",
+            session.output_text()
+        );
+        session.write_input("SYNTHETIC-PASS\n");
+        assert!(
+            common::wait_until(std::time::Duration::from_secs(5), || {
+                session.output_text().matches(code_marker).count() >= 2 && !session.echo_enabled()
+            }),
+            "fresh code prompt did not appear after unlock: {}",
+            session.output_text()
+        );
+        session.write_input("444444\n");
+        let result = session.finish(std::time::Duration::from_secs(10));
+        assert_eq!(result.status, Some(0), "remove output: {}", result.output);
+        assert!(
+            !result.output.contains("333333") && !result.output.contains("444444"),
+            "remove echoed a code: {}",
+            result.output
+        );
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.unlock_passphrases, vec!["SYNTHETIC-PASS".to_owned()]);
+            assert_eq!(
+                guard.remove_calls,
+                vec![("333333".to_owned(), true), ("444444".to_owned(), true),],
+                "unlocked remove must carry the post-unlock code"
+            );
         }
         server.abort();
     }

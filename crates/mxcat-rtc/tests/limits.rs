@@ -269,6 +269,11 @@ fn control_and_stream_labels_are_strict() {
         Some(ChannelKind::Stream { id: 7 })
     );
     assert_eq!(ChannelKind::Stream { id: 7 }.label(), "mxcat.v1.tcp.7");
+    assert_eq!(mxcat_rtc::MAX_STREAM_ID, 4096);
+    assert_eq!(
+        parse_channel_label(&stream_label(4096)),
+        Some(ChannelKind::Stream { id: 4096 })
+    );
 
     for invalid in [
         "",
@@ -280,6 +285,9 @@ fn control_and_stream_labels_are_strict() {
         "mxcat.v1.tcp.7.extra",
         "mxcat.v1.other",
         "mxcat.v1.control.2",
+        "mxcat.v1.tcp.4097",
+        "mxcat.v1.tcp.5000",
+        "mxcat.v1.tcp.18446744073709551616",
     ] {
         assert_eq!(parse_channel_label(invalid), None, "{invalid:?}");
     }

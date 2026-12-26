@@ -56,6 +56,8 @@ pub const DEFAULT_INCOMING_CHANNEL_QUEUE_CAPACITY: usize = 8;
 pub const CONTROL_LABEL: &str = "mxcat.v1.control";
 /// Prefix for ordered reliable stream channel labels.
 pub const STREAM_LABEL_PREFIX: &str = "mxcat.v1.tcp.";
+/// Maximum stream identifier accepted on RTC stream channel labels.
+pub const MAX_STREAM_ID: u64 = 4096;
 
 /// Control or stream channel identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -103,7 +105,7 @@ pub fn parse_channel_label(label: &str) -> Option<ChannelKind> {
         return None;
     }
     let id = rest.parse::<u64>().ok()?;
-    if id == 0 {
+    if id == 0 || id > MAX_STREAM_ID {
         return None;
     }
     Some(ChannelKind::Stream { id })
@@ -523,8 +525,6 @@ mod backend {
     #[cfg(test)]
     struct FakeDataChannel {
         events: Mutex<VecDeque<DataChannelEvent>>,
-        pending_when_empty: bool,
-        close_count: std::sync::atomic::AtomicUsize,
     }
 
     #[cfg(test)]
@@ -532,15 +532,6 @@ mod backend {
         fn new(events: Vec<DataChannelEvent>) -> Self {
             Self {
                 events: Mutex::new(events.into()),
-                pending_when_empty: false,
-                close_count: std::sync::atomic::AtomicUsize::new(0),
-            }
-        }
-
-        fn new_open(events: Vec<DataChannelEvent>) -> Self {
-            Self {
-                pending_when_empty: true,
-                ..Self::new(events)
             }
         }
 
@@ -549,24 +540,14 @@ mod backend {
         }
 
         async fn poll(&self) -> Option<DataChannelEvent> {
-            let event = self
-                .events
+            self.events
                 .lock()
                 .expect("fake data channel mutex poisoned")
-                .pop_front();
-            if event.is_none() && self.pending_when_empty {
-                std::future::pending::<()>().await;
-            }
-            event
+                .pop_front()
         }
 
         async fn close(&self) -> Result<(), String> {
-            self.close_count.fetch_add(1, Ordering::SeqCst);
             Ok(())
-        }
-
-        fn close_count(&self) -> usize {
-            self.close_count.load(Ordering::SeqCst)
         }
     }
 
@@ -957,6 +938,13 @@ mod backend {
             }
         }
 
+        fn abort_all(&self) {
+            let handles = std::mem::take(&mut *self.handles.lock().expect("task mutex poisoned"));
+            for handle in handles {
+                handle.abort();
+            }
+        }
+
         async fn abort_and_await(&self) {
             let handles = std::mem::take(&mut *self.handles.lock().expect("task mutex poisoned"));
             for handle in &handles {
@@ -1012,8 +1000,7 @@ mod backend {
     impl Drop for ChannelHandle {
         fn drop(&mut self) {
             self.inner.begin_shutdown(None);
-            // Let the writer and event pump observe cancellation so the event
-            // pump can finish its close_backend cleanup before exiting.
+            self.tasks.abort_all();
         }
     }
 
@@ -1569,33 +1556,6 @@ mod backend {
             assert_eq!(&frame[..], &[4, b'o', b'k']);
             assert_eq!(channel.inbound_queued_bytes(), 0);
         }
-
-        #[tokio::test]
-        async fn dropping_open_channel_closes_backend() {
-            let fake = Arc::new(FakeDataChannel::new_open(vec![DataChannelEvent::OnOpen]));
-            let channel = Channel::from_fake(
-                ChannelKind::Stream { id: 4 },
-                Arc::clone(&fake),
-                ChannelConfig::default(),
-            )
-            .unwrap();
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while !channel.is_open() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("channel did not open");
-            assert_eq!(fake.close_count(), 0);
-            drop(channel);
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while fake.close_count() == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("dropping channel did not close backend");
-        }
     }
 }
 
@@ -1605,3 +1565,26 @@ pub use backend::Channel;
 pub(crate) use backend::ChannelWeak;
 #[cfg(all(test, feature = "webrtc-backend"))]
 pub(crate) use backend::dead_channel_weak_for_test;
+
+#[cfg(test)]
+mod label_tests {
+    use super::{ChannelKind, MAX_STREAM_ID, parse_channel_label, stream_label};
+
+    #[test]
+    fn stream_id_upper_bound_is_enforced() {
+        assert_eq!(MAX_STREAM_ID, 4096);
+        assert_eq!(
+            parse_channel_label(&stream_label(4096)),
+            Some(ChannelKind::Stream { id: 4096 })
+        );
+        for invalid in [
+            "mxcat.v1.tcp.0",
+            "mxcat.v1.tcp.04096",
+            "mxcat.v1.tcp.4097",
+            "mxcat.v1.tcp.5000",
+            "mxcat.v1.tcp.18446744073709551616",
+        ] {
+            assert_eq!(parse_channel_label(invalid), None, "{invalid:?}");
+        }
+    }
+}

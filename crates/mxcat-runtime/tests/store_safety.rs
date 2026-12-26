@@ -15,7 +15,7 @@ use mxcat_runtime::{
     APPROVALS_FILE, CREDENTIALS_ENTRY, DaemonConfig, DaemonError, DaemonLock, FixedPeerUid,
     IpcServer, IpcServerError, POLICIES_FILE, PassphraseKeyProvider, PathEnv, ProfileStateStore,
     StateStore, StoreError, UnlockablePassphraseKeyProvider, atomic_write_private,
-    open_private_log_file, validate_profile_name,
+    ensure_private_dir, open_private_log_file, validate_profile_name,
 };
 
 #[tokio::test]
@@ -136,6 +136,108 @@ fn state_directory_symlinks_and_unsafe_modes_are_refused() {
     set_mode(&paths.state_root, 0o700);
     set_mode(&paths.profile_state_dir, 0o750);
     assert_eq!(paths.prepare_state(), Err(StoreError::UnsafePermissions));
+}
+
+#[test]
+fn private_directory_creation_rejects_writable_ancestors() {
+    let env = TestEnv::new();
+    for mode in [0o777, 0o770, 0o702] {
+        let ancestor = env.base.join(format!("writable-ancestor-{mode:o}"));
+        fs::create_dir(&ancestor).unwrap();
+        set_mode(&ancestor, mode);
+        let target = ancestor.join("mxcat/profile");
+        assert_eq!(
+            ensure_private_dir(&target),
+            Err(StoreError::UnsafePermissions),
+            "ancestor mode {mode:o} must be rejected"
+        );
+        assert!(!target.exists());
+    }
+
+    // A non-writable, user-owned ancestor (0755) still allows private
+    // directory creation underneath it.
+    let ancestor = env.base.join("readable-ancestor");
+    fs::create_dir(&ancestor).unwrap();
+    set_mode(&ancestor, 0o755);
+    let target = ancestor.join("mxcat/profile");
+    ensure_private_dir(&target).unwrap();
+    assert_eq!(file_mode(&target), 0o700);
+    assert_eq!(file_mode(target.parent().unwrap()), 0o700);
+    ensure_private_dir(&target).unwrap();
+}
+
+#[test]
+fn private_directory_rejects_existing_private_dir_under_writable_ancestor() {
+    let env = TestEnv::new();
+    for mode in [0o770, 0o777] {
+        let share = env.base.join(format!("existing-share-{mode:o}"));
+        fs::create_dir(&share).unwrap();
+        set_mode(&share, mode);
+        let private = share.join("mxcat");
+        fs::create_dir(&private).unwrap();
+        set_mode(&private, 0o700);
+        assert_eq!(
+            ensure_private_dir(&private),
+            Err(StoreError::UnsafePermissions),
+            "existing private directory under writable ancestor mode {mode:o} must be rejected"
+        );
+        let child = private.join("profile");
+        assert_eq!(
+            ensure_private_dir(&child),
+            Err(StoreError::UnsafePermissions),
+            "missing child under writable ancestor mode {mode:o} must be rejected"
+        );
+        assert!(
+            !child.exists(),
+            "rejected nested target must not be created"
+        );
+    }
+}
+
+#[test]
+fn private_reads_and_logs_reject_writable_ancestors() {
+    let env = TestEnv::new();
+    let paths = env.paths("writable-ancestor-read");
+    let store = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
+    store.save_approvals(&sample_approvals()).unwrap();
+    let log = paths.profile_state_dir.join("mxcat.log");
+    let _log = open_private_log_file(&log).unwrap();
+
+    set_mode(&paths.state_root, 0o770);
+    assert_eq!(store.load_approvals(), Err(StoreError::UnsafePermissions));
+    assert_eq!(
+        open_private_log_file(&log).unwrap_err(),
+        StoreError::UnsafePermissions
+    );
+    set_mode(&paths.state_root, 0o700);
+    assert!(store.load_approvals().is_ok());
+    let _log = open_private_log_file(&log).unwrap();
+}
+
+#[test]
+fn private_reads_reject_replaced_ancestor_symlink() {
+    let env = TestEnv::new();
+    let paths = env.paths("ancestor-read");
+    let store = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
+    store.save_approvals(&sample_approvals()).unwrap();
+
+    let real_root = env.base.join("real-state-read");
+    fs::rename(&paths.state_root, &real_root).unwrap();
+    symlink(&real_root, &paths.state_root).unwrap();
+    assert_eq!(store.load_approvals(), Err(StoreError::Symlink));
+}
+
+#[test]
+fn private_reads_reject_unsafe_parent_permissions() {
+    let env = TestEnv::new();
+    let paths = env.paths("unsafe-parent-read");
+    let store = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
+    store.save_approvals(&sample_approvals()).unwrap();
+
+    set_mode(&paths.profile_state_dir, 0o777);
+    assert_eq!(store.load_approvals(), Err(StoreError::UnsafePermissions));
+    set_mode(&paths.profile_state_dir, 0o700);
+    assert!(store.load_approvals().is_ok());
 }
 
 #[tokio::test]
@@ -320,6 +422,22 @@ fn log_file_rejects_symlinks_unsafe_modes_and_writable_parent() {
 }
 
 #[test]
+fn log_file_rejects_replaced_ancestor_symlink() {
+    let env = TestEnv::new();
+    let paths = env.paths("ancestor-log");
+    paths.prepare_state().unwrap();
+    let log = paths.profile_state_dir.join("mxcat.log");
+
+    let real_root = env.base.join("real-state-log");
+    fs::rename(&paths.state_root, &real_root).unwrap();
+    symlink(&real_root, &paths.state_root).unwrap();
+    assert_eq!(
+        open_private_log_file(&log).unwrap_err(),
+        StoreError::Symlink
+    );
+}
+
+#[test]
 fn corrupt_unknown_and_missing_schema_fields_fail_closed() {
     let env = TestEnv::new();
     let paths = env.paths("default");
@@ -455,6 +573,45 @@ fn corrupt_unknown_and_missing_schema_fields_fail_closed() {
         store.save_service_policy(&bad_service),
         Err(StoreError::UnsupportedPolicy)
     );
+}
+
+#[test]
+fn delete_credentials_preserves_locked_file_unless_explicitly_forced() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store = ProfileStateStore::open(&paths, provider).unwrap();
+    store.unlock("passphrase").unwrap();
+    store
+        .save_credentials(&sample_credentials("LOCKED-DELETE-TOKEN"))
+        .unwrap();
+    let credentials_path = paths.profile_state_dir.join("credentials.enc");
+    let before = fs::read(&credentials_path).unwrap();
+
+    store.lock();
+    assert!(store.is_locked());
+    store.delete_credentials().unwrap();
+    assert!(!store.delete_credentials_if_unlocked().unwrap());
+    assert_eq!(
+        fs::read(&credentials_path).unwrap(),
+        before,
+        "lock-aware deletion must preserve credentials.enc while locked"
+    );
+    store.unlock("passphrase").unwrap();
+    assert_eq!(
+        store
+            .load_credentials()
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "LOCKED-DELETE-TOKEN"
+    );
+
+    store.lock();
+    store.delete_credentials_while_locked().unwrap();
+    assert!(!credentials_path.exists());
+    assert!(!store.is_locked());
 }
 
 #[test]

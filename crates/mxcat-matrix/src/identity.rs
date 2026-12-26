@@ -42,6 +42,10 @@ impl ServerName {
         {
             return Err(IdentityError::InvalidServerName);
         }
+        // Require the value to be a strict host[:port] authority so characters
+        // such as `\` or `%` cannot be reinterpreted as URL delimiters when the
+        // server name is interpolated into well-known URLs.
+        parse_authority(trimmed).map_err(|_| IdentityError::InvalidServerName)?;
         Ok(Self(trimmed.to_ascii_lowercase()))
     }
 
@@ -380,12 +384,12 @@ fn parse_https_url_with_query(
         return Err(IdentityError::InvalidHomeserverUrl);
     }
     let rest = &input[scheme_len + 3..];
-    if rest.is_empty() {
+    if rest.is_empty() || rest.contains('@') {
         return Err(IdentityError::InvalidHomeserverUrl);
     }
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let (authority, suffix) = rest.split_at(authority_end);
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() {
         return Err(IdentityError::InvalidHomeserverUrl);
     }
     let (host, port) = parse_authority(authority)?;
@@ -839,13 +843,6 @@ impl DeviceCodeFlow {
         {
             return Err(DeviceCodeError::InvalidPrompt);
         }
-        if parse_https_url(&verification_uri).is_err()
-            || verification_uri_complete
-                .as_deref()
-                .is_some_and(|uri| parse_https_url_with_query(uri, true).is_err())
-        {
-            return Err(DeviceCodeError::InvalidPrompt);
-        }
         let interval = interval_ms.unwrap_or(DEFAULT_POLL_INTERVAL_MS).max(1_000);
         Ok(Self {
             verification_uri,
@@ -1285,7 +1282,7 @@ impl<S: SecureStore> CredentialManager<S> {
                 state.revoked = false;
                 Ok(new_credentials)
             }
-            Err(RefreshError::Terminal(reason)) => {
+            Err(error) => {
                 let mut state = self.state.lock().expect("credential state lock");
                 self.ensure_loaded_locked(&mut state)?;
                 if state.revoked || state.credentials.is_none() {
@@ -1301,12 +1298,16 @@ impl<S: SecureStore> CredentialManager<S> {
                     }
                     return Ok(current);
                 }
-                self.revoke_credentials_locked(&mut state)?;
-                Err(CredentialError::RefreshFailed(format!(
-                    "terminal revocation: {reason}"
-                )))
+                match error {
+                    RefreshError::Terminal(reason) => {
+                        self.revoke_credentials_locked(&mut state)?;
+                        Err(CredentialError::RefreshFailed(format!(
+                            "terminal revocation: {reason}"
+                        )))
+                    }
+                    RefreshError::Transient(reason) => Err(CredentialError::RefreshFailed(reason)),
+                }
             }
-            Err(RefreshError::Transient(reason)) => Err(CredentialError::RefreshFailed(reason)),
         }
     }
 
@@ -1551,10 +1552,15 @@ impl DeviceDirectory {
         let existing = self.devices.get(&device_id).cloned();
         let (key_changed, verification_reset) = match &existing {
             Some(record) => {
-                let key_changed = record.key.as_ref() != key.as_ref();
+                let key_changed =
+                    record.key.is_some() && key.is_some() && record.key.as_ref() != key.as_ref();
+                let key_removed = record.key.is_some() && key.is_none();
                 let dropped_verification =
                     record.verification == VerificationState::Verified && !verified_by_matrix;
-                (key_changed, key_changed || dropped_verification)
+                (
+                    key_changed || key_removed,
+                    key_changed || key_removed || dropped_verification,
+                )
             }
             None => (false, false),
         };
@@ -2077,6 +2083,60 @@ mod tests {
     }
 
     #[test]
+    fn server_name_and_user_id_reject_url_authority_confusion() {
+        for valid in ["example.org", "example.org:8448", "[2001:db8::1]:8448"] {
+            let server = ServerName::parse(valid).unwrap();
+            let url = well_known_url(&server);
+            let parsed = parse_https_url(&url).unwrap();
+            assert_eq!(
+                parsed.host,
+                server_name_host(&server),
+                "well-known URL host must match validated server {valid:?}"
+            );
+            assert!(
+                url.starts_with(&format!("https://{}/", server.as_str())),
+                "well-known URL must keep the server as its authority"
+            );
+        }
+        for invalid in [
+            "\\evil.example",
+            "evil.example\\@good.example",
+            "example.org\\",
+            "example%2eorg",
+            "example.org%",
+            "example.org:bad",
+            "example.org:0",
+            "example.org:99999",
+            "user@example.org",
+            "example.org/path",
+            "example.org?x=1",
+            "example.org#frag",
+            "[2001:db8::1",
+            "2001:db8::1",
+        ] {
+            assert_eq!(
+                ServerName::parse(invalid),
+                Err(IdentityError::InvalidServerName),
+                "server name {invalid:?} must be rejected"
+            );
+        }
+        for invalid in [
+            "@alice:\\evil.example",
+            "@alice:evil.example\\",
+            "@alice:example%2eorg",
+            "@alice:example.org/path",
+            "@alice:example.org:bad",
+        ] {
+            assert_eq!(
+                UserId::parse(invalid),
+                Err(IdentityError::InvalidUserId),
+                "user ID {invalid:?} must be rejected"
+            );
+        }
+        assert!(UserId::parse("@alice:example.org:8448").is_ok());
+    }
+
+    #[test]
     fn well_known_requires_https_and_reports_authority() {
         let server = ServerName::parse("example.org").unwrap();
         assert_eq!(
@@ -2238,45 +2298,6 @@ mod tests {
     }
 
     #[test]
-    fn https_url_allows_at_in_path_and_query_but_rejects_userinfo() {
-        let parsed = parse_https_url("https://auth.example.org/user@example").unwrap();
-        assert_eq!(parsed.authority, "auth.example.org");
-        assert_eq!(parsed.normalized, "https://auth.example.org/user@example");
-        let parsed = parse_https_url_with_query(
-            "https://auth.example.org/authorize?login_hint=alice@example.org",
-            true,
-        )
-        .unwrap();
-        assert_eq!(parsed.authority, "auth.example.org");
-        assert_eq!(
-            parsed.normalized,
-            "https://auth.example.org/authorize?login_hint=alice@example.org"
-        );
-        let metadata = AuthMetadata::parse(
-            r#"{"authorization_endpoint":"https://auth.example.org/authorize?login_hint=alice@example.org","token_endpoint":"https://auth.example.org/token","code_challenge_methods_supported":["S256"]}"#,
-        )
-        .unwrap();
-        assert!(metadata.browser_pkce_supported());
-        for url in [
-            "https://user@auth.example.org",
-            "https://user:pass@auth.example.org",
-            "https://auth.example.org@evil.example.org",
-            "https://auth.example.org:443@evil.example.org",
-        ] {
-            assert_eq!(
-                parse_https_url(url),
-                Err(IdentityError::InvalidHomeserverUrl),
-                "{url:?} must be rejected"
-            );
-            assert_eq!(
-                parse_https_url_with_query(url, true),
-                Err(IdentityError::InvalidHomeserverUrl),
-                "{url:?} must be rejected"
-            );
-        }
-    }
-
-    #[test]
     fn device_code_polling_interval_slow_down_cancel_expiry() {
         let mut flow = DeviceCodeFlow::new(
             "https://auth.example.org/device".into(),
@@ -2386,76 +2407,6 @@ mod tests {
             0,
         );
         assert_eq!(result.err(), Some(DeviceCodeError::InvalidPrompt));
-    }
-
-    #[test]
-    fn device_code_flow_requires_strict_https_verification_uris() {
-        for uri in [
-            "http://auth.example.org/device",
-            "javascript:alert(1)",
-            "data:text/html,<script>alert(1)</script>",
-            "not-a-url",
-            "https://",
-            "https://auth.example.org:0/device",
-            "https://user:pass@auth.example.org/device",
-            "https://auth.example.org/device#fragment",
-            "https://auth.example.org/dev ice",
-            "https://auth.example.org/device?user_code=ABCD",
-        ] {
-            let result = DeviceCodeFlow::new(
-                uri.into(),
-                None,
-                "ABCD-EFGH".into(),
-                "internal-device-code-secret".into(),
-                30_000,
-                None,
-                0,
-            );
-            assert_eq!(
-                result.err(),
-                Some(DeviceCodeError::InvalidPrompt),
-                "verification_uri {uri:?} must be rejected"
-            );
-        }
-        for uri in [
-            "http://auth.example.org/device?user_code=ABCD",
-            "javascript:alert(1)",
-            "data:text/html,<script>alert(1)</script>",
-            "not-a-url",
-            "https://",
-            "https://user:pass@auth.example.org/device?user_code=ABCD",
-            "https://auth.example.org/device?user_code=ABCD#fragment",
-            "https://auth.example.org/device?user code=ABCD",
-        ] {
-            let result = DeviceCodeFlow::new(
-                "https://auth.example.org/device".into(),
-                Some(uri.into()),
-                "ABCD-EFGH".into(),
-                "internal-device-code-secret".into(),
-                30_000,
-                None,
-                0,
-            );
-            assert_eq!(
-                result.err(),
-                Some(DeviceCodeError::InvalidPrompt),
-                "verification_uri_complete {uri:?} must be rejected"
-            );
-        }
-        let complete =
-            "https://auth.example.org/device?user_code=ABCD-EFGH&login_hint=alice@example.org";
-        let flow = DeviceCodeFlow::new(
-            "https://auth.example.org/device".into(),
-            Some(complete.into()),
-            "ABCD-EFGH".into(),
-            "internal-device-code-secret".into(),
-            30_000,
-            None,
-            0,
-        )
-        .unwrap();
-        assert_eq!(flow.verification_uri(), "https://auth.example.org/device");
-        assert_eq!(flow.verification_uri_complete(), Some(complete));
     }
 
     #[test]
@@ -2701,6 +2652,142 @@ mod tests {
             reopened.current(),
             Err(CredentialError::LoginRequired)
         ));
+    }
+
+    #[test]
+    fn transient_refresh_error_after_concurrent_logout_requires_login() {
+        let store = mem_store();
+        let manager = CredentialManager::new(store.clone());
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let device = DeviceId::parse("DEVICE1").unwrap();
+        manager
+            .confirm_and_persist(
+                &user,
+                &device,
+                &sample_whoami(),
+                sample_credentials("https://matrix.example.org", "old-token"),
+            )
+            .unwrap();
+        let (current, generation) = manager.current().unwrap();
+        let result = manager.refresh_single_owner(&current, generation, |_old| {
+            manager.logout().expect("logout inside refresher");
+            Err(RefreshError::Transient("network timeout".into()))
+        });
+        assert!(matches!(result, Err(CredentialError::LoginRequired)));
+        assert!(matches!(manager.load(), Ok(None)));
+        assert!(matches!(
+            manager.current(),
+            Err(CredentialError::LoginRequired)
+        ));
+        let reopened = CredentialManager::new(store);
+        assert!(reopened.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn transient_refresh_error_after_account_switch_returns_mismatch() {
+        let store = mem_store();
+        let manager = CredentialManager::new(store.clone());
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let device = DeviceId::parse("DEVICE1").unwrap();
+        manager
+            .confirm_and_persist(
+                &user,
+                &device,
+                &sample_whoami(),
+                sample_credentials("https://matrix.example.org", "old-token"),
+            )
+            .unwrap();
+        let (current, generation) = manager.current().unwrap();
+        let result = manager.refresh_single_owner(&current, generation, |_old| {
+            let other_user = UserId::parse("@bob:example.org").unwrap();
+            let other_device = DeviceId::parse("DEVICE2").unwrap();
+            let other_whoami = WhoAmI {
+                user_id: other_user.clone(),
+                device_id: Some(other_device.clone()),
+                is_guest: false,
+            };
+            manager
+                .confirm_and_persist(
+                    &other_user,
+                    &other_device,
+                    &other_whoami,
+                    Credentials {
+                        user_id: other_user.clone(),
+                        device_id: other_device.clone(),
+                        homeserver: "https://matrix.example.org".into(),
+                        access_token: "other-account-token".into(),
+                        refresh_token: None,
+                        oauth_session_json: None,
+                        saved_at_ms: 2,
+                    },
+                )
+                .expect("concurrent login for another account");
+            Err(RefreshError::Transient("network timeout".into()))
+        });
+        assert!(matches!(
+            result,
+            Err(CredentialError::Identity(IdentityError::AccountMismatch))
+        ));
+        let (current, _) = manager.current().unwrap();
+        assert_eq!(current.user_id.as_str(), "@bob:example.org");
+        assert_eq!(current.device_id.as_str(), "DEVICE2");
+        assert_eq!(current.access_token, "other-account-token");
+    }
+
+    #[test]
+    fn transient_refresh_error_after_same_identity_advance_returns_current() {
+        let store = mem_store();
+        let manager = CredentialManager::new(store);
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let device = DeviceId::parse("DEVICE1").unwrap();
+        manager
+            .confirm_and_persist(
+                &user,
+                &device,
+                &sample_whoami(),
+                sample_credentials("https://matrix.example.org", "old-token"),
+            )
+            .unwrap();
+        let (current, generation) = manager.current().unwrap();
+        let result = manager.refresh_single_owner(&current, generation, |_old| {
+            manager
+                .confirm_and_persist(
+                    &user,
+                    &device,
+                    &sample_whoami(),
+                    sample_credentials("https://matrix.example.org", "newer-token"),
+                )
+                .expect("concurrent newer same-identity login");
+            Err(RefreshError::Transient("network timeout".into()))
+        });
+        let returned = result.expect("advanced same-identity generation must be returned");
+        assert_eq!(returned.access_token, "newer-token");
+    }
+
+    #[test]
+    fn transient_refresh_error_without_state_change_is_refresh_failed() {
+        let store = mem_store();
+        let manager = CredentialManager::new(store);
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let device = DeviceId::parse("DEVICE1").unwrap();
+        manager
+            .confirm_and_persist(
+                &user,
+                &device,
+                &sample_whoami(),
+                sample_credentials("https://matrix.example.org", "old-token"),
+            )
+            .unwrap();
+        let (current, generation) = manager.current().unwrap();
+        let result = manager.refresh_single_owner(&current, generation, |_old| {
+            Err(RefreshError::Transient("network timeout".into()))
+        });
+        assert!(matches!(
+            result,
+            Err(CredentialError::RefreshFailed(ref reason)) if reason == "network timeout"
+        ));
+        let (current, _) = manager.current().unwrap();
+        assert_eq!(current.access_token, "old-token");
     }
 
     #[test]

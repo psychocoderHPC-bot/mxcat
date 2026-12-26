@@ -22,11 +22,11 @@ use super::actor::{ActorMsg, CoreCommand, VerificationView};
 use super::approval;
 use super::backend::{
     InstalledSession, LoginConfirmation, LoginPollOutcome, LoginStartRequest, RestoreFailure,
-    RestoreOutcome, RestoreSessionRequest, SharedBackend, VerificationOutcome,
-    VerificationSnapshot, VerificationStatus, validate_homeserver_override,
+    RestoreOutcome, RestoreSessionRequest, VerificationOutcome, VerificationSnapshot,
+    VerificationStatus, validate_homeserver_override,
 };
 use super::login::{PendingLogin, PriorLoginSession, map_device_code_error};
-use super::state::{AuthState, PendingApproval, approver_record_for};
+use super::state::{AuthState, PendingApproval, VerificationTrustSnapshot, approver_record_for};
 use super::verify::{status_error, status_label};
 use super::{EngineError, EngineInner, proto};
 use crate::daemon::{EngineCommand, EngineContext};
@@ -37,6 +37,25 @@ use crate::store::{
 };
 use crate::totp::{self, TOTP_AUTH_METHOD, TotpRuntimeError};
 
+/// Commands that are safe or required while the encrypted profile store is
+/// locked. Every other command fails closed with `STORE_LOCKED` before it can
+/// touch directory data, backend sessions, approvals or audit state. Login
+/// poll/cancel stay available so a flow cancelled by Lock reports `NOT_FOUND`,
+/// and `TotpList` is the read-only vault status command that reports locked.
+fn command_allowed_while_locked(command: &EngineCommand) -> bool {
+    matches!(
+        command,
+        EngineCommand::Login { .. }
+            | EngineCommand::LoginPoll { .. }
+            | EngineCommand::LoginCancel { .. }
+            | EngineCommand::Unlock { .. }
+            | EngineCommand::Logout
+            | EngineCommand::Doctor { .. }
+            | EngineCommand::TotpList
+            | EngineCommand::Lock
+    )
+}
+
 /// Dispatch one non-job engine command.
 pub async fn handle_command(
     inner: &Arc<EngineInner>,
@@ -44,6 +63,25 @@ pub async fn handle_command(
     ctx: &EngineContext,
     command: EngineCommand,
 ) -> Result<IpcResult, EngineError> {
+    if matches!(&command, EngineCommand::Lock) {
+        return lock_command(inner, actor_tx, ctx).await;
+    }
+    // Commands that require an unlocked store hold a shared operation guard
+    // for their full lifetime, so Lock either waits for them to finish before
+    // it locks the store or they observe the locked state after Lock returns.
+    // Commands allowed while locked (including in-flight LoginPoll cleanup)
+    // use their own narrower serialization instead.
+    let _operation = if command_allowed_while_locked(&command) {
+        None
+    } else {
+        let guard = inner.operation_lock.read().await;
+        if ctx.store.is_locked() {
+            return Err(EngineError::StoreLocked(
+                "profile store is locked; passphrase required".into(),
+            ));
+        }
+        Some(guard)
+    };
     match command {
         EngineCommand::Login {
             user,
@@ -157,7 +195,7 @@ pub async fn handle_command(
         EngineCommand::TotpRespond { job, nonce, code } => {
             totp_respond(actor_tx, ctx, &job, &nonce, &code).await
         }
-        EngineCommand::Lock => lock_command(inner, actor_tx, ctx).await,
+        EngineCommand::Lock => unreachable!("Lock is dispatched before the operation guard"),
     }
 }
 
@@ -347,12 +385,23 @@ async fn restore_prior_login_session(
     passphrase: Option<&SecretText>,
     now: u64,
 ) -> Result<(), EngineError> {
-    let mut restored_session = inner
-        .backend
-        .live_session()
-        .filter(|live| live.matches(&prior.session));
+    let live_before = inner.backend.live_session();
+    let mut restored_session = live_before
+        .as_ref()
+        .filter(|live| live.matches(&prior.session))
+        .cloned();
+    let prior_fingerprint = super::auth_refresh::credential_fingerprint(&prior.credentials);
+    // Do not attempt to install the prior session when newer credentials, a
+    // logout, or a newer live installation already replaced it; a stale
+    // rejected-login cleanup must not clobber a newer login.
+    let current_matches_prior = {
+        let auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.credentials.as_ref().is_some_and(|current| {
+            super::auth_refresh::credential_fingerprint(current) == prior_fingerprint
+        })
+    };
     let mut refreshed_credentials: Option<StoredCredentials> = None;
-    if restored_session.is_none() {
+    if current_matches_prior && restored_session.is_none() && live_before.is_none() {
         let request = RestoreSessionRequest {
             credentials: prior.credentials.clone(),
             state_dir: Some(ctx.paths.profile_state_dir.clone()),
@@ -384,6 +433,7 @@ async fn restore_prior_login_session(
         }
     }
     let mut credentials = prior.credentials.clone();
+    let mut refreshed_unpersisted = false;
     if let Some(refreshed) = refreshed_credentials {
         match super::prepare_refreshed_restore_credentials(
             inner,
@@ -392,7 +442,10 @@ async fn restore_prior_login_session(
             restored_session.as_ref(),
             now,
         ) {
-            Ok(prepared) => credentials = prepared,
+            Ok(prepared) => {
+                credentials = prepared;
+                refreshed_unpersisted = true;
+            }
             Err(error) => {
                 tracing::debug!(
                     %error,
@@ -413,7 +466,6 @@ async fn restore_prior_login_session(
         let _credential = inner.credential_lock.lock().await;
         let _operation = inner.approval_gate.lock_raw().await;
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        let prior_fingerprint = super::auth_refresh::credential_fingerprint(&prior.credentials);
         let current_matches_prior = auth.credentials.as_ref().is_some_and(|current| {
             super::auth_refresh::credential_fingerprint(current) == prior_fingerprint
         });
@@ -422,6 +474,30 @@ async fn restore_prior_login_session(
             // concurrently; keep that state and detach the restored session
             // instead of resurrecting the prior login.
             stray_session = restored_session.take();
+        } else if ctx.store.is_locked() {
+            // A concurrent Lock may have locked the store while the backend
+            // poll/restore was in flight. Do not attempt credential persistence
+            // and never take the fail-closed deletion path while locked:
+            // credentials.enc must remain intact and loadable by a later
+            // Unlock/restart. Keep in-memory auth and any restored live session
+            // coherent and defer disk writes until the store is unlocked.
+            let installed = if refreshed_unpersisted {
+                prior.credentials.clone()
+            } else {
+                credentials.clone()
+            };
+            auth.account_binding = Some(installed.user_id.clone());
+            auth.credentials = Some(installed);
+            if let Some(session) = restored_session.take() {
+                auth.own_identity = Some(session.identity);
+                auth.own_session_generation = Some(session.generation);
+            } else {
+                auth.own_identity = None;
+                auth.own_session_generation = None;
+            }
+            auth.bump_credentials_epoch();
+            inner.revoke_refresh_owner();
+            inner.reset_refresh_status_after_credentials_installed();
         } else {
             let persistence = (|| -> Result<(), EngineError> {
                 let target_fingerprint = super::auth_refresh::credential_fingerprint(&credentials);
@@ -479,9 +555,11 @@ async fn restore_prior_login_session(
                     auth.clear_session();
                     drop(auth);
                     inner.revoke_refresh_owner();
-                    if let Err(clear_error) =
-                        inner.delete_credentials_fail_closed(ctx.store.as_ref(), None)
-                    {
+                    if let Err(clear_error) = inner.delete_credentials_fail_closed(
+                        ctx.store.as_ref(),
+                        None,
+                        super::LockedDeletionPolicy::Preserve,
+                    ) {
                         tracing::debug!(
                             %clear_error,
                             "failed to clear credentials after failed prior-session restore"
@@ -963,6 +1041,7 @@ async fn login_poll(
 ) -> Result<IpcResult, EngineError> {
     let now = inner.now_ms();
     let mut cancel_backend = false;
+    let mut poll_restore = None;
     let early = {
         let mut guard = inner.login.lock().await;
         let Some(pending) = guard.as_mut() else {
@@ -998,7 +1077,14 @@ async fn login_poll(
                     preserve_existing,
                 ))
             }
-            DeviceCodeAction::PollNow => None,
+            DeviceCodeAction::PollNow => {
+                poll_restore = Some((
+                    preserve_existing,
+                    pending.prior_session.clone(),
+                    pending.restore_passphrase.clone(),
+                ));
+                None
+            }
         }
     };
     if let Some((result, preserve_existing)) = early {
@@ -1011,36 +1097,69 @@ async fn login_poll(
         }
         return result;
     }
-    let outcome = match inner.backend.poll_login(now).await {
+    let Some((restore_preserve, restore_prior, restore_passphrase)) = poll_restore else {
+        return Err(EngineError::Backend(
+            "login poll continued without restore context".into(),
+        ));
+    };
+    let raw_outcome = inner.backend.poll_login(now).await;
+    let mut guard = inner.login.lock().await;
+    let pending_status = guard.as_ref().map(|pending| pending.id == login_id);
+    if pending_status.is_none() {
+        drop(guard);
+        let candidate = match &raw_outcome {
+            Ok(LoginPollOutcome::Success { session, .. }) => Some(session),
+            _ => None,
+        };
+        handle_rejected_login_candidate(
+            ctx,
+            inner,
+            candidate,
+            restore_preserve,
+            restore_prior.as_ref(),
+            restore_passphrase.as_ref(),
+            now,
+        )
+        .await?;
+        return match raw_outcome {
+            Ok(_) => Err(EngineError::NotFound(
+                "login flow is no longer pending".into(),
+            )),
+            Err(error) => Err(error),
+        };
+    }
+    if pending_status == Some(false) {
+        drop(guard);
+        if let Ok(LoginPollOutcome::Success { session, .. }) = &raw_outcome {
+            let _ = inner.backend.logout_session(session).await;
+        }
+        return match raw_outcome {
+            Ok(_) => Err(EngineError::NotFound("unknown login flow".into())),
+            Err(error) => Err(error),
+        };
+    }
+    let outcome = match raw_outcome {
         Ok(outcome) => outcome,
         Err(error) => {
-            {
-                let mut guard = inner.login.lock().await;
-                if guard.as_ref().is_some_and(|pending| pending.id == login_id) {
-                    *guard = None;
-                }
-            }
-            let _ = inner.backend.cancel_login().await;
+            *guard = None;
+            // Keep the login mutex held through cleanup so logout/lock
+            // cannot clear credentials while a prior session is restored.
+            let cleanup = handle_rejected_login_candidate(
+                ctx,
+                inner,
+                None,
+                restore_preserve,
+                restore_prior.as_ref(),
+                restore_passphrase.as_ref(),
+                now,
+            )
+            .await;
+            drop(guard);
+            cleanup?;
             return Err(error);
         }
     };
-    let mut guard = inner.login.lock().await;
-    let Some(pending) = guard.as_mut() else {
-        drop(guard);
-        if let LoginPollOutcome::Success { session, .. } = &outcome {
-            let _ = inner.backend.logout_session(session).await;
-        }
-        return Err(EngineError::NotFound(
-            "login flow is no longer pending".into(),
-        ));
-    };
-    if pending.id != login_id {
-        drop(guard);
-        if let LoginPollOutcome::Success { session, .. } = &outcome {
-            let _ = inner.backend.logout_session(session).await;
-        }
-        return Err(EngineError::NotFound("unknown login flow".into()));
-    }
+    let pending = guard.as_mut().expect("pending login present");
     let preserve_existing = pending.preserve_existing_session;
     match outcome {
         LoginPollOutcome::Pending => {
@@ -1085,8 +1204,20 @@ async fn login_poll(
         }
         LoginPollOutcome::Failed(message) => {
             *guard = None;
+            // A post-install cancellation may already have torn down and
+            // logged out the candidate; restore the prior coherent session
+            // while holding the login mutex as on other rejection paths.
+            handle_rejected_login_candidate(
+                ctx,
+                inner,
+                None,
+                preserve_existing,
+                restore_prior.as_ref(),
+                restore_passphrase.as_ref(),
+                now,
+            )
+            .await?;
             drop(guard);
-            let _ = inner.backend.cancel_login().await;
             Err(EngineError::Backend(message))
         }
         LoginPollOutcome::Success {
@@ -1295,27 +1426,7 @@ async fn unlock(
         if let Some(binding) = &persisted_binding {
             binding.validate().map_err(EngineError::Storage)?;
         }
-        let mut stored_credentials = ctx.store.load_credentials().map_err(EngineError::Storage)?;
-        let auth = inner.auth.lock().expect("auth mutex poisoned");
-        // A refresh that completed while the store was locked kept its rotated
-        // single-use credentials in memory. Persist them now that the key
-        // store is unlocked before restoring from the stored generation.
-        if let Some(pending) = auth.credentials.as_ref()
-            && stored_credentials.as_ref() != Some(pending)
-            && stored_credentials.as_ref().is_some_and(|stored| {
-                stored.user_id == pending.user_id
-                    && stored.device_id == pending.device_id
-                    && super::homeserver_urls_equal(&stored.homeserver, &pending.homeserver)
-            })
-            && pending.has_oauth_session()
-        {
-            pending.validate().map_err(EngineError::Storage)?;
-            ctx.store
-                .save_credentials(pending)
-                .map_err(EngineError::Storage)?;
-            stored_credentials = Some(pending.clone());
-        }
-        let Some(credentials) = stored_credentials else {
+        let Some(credentials) = ctx.store.load_credentials().map_err(EngineError::Storage)? else {
             return Ok(IpcResult::Unlocked {
                 user: None,
                 device: None,
@@ -1323,6 +1434,7 @@ async fn unlock(
             });
         };
         credentials.validate().map_err(EngineError::Storage)?;
+        let auth = inner.auth.lock().expect("auth mutex poisoned");
         let bound = auth.bound_account().or_else(|| {
             persisted_binding
                 .as_ref()
@@ -1512,9 +1624,11 @@ async fn unlock(
                 auth.clear_session();
                 drop(auth);
                 inner.revoke_refresh_owner();
-                if let Err(clear_error) = inner
-                    .delete_credentials_fail_closed(ctx.store.as_ref(), Some(expected_fingerprint))
-                {
+                if let Err(clear_error) = inner.delete_credentials_fail_closed(
+                    ctx.store.as_ref(),
+                    Some(expected_fingerprint),
+                    super::LockedDeletionPolicy::Preserve,
+                ) {
                     tracing::debug!(
                         %clear_error,
                         "failed to clear credentials after unlock persistence failure"
@@ -1633,13 +1747,19 @@ async fn complete_done_verification(
     device: &str,
     verification_id: &str,
     expected_key_fingerprint: &str,
-    started_reset: bool,
+    trust_snapshot: VerificationTrustSnapshot,
 ) -> Result<IpcResult, EngineError> {
     let finish = VerificationFinishGuard::new(actor_tx, ctx.connection_id);
     let completion = async {
         refresh_devices(inner, ctx).await?;
-        complete_explicit_verification(inner, ctx, device, expected_key_fingerprint, started_reset)
-            .await?;
+        complete_explicit_verification(
+            inner,
+            ctx,
+            device,
+            expected_key_fingerprint,
+            trust_snapshot,
+        )
+        .await?;
         refresh_devices(inner, ctx).await?;
         Ok::<(), EngineError>(())
     }
@@ -1713,9 +1833,9 @@ async fn verify_start(
             ));
         }
     };
-    let started_reset = {
+    let trust_snapshot = {
         let auth = inner.auth.lock().expect("auth mutex poisoned");
-        auth.device_verification_reset(device)
+        auth.verification_trust_snapshot(device)
     };
     let initial = match inner.backend.verification_start(device.to_owned()).await {
         Ok(snapshot) => snapshot,
@@ -1740,7 +1860,7 @@ async fn verify_start(
             connection_id: ctx.connection_id,
             device: device.to_owned(),
             expected_key_fingerprint,
-            started_reset,
+            trust_snapshot,
             snapshot: initial.clone(),
             cancel,
             decisions_tx,
@@ -1759,145 +1879,37 @@ async fn verify_start(
     })
 }
 
-struct VerificationRollbackGuard {
-    backend: SharedBackend,
-    device: String,
-    session: Option<InstalledSession>,
-    armed: bool,
-}
-
-impl VerificationRollbackGuard {
-    fn arm(backend: SharedBackend, device: String, session: Option<InstalledSession>) -> Self {
-        Self {
-            backend,
-            device,
-            session,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-
-    async fn rollback(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let result = self
-            .backend
-            .reset_device_verification(self.device.clone(), self.session.clone())
-            .await;
-        self.armed = false;
-        if let Err(reset_error) = result {
-            tracing::error!(
-                %reset_error,
-                device = %self.device,
-                "failed to roll back backend verification"
-            );
-        }
-    }
-}
-
-impl Drop for VerificationRollbackGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        self.armed = false;
-        let backend = self.backend.clone();
-        let device = self.device.clone();
-        let session = self.session.clone();
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                handle.spawn(async move {
-                    if let Err(reset_error) = backend
-                        .reset_device_verification(device.clone(), session)
-                        .await
-                    {
-                        tracing::error!(
-                            %reset_error,
-                            device = %device,
-                            "failed to roll back backend verification after cancelled completion"
-                        );
-                    }
-                });
-            }
-            Err(_) => {
-                tracing::error!(
-                    device = %self.device,
-                    "verification completion dropped without a Tokio runtime; backend rollback skipped"
-                );
-            }
-        }
-    }
-}
-
 async fn complete_explicit_verification(
     inner: &Arc<EngineInner>,
     ctx: &EngineContext,
     device: &str,
     expected_key_fingerprint: &str,
-    started_reset: bool,
+    trust_snapshot: VerificationTrustSnapshot,
 ) -> Result<(), EngineError> {
-    // Serialize backend verification commits with each other and with their
-    // local trust commit order, but never hold the approval gate across the
-    // backend await so concurrent trust mutations and actor messages proceed.
-    let _verification = inner.verification_commit_lock.lock().await;
-    let (credentials_epoch, trust_epoch) = {
-        let _operation = inner.approval_gate.lock().await?;
+    let _operation = inner.approval_gate.lock().await?;
+    {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.credentials()?;
-        auth.validate_device_verified(device, expected_key_fingerprint, started_reset)?;
-        (auth.credentials_epoch, auth.trust_epoch)
-    };
-    let backend_session = inner.backend.live_session();
+        auth.validate_device_verification(device, expected_key_fingerprint, trust_snapshot)?;
+    }
     inner
         .backend
         .mark_device_verified(device.to_owned(), expected_key_fingerprint.to_owned())
         .await?;
-    let mut rollback =
-        VerificationRollbackGuard::arm(inner.backend.clone(), device.to_owned(), backend_session);
-    let operation = match inner.approval_gate.lock().await {
-        Ok(operation) => operation,
-        Err(error) => {
-            rollback.rollback().await;
-            return Err(error);
-        }
-    };
-    let commit = {
+    let trust_update = {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        (|| -> Result<Option<crate::store::DeviceTrustState>, EngineError> {
-            auth.credentials()?;
-            if auth.credentials_epoch != credentials_epoch || auth.trust_epoch != trust_epoch {
-                return Err(EngineError::TrustRequired(
-                    "device trust state changed during verification; verify again".into(),
-                ));
-            }
-            auth.validate_device_verified(device, expected_key_fingerprint, started_reset)?;
-            auth.mark_device_verified(device, expected_key_fingerprint, started_reset)?;
-            Ok(auth
-                .take_device_trust_dirty()
-                .then(|| auth.device_trust_snapshot()))
-        })()
-    };
-    let trust_update = match commit {
-        Ok(trust_update) => trust_update,
-        Err(error) => {
-            drop(operation);
-            rollback.rollback().await;
-            return Err(error);
+        auth.credentials()?;
+        auth.mark_device_verified(device, expected_key_fingerprint, trust_snapshot)?;
+        if auth.take_device_trust_dirty() {
+            Some(auth.device_trust_snapshot())
+        } else {
+            None
         }
     };
-    if let Some(trust) = &trust_update
-        && let Err(error) = save_device_trust(inner, ctx, trust)
-    {
-        drop(operation);
-        rollback.rollback().await;
-        return Err(error);
+    if let Some(trust) = &trust_update {
+        save_device_trust(inner, ctx, trust)?;
     }
-    rollback.disarm();
-    drop(operation);
+    drop(_operation);
     Ok(())
 }
 
@@ -1985,7 +1997,7 @@ async fn verify_poll(
                     device,
                     &snapshot.verification_id,
                     &view.expected_key_fingerprint,
-                    view.started_reset,
+                    view.trust_snapshot,
                 )
                 .await
             }
@@ -2072,7 +2084,7 @@ async fn verify_respond(
                         device,
                         &snapshot.verification_id,
                         &view.expected_key_fingerprint,
-                        view.started_reset,
+                        view.trust_snapshot,
                     )
                     .await;
                 }
@@ -2147,10 +2159,8 @@ async fn refresh_devices(
     let devices = inner.backend.list_devices().await?;
     let now = proto::now_ms();
     let _operation = inner.approval_gate.lock().await?;
-    let approvals_changed;
-    let audit_changed;
+    let changed;
     let approvals;
-    let audit;
     let trust_update;
     let epoch;
     {
@@ -2161,11 +2171,9 @@ async fn refresh_devices(
                 "device trust state changed during refresh; retry".into(),
             ));
         }
-        let outcome = auth.sync_devices_with_outcome(&devices, now)?;
-        approvals_changed = outcome.approvals_changed;
-        audit_changed = outcome.audit_changed;
+        changed = auth.reconcile_approvals(&devices);
+        auth.sync_devices(&devices, now)?;
         approvals = auth.approvals.clone();
-        audit = auth.audit_log.clone();
         trust_update = if auth.take_device_trust_dirty() {
             Some(auth.device_trust_snapshot())
         } else {
@@ -2173,11 +2181,8 @@ async fn refresh_devices(
         };
         epoch = auth.trust_epoch;
     }
-    if approvals_changed {
+    if changed {
         save_approvals(inner, ctx, &approvals)?;
-    }
-    if audit_changed {
-        save_audit(inner, ctx, &audit)?;
     }
     if let Some(trust) = &trust_update {
         save_device_trust(inner, ctx, trust)?;
@@ -2307,6 +2312,7 @@ async fn trust(
             delegated_by: None,
             approved_at_ms: now,
         });
+        auth.bump_device_trust_generation(device);
         auth.bump_trust_epoch();
         let own_device = auth.own_device_id().unwrap_or_else(|| "local".to_owned());
         let boot_generation = auth.boot_generation;
@@ -2371,6 +2377,10 @@ async fn revoke(
             && let Ok(matrix_device) = MatrixDeviceId::parse(device)
         {
             let _ = adapter.revoke_trust(&matrix_device);
+        }
+        auth.bump_device_trust_generation(device);
+        for revoked in &derived {
+            auth.bump_device_trust_generation(revoked);
         }
         auth.bump_trust_epoch();
         let own_device = auth.own_device_id().unwrap_or_else(|| "local".to_owned());
@@ -2878,6 +2888,7 @@ async fn approver_add(
             .approvers
             .retain(|entry| entry.device_id != device);
         auth.approvals.approvers.push(record);
+        auth.bump_device_trust_generation(device);
         auth.bump_trust_epoch();
         let own_device = auth.own_device_id().unwrap_or_else(|| "local".to_owned());
         let boot_generation = auth.boot_generation;
@@ -3118,10 +3129,11 @@ fn validate_local_approver(
     Ok((own_device, own_fp))
 }
 
-fn verify_requester_fresh(
-    devices: &[super::backend::DirectoryDevice],
+async fn verify_requester_fresh(
+    inner: &Arc<EngineInner>,
     pending: &PendingApproval,
 ) -> Result<(), EngineError> {
+    let devices = inner.backend.list_devices().await?;
     let requester = devices
         .iter()
         .find(|device| device.device_id == pending.requester_device)
@@ -3154,7 +3166,6 @@ async fn approve(
     }
     let now = proto::now_ms();
     let backend_fp = backend_own_key_fp(inner);
-    let (devices, _, _) = refresh_devices(inner, ctx).await?;
     let pending_snapshot = {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.sweep_pending(now);
@@ -3163,7 +3174,7 @@ async fn approve(
             .cloned()
             .ok_or_else(|| EngineError::NotFound("unknown approval request".into()))?
     };
-    verify_requester_fresh(&devices, &pending_snapshot)?;
+    verify_requester_fresh(inner, &pending_snapshot).await?;
     let (own_device, own_fp, local) = {
         let auth = inner.auth.lock().expect("auth mutex poisoned");
         let (device, fp) =
@@ -3934,6 +3945,10 @@ async fn lock_command(
     actor_tx: &mpsc::Sender<ActorMsg>,
     ctx: &EngineContext,
 ) -> Result<IpcResult, EngineError> {
+    // Fence all unlocked-store commands before acquiring any lifecycle,
+    // credential or approval lock so an in-flight backend await either
+    // finishes before Lock proceeds or starts later and observes STORE_LOCKED.
+    let _operation = inner.operation_lock.write().await;
     let _lifecycle = inner.lifecycle_lock.lock().await;
     // Serialize with login start so a flow cannot be installed after Lock's
     // cancellation pass and resume while the store is locked.
@@ -3948,13 +3963,10 @@ async fn lock_command(
         .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
     let _ = reply_rx.await;
     {
-        // Lock order: lifecycle_lock -> session_restore_lock -> credential_lock
-        // -> totp_policy_lock -> store/TOTP inner locks. Holding
-        // session_restore_lock serializes store.lock() with refresh persistence
-        // and restore installation, and holding credential_lock across both
-        // key-store changes makes store lock and TOTP key drop one atomic
-        // transition with respect to unlock.
-        let _restore = inner.session_restore_lock.lock().await;
+        // Lock order: operation_lock -> lifecycle_lock -> login_start_lock ->
+        // credential_lock -> totp_policy_lock -> store/TOTP inner locks.
+        // Holding credential_lock across both key-store changes makes store
+        // lock and TOTP key drop one atomic transition with respect to unlock.
         let _credential = inner.credential_lock.lock().await;
         let _policy_guard = inner
             .totp_policy_lock

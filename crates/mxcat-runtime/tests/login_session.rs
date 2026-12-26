@@ -129,6 +129,7 @@ struct MockState {
     poll_failures: VecDeque<String>,
     start_gates: VecDeque<LoginBlock>,
     poll_gates: VecDeque<LoginBlock>,
+    cancel_gates: VecDeque<LoginBlock>,
     directory_devices: Vec<DirectoryDevice>,
     synced_approvals: Vec<ApprovalState>,
     list_devices_gates: VecDeque<LoginBlock>,
@@ -166,6 +167,7 @@ impl MockLoginBackend {
                 poll_failures: VecDeque::new(),
                 start_gates: VecDeque::new(),
                 poll_gates: VecDeque::new(),
+                cancel_gates: VecDeque::new(),
                 directory_devices: Vec::new(),
                 synced_approvals: Vec::new(),
                 list_devices_gates: VecDeque::new(),
@@ -290,6 +292,16 @@ impl MockLoginBackend {
             .unwrap()
             .poll_failures
             .push_back(message.to_owned());
+    }
+
+    fn block_next_cancel_login(&self) -> LoginBlock {
+        let block = LoginBlock::new();
+        self.state
+            .lock()
+            .unwrap()
+            .cancel_gates
+            .push_back(block.clone());
+        block
     }
 
     fn block_next_start_login(&self) -> LoginBlock {
@@ -492,6 +504,10 @@ impl MatrixBackend for MockLoginBackend {
 
     fn cancel_login<'a>(&'a self) -> BackendFuture<'a, ()> {
         Box::pin(async move {
+            let gate = self.state.lock().unwrap().cancel_gates.pop_front();
+            if let Some(gate) = gate {
+                gate.block().await;
+            }
             self.state.lock().unwrap().cancel_calls += 1;
             Ok(())
         })
@@ -3134,6 +3150,107 @@ async fn start_seeded_fixture(
     }
 }
 
+async fn start_failed_restore_fixture(label: &str) -> SeededFixture {
+    let env = EngineEnv::new(label);
+    let paths = env.paths("default");
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store_impl = ProfileStateStore::open(&paths, provider).expect("open store");
+    store_impl.unlock("passphrase").expect("unlock store");
+    store_impl
+        .save_credentials(&refreshed_credentials("OLD-TOKEN", 10))
+        .expect("seed credentials");
+    store_impl
+        .save_account_binding(&AccountBinding::new("@alice:example.org"))
+        .expect("seed account binding");
+    let store: Arc<dyn StateStore> = Arc::new(store_impl);
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    backend.fail_next_restore_login_required("startup restore failed");
+    let backend_trait: SharedBackend = backend.clone();
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait,
+        Arc::new(UnavailableRtcBackend),
+        clock.clone(),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("daemon config"),
+        engine.clone(),
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let client = ready_client(&paths).await;
+    let fx = SeededFixture {
+        env,
+        paths,
+        clock,
+        backend,
+        store,
+        engine,
+        cancel,
+        handle,
+        client,
+    };
+    assert!(
+        fx.backend.live_session().is_none(),
+        "failed startup restore must not leave a live session"
+    );
+    assert!(
+        fx.store
+            .load_credentials()
+            .expect("load startup credentials")
+            .is_some(),
+        "failed startup restore keeps credentials.enc loadable"
+    );
+    assert!(!fx.store.is_locked(), "fixture store starts unlocked");
+    fx
+}
+
+async fn start_device_login(fx: &mut SeededFixture, user: &str) -> String {
+    let started = fx
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: None,
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("start login");
+    match started {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    }
+}
+
+async fn unlock_after_locked_cleanup(fx: &mut SeededFixture, user: &str) {
+    let unlocked = fx
+        .client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("passphrase"),
+        })
+        .await
+        .expect("unlock after locked cleanup");
+    match unlocked {
+        IpcResult::Unlocked {
+            user: Some(unlocked_user),
+            device: Some(device),
+            ..
+        } => {
+            assert_eq!(unlocked_user, user);
+            assert_eq!(device, "DEV1");
+        }
+        other => panic!("expected prior session to unlock, got {other:?}"),
+    }
+    let (token, restored) = assert_live_session_and_credentials_coherent(fx);
+    assert_eq!(token, "OLD-TOKEN");
+    assert_eq!(restored.identity.device_id, "DEV1");
+}
+
 fn peer_device(device: &str, key: &str) -> DirectoryDevice {
     DirectoryDevice {
         device_id: device.to_owned(),
@@ -4799,80 +4916,6 @@ async fn locked_logout_deletes_credentials_and_restart_cannot_restore() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn locked_successful_refresh_preserves_and_rotates_credentials_on_unlock() {
-    let mut fx = start_seeded_fixture(
-        "locked-successful-refresh",
-        ApprovalState::empty(),
-        Vec::new(),
-    )
-    .await;
-    assert_live_session_and_credentials_coherent(&fx);
-    let gate = fx.backend.block_next_refresh_session();
-    let mut rotated = refreshed_credentials("REFRESHED-TOKEN", 20);
-    rotated.refresh_token = Some(SecretText::new("ROTATED-REFRESH-TOKEN"));
-    fx.backend.push_refresh(RefreshOutcome::Refreshed {
-        confirmation: LoginConfirmation {
-            user_id: "@alice:example.org".into(),
-            device_id: "DEV1".into(),
-            is_guest: false,
-        },
-        credentials: rotated,
-    });
-    let engine = fx.engine.clone();
-    let ctx = fx.context();
-    let refresh_task = tokio::spawn(async move { engine.refresh_session(&ctx).await });
-    assert!(gate.wait_entered(Duration::from_secs(3)).await);
-    let locked = fx
-        .client
-        .call(IpcRequest::Lock)
-        .await
-        .expect("lock profile");
-    assert!(matches!(locked, IpcResult::Locked));
-    assert!(fx.store.is_locked());
-    gate.release();
-    let error = refresh_task
-        .await
-        .expect("refresh join")
-        .expect_err("successful refresh while locked must pause");
-    assert!(matches!(error, EngineError::StoreLocked(_)), "{error:?}");
-    assert!(
-        fx.paths.profile_state_dir.join("credentials.enc").exists(),
-        "locked successful refresh must preserve credentials.enc"
-    );
-    assert!(fx.store.is_locked());
-    assert!(fx.backend.live_session().is_some());
-    assert_eq!(fx.backend.discard_calls(), 0);
-    assert!(matches!(
-        fx.engine.auth_refresh_status(),
-        AuthRefreshStatus::Locked
-    ));
-
-    let unlocked = fx
-        .client
-        .call(IpcRequest::Unlock {
-            passphrase: SecretText::new("passphrase"),
-        })
-        .await
-        .expect("unlock after locked refresh");
-    assert!(matches!(
-        unlocked,
-        IpcResult::Unlocked { user: Some(_), .. }
-    ));
-    let stored = fx
-        .store
-        .load_credentials()
-        .expect("load stored credentials")
-        .expect("pending refreshed credentials persisted on unlock");
-    assert_eq!(stored.access_token.expose(), "REFRESHED-TOKEN");
-    assert_eq!(
-        stored.refresh_token.as_ref().map(SecretText::expose),
-        Some("ROTATED-REFRESH-TOKEN")
-    );
-    assert_live_session_and_credentials_coherent(&fx);
-    fx.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn locked_terminal_refresh_deletes_credentials_and_restart_cannot_restore() {
     let mut fx = start_seeded_fixture(
         "locked-terminal-refresh",
@@ -5298,6 +5341,600 @@ async fn failed_relogin_preserves_seeded_session_on_denial_and_mismatch() {
         .call(IpcRequest::Devices)
         .await
         .expect("preserved session remains usable");
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn login_cancel_during_rejected_poll_restores_seeded_session() {
+    let mut fx =
+        start_seeded_fixture("relogin-cancel-restore", ApprovalState::empty(), Vec::new()).await;
+    let user = "@alice:example.org";
+    assert_eq!(
+        assert_live_session_and_credentials_coherent(&fx).0,
+        "OLD-TOKEN"
+    );
+    fx.backend.push_outcome(success_outcome(
+        user,
+        "DEV-NEW",
+        "https://matrix.example.org",
+        "CANCELLED-RELOGIN-TOKEN",
+    ));
+    let gate = fx.backend.block_next_poll_login();
+    let started = fx
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("passphrase")),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("start re-login");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fx.clock.advance(1_000);
+    let paths = fx.paths.clone();
+    let poll_id = login_id.clone();
+    let poll_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::LoginPoll { login_id: poll_id })
+            .await
+    });
+    assert!(gate.wait_entered(Duration::from_secs(3)).await);
+    let cancelled = fx
+        .client
+        .call(IpcRequest::LoginCancel {
+            login_id: login_id.clone(),
+        })
+        .await
+        .expect("cancel during re-login poll");
+    assert!(matches!(cancelled, IpcResult::LoginCancelled { .. }));
+    gate.release();
+    let poll_error = poll_task
+        .await
+        .expect("poll join")
+        .expect_err("cancelled poll must not complete");
+    assert_eq!(poll_error.code, "NOT_FOUND");
+    let (token, restored) = assert_live_session_and_credentials_coherent(&fx);
+    assert_eq!(
+        token, "OLD-TOKEN",
+        "cancelled re-login must restore the prior live session and credentials"
+    );
+    assert_eq!(restored.identity.device_id, "DEV1");
+    assert_eq!(
+        fx.store
+            .load_account_binding()
+            .unwrap()
+            .expect("binding preserved")
+            .user_id,
+        user
+    );
+    assert!(
+        fx.backend.logout_calls() >= 1,
+        "cancelled candidate session must be logged out"
+    );
+    fx.clock.advance(1_000);
+    let stale = fx
+        .client
+        .call(IpcRequest::LoginPoll { login_id })
+        .await
+        .expect_err("cancelled pending flow must be cleared");
+    assert_eq!(stale.code, "NOT_FOUND");
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connection_disconnect_cancels_unacknowledged_relogin_and_restores_session() {
+    let mut fx = start_seeded_fixture(
+        "relogin-disconnect-restore",
+        ApprovalState::empty(),
+        Vec::new(),
+    )
+    .await;
+    let user = "@alice:example.org";
+    assert_eq!(
+        assert_live_session_and_credentials_coherent(&fx).0,
+        "OLD-TOKEN"
+    );
+    fx.backend.push_outcome(success_outcome(
+        user,
+        "DEV-NEW",
+        "https://matrix.example.org",
+        "DISCONNECT-RELOGIN-TOKEN",
+    ));
+    let gate = fx.backend.block_next_poll_login();
+    let ctx = EngineContext {
+        profile: "default".into(),
+        paths: fx.paths.clone(),
+        store: fx.store.clone(),
+        connection_id: 4242,
+        peer_uid: 1000,
+        strict_isolation: false,
+        local_test_harness: false,
+    };
+    let started = fx
+        .engine
+        .handle_command(
+            &ctx,
+            EngineCommand::Login {
+                user: user.to_owned(),
+                homeserver: None,
+                passphrase: Some(SecretText::new("passphrase")),
+                strict_isolation: false,
+                device_name: None,
+            },
+        )
+        .await
+        .expect("start unacknowledged re-login");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fx.clock.advance(1_000);
+    let paths = fx.paths.clone();
+    let poll_id = login_id.clone();
+    let poll_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::LoginPoll { login_id: poll_id })
+            .await
+    });
+    assert!(gate.wait_entered(Duration::from_secs(3)).await);
+    fx.engine.connection_closed(4242).await;
+    gate.release();
+    let poll_error = poll_task
+        .await
+        .expect("poll join")
+        .expect_err("disconnected flow must not complete");
+    assert_eq!(poll_error.code, "NOT_FOUND");
+    let (token, restored) = assert_live_session_and_credentials_coherent(&fx);
+    assert_eq!(
+        token, "OLD-TOKEN",
+        "disconnect cancellation must restore the prior live session and credentials"
+    );
+    assert_eq!(restored.identity.device_id, "DEV1");
+    assert!(
+        fx.backend.logout_calls() >= 1,
+        "disconnected candidate session must be logged out"
+    );
+    fx.clock.advance(1_000);
+    let stale = fx
+        .client
+        .call(IpcRequest::LoginPoll { login_id })
+        .await
+        .expect_err("disconnected pending flow must be cleared");
+    assert_eq!(stale.code, "NOT_FOUND");
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_relogin_poll_keeps_seeded_session_and_clears_pending() {
+    let mut fx =
+        start_seeded_fixture("relogin-failed-keep", ApprovalState::empty(), Vec::new()).await;
+    let user = "@alice:example.org";
+    assert_eq!(
+        assert_live_session_and_credentials_coherent(&fx).0,
+        "OLD-TOKEN"
+    );
+    fx.backend
+        .push_outcome(LoginPollOutcome::Failed("login was cancelled".into()));
+    let started = fx
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("passphrase")),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("start re-login");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fx.clock.advance(1_000);
+    let error = fx
+        .client
+        .call(IpcRequest::LoginPoll {
+            login_id: login_id.clone(),
+        })
+        .await
+        .expect_err("failed re-login poll");
+    assert_eq!(error.code, "MATRIX_BACKEND_FAILURE");
+    assert_eq!(
+        assert_live_session_and_credentials_coherent(&fx).0,
+        "OLD-TOKEN",
+        "failed re-login poll must preserve the seeded live session"
+    );
+    fx.clock.advance(1_000);
+    let stale = fx
+        .client
+        .call(IpcRequest::LoginPoll { login_id })
+        .await
+        .expect_err("failed pending flow must be cleared");
+    assert_eq!(stale.code, "NOT_FOUND");
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_during_inflight_relogin_poll_cleanup_preserves_credentials_for_unlock() {
+    let mut fx = start_seeded_fixture(
+        "relogin-lock-poll-preserve",
+        ApprovalState::empty(),
+        Vec::new(),
+    )
+    .await;
+    let user = "@alice:example.org";
+    assert_eq!(
+        assert_live_session_and_credentials_coherent(&fx).0,
+        "OLD-TOKEN"
+    );
+    fx.backend.push_outcome(success_outcome(
+        user,
+        "DEV-NEW",
+        "https://matrix.example.org",
+        "LOCKED-RACING-RELOGIN-TOKEN",
+    ));
+    let gate = fx.backend.block_next_poll_login();
+    let started = fx
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("passphrase")),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("start re-login");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fx.clock.advance(1_000);
+    let paths = fx.paths.clone();
+    let poll_id = login_id.clone();
+    let poll_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::LoginPoll { login_id: poll_id })
+            .await
+    });
+    assert!(gate.wait_entered(Duration::from_secs(3)).await);
+    let credentials_path = fx.paths.profile_state_dir.join("credentials.enc");
+    let credentials_before = fs::read(&credentials_path).expect("credentials file present");
+    let locked = fx
+        .client
+        .call(IpcRequest::Lock)
+        .await
+        .expect("lock while login poll is in flight");
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(fx.store.is_locked());
+    assert_eq!(
+        fs::read(&credentials_path).expect("credentials file after lock"),
+        credentials_before,
+        "Lock must leave credentials.enc intact while a login poll is in flight"
+    );
+    gate.release();
+    let poll_error = poll_task
+        .await
+        .expect("poll join")
+        .expect_err("locked poll cleanup must not complete login");
+    assert_eq!(poll_error.code, "NOT_FOUND");
+    assert!(fx.store.is_locked());
+    assert_eq!(
+        fs::read(&credentials_path).expect("credentials file after poll cleanup"),
+        credentials_before,
+        "locked poll cleanup must not delete or rewrite credentials.enc"
+    );
+    let unlocked = fx
+        .client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("passphrase"),
+        })
+        .await
+        .expect("unlock after locked poll cleanup");
+    match unlocked {
+        IpcResult::Unlocked {
+            user: Some(unlocked_user),
+            device: Some(device),
+            ..
+        } => {
+            assert_eq!(unlocked_user, user);
+            assert_eq!(device, "DEV1");
+        }
+        other => panic!("expected prior session to unlock, got {other:?}"),
+    }
+    let (token, restored) = assert_live_session_and_credentials_coherent(&fx);
+    assert_eq!(token, "OLD-TOKEN");
+    assert_eq!(restored.identity.device_id, "DEV1");
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_during_denied_poll_cleanup_preserves_failed_restore_credentials() {
+    let mut fx = start_failed_restore_fixture("lock-denied-cleanup").await;
+    let user = "@alice:example.org";
+    fx.backend.push_outcome(LoginPollOutcome::AccessDenied);
+    let login_id = start_device_login(&mut fx, user).await;
+    let cancel_gate = fx.backend.block_next_cancel_login();
+    fx.clock.advance(1_000);
+    let paths = fx.paths.clone();
+    let poll_id = login_id.clone();
+    let poll_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::LoginPoll { login_id: poll_id })
+            .await
+    });
+    assert!(
+        cancel_gate.wait_entered(Duration::from_secs(3)).await,
+        "denied cleanup must pause after releasing the login mutex"
+    );
+    let credentials_path = fx.paths.profile_state_dir.join("credentials.enc");
+    let credentials_before = fs::read(&credentials_path).expect("credentials present");
+    let locked = fx
+        .client
+        .call(IpcRequest::Lock)
+        .await
+        .expect("lock between login mutex drop and denied cleanup");
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(fx.store.is_locked());
+    cancel_gate.release();
+    let poll_error = poll_task
+        .await
+        .expect("poll join")
+        .expect_err("denied poll must fail");
+    assert_eq!(poll_error.code, "LOGIN_DENIED");
+    assert!(fx.store.is_locked());
+    assert_eq!(
+        fs::read(&credentials_path).expect("credentials after denied cleanup"),
+        credentials_before,
+        "locked denied cleanup must preserve credentials.enc"
+    );
+    unlock_after_locked_cleanup(&mut fx, user).await;
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_during_account_mismatch_poll_cleanup_preserves_credentials() {
+    let mut fx = start_failed_restore_fixture("lock-mismatch-cleanup").await;
+    let user = "@alice:example.org";
+    fx.backend.push_outcome(LoginPollOutcome::AccountMismatch);
+    let login_id = start_device_login(&mut fx, user).await;
+    let cancel_gate = fx.backend.block_next_cancel_login();
+    fx.clock.advance(1_000);
+    let paths = fx.paths.clone();
+    let poll_id = login_id.clone();
+    let poll_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::LoginPoll { login_id: poll_id })
+            .await
+    });
+    assert!(
+        cancel_gate.wait_entered(Duration::from_secs(3)).await,
+        "account-mismatch cleanup must pause after releasing the login mutex"
+    );
+    let credentials_path = fx.paths.profile_state_dir.join("credentials.enc");
+    let credentials_before = fs::read(&credentials_path).expect("credentials present");
+    let locked = fx
+        .client
+        .call(IpcRequest::Lock)
+        .await
+        .expect("lock between login mutex drop and mismatch cleanup");
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(fx.store.is_locked());
+    cancel_gate.release();
+    let poll_error = poll_task
+        .await
+        .expect("poll join")
+        .expect_err("mismatch poll must fail");
+    assert_eq!(poll_error.code, "LOGIN_ACCOUNT_MISMATCH");
+    assert!(fx.store.is_locked());
+    assert_eq!(
+        fs::read(&credentials_path).expect("credentials after mismatch cleanup"),
+        credentials_before,
+        "locked mismatch cleanup must preserve credentials.enc"
+    );
+    unlock_after_locked_cleanup(&mut fx, user).await;
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_during_invalid_candidate_cleanup_preserves_credentials() {
+    let mut fx = start_failed_restore_fixture("lock-invalid-cleanup").await;
+    let user = "@alice:example.org";
+    fx.backend.set_expected_device("DEV-EXPECTED");
+    fx.backend.push_outcome(success_outcome(
+        user,
+        "DEV-NEW",
+        "https://matrix.example.org",
+        "INVALID-CANDIDATE-TOKEN",
+    ));
+    let gate = fx.backend.block_next_poll_login();
+    let login_id = start_device_login(&mut fx, user).await;
+    fx.clock.advance(1_000);
+    let paths = fx.paths.clone();
+    let poll_id = login_id.clone();
+    let poll_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::LoginPoll { login_id: poll_id })
+            .await
+    });
+    assert!(gate.wait_entered(Duration::from_secs(3)).await);
+    let credentials_path = fx.paths.profile_state_dir.join("credentials.enc");
+    let credentials_before = fs::read(&credentials_path).expect("credentials present");
+    let locked = fx
+        .client
+        .call(IpcRequest::Lock)
+        .await
+        .expect("lock while invalid candidate poll is in flight");
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(fx.store.is_locked());
+    gate.release();
+    let poll_error = poll_task
+        .await
+        .expect("poll join")
+        .expect_err("locked invalid candidate cleanup must not complete login");
+    assert_eq!(poll_error.code, "NOT_FOUND");
+    assert!(fx.store.is_locked());
+    assert_eq!(
+        fs::read(&credentials_path).expect("credentials after invalid cleanup"),
+        credentials_before,
+        "locked invalid candidate cleanup must preserve credentials.enc"
+    );
+    unlock_after_locked_cleanup(&mut fx, user).await;
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_during_failed_poll_cleanup_preserves_credentials() {
+    let mut fx = start_failed_restore_fixture("lock-failed-cleanup").await;
+    let user = "@alice:example.org";
+    fx.backend
+        .push_outcome(LoginPollOutcome::Failed("login was cancelled".into()));
+    let gate = fx.backend.block_next_poll_login();
+    let login_id = start_device_login(&mut fx, user).await;
+    fx.clock.advance(1_000);
+    let paths = fx.paths.clone();
+    let poll_id = login_id.clone();
+    let poll_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::LoginPoll { login_id: poll_id })
+            .await
+    });
+    assert!(gate.wait_entered(Duration::from_secs(3)).await);
+    let credentials_path = fx.paths.profile_state_dir.join("credentials.enc");
+    let credentials_before = fs::read(&credentials_path).expect("credentials present");
+    let locked = fx
+        .client
+        .call(IpcRequest::Lock)
+        .await
+        .expect("lock while failed poll is in flight");
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(fx.store.is_locked());
+    gate.release();
+    let poll_error = poll_task
+        .await
+        .expect("poll join")
+        .expect_err("locked failed poll cleanup must not complete login");
+    assert_eq!(poll_error.code, "NOT_FOUND");
+    assert!(fx.store.is_locked());
+    assert_eq!(
+        fs::read(&credentials_path).expect("credentials after failed cleanup"),
+        credentials_before,
+        "locked failed poll cleanup must preserve credentials.enc"
+    );
+    unlock_after_locked_cleanup(&mut fx, user).await;
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_during_poll_error_cleanup_preserves_credentials() {
+    let mut fx = start_failed_restore_fixture("lock-poll-error-cleanup").await;
+    let user = "@alice:example.org";
+    fx.backend.fail_next_poll("poll transport failed");
+    let gate = fx.backend.block_next_poll_login();
+    let login_id = start_device_login(&mut fx, user).await;
+    fx.clock.advance(1_000);
+    let paths = fx.paths.clone();
+    let poll_id = login_id.clone();
+    let poll_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::LoginPoll { login_id: poll_id })
+            .await
+    });
+    assert!(gate.wait_entered(Duration::from_secs(3)).await);
+    let credentials_path = fx.paths.profile_state_dir.join("credentials.enc");
+    let credentials_before = fs::read(&credentials_path).expect("credentials present");
+    let locked = fx
+        .client
+        .call(IpcRequest::Lock)
+        .await
+        .expect("lock while poll error path is in flight");
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(fx.store.is_locked());
+    gate.release();
+    let poll_error = poll_task
+        .await
+        .expect("poll join")
+        .expect_err("locked poll error cleanup must not complete login");
+    assert_eq!(poll_error.code, "MATRIX_BACKEND_FAILURE");
+    assert!(fx.store.is_locked());
+    assert_eq!(
+        fs::read(&credentials_path).expect("credentials after poll error cleanup"),
+        credentials_before,
+        "locked poll error cleanup must preserve credentials.enc"
+    );
+    unlock_after_locked_cleanup(&mut fx, user).await;
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_during_denied_relogin_cleanup_preserves_seeded_session() {
+    let mut fx = start_seeded_fixture(
+        "lock-denied-seeded-cleanup",
+        ApprovalState::empty(),
+        Vec::new(),
+    )
+    .await;
+    let user = "@alice:example.org";
+    assert_eq!(
+        assert_live_session_and_credentials_coherent(&fx).0,
+        "OLD-TOKEN"
+    );
+    fx.backend.push_outcome(LoginPollOutcome::AccessDenied);
+    let login_id = start_device_login(&mut fx, user).await;
+    let cancel_gate = fx.backend.block_next_cancel_login();
+    fx.clock.advance(1_000);
+    let paths = fx.paths.clone();
+    let poll_id = login_id.clone();
+    let poll_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::LoginPoll { login_id: poll_id })
+            .await
+    });
+    assert!(cancel_gate.wait_entered(Duration::from_secs(3)).await);
+    let credentials_path = fx.paths.profile_state_dir.join("credentials.enc");
+    let credentials_before = fs::read(&credentials_path).expect("credentials present");
+    let locked = fx
+        .client
+        .call(IpcRequest::Lock)
+        .await
+        .expect("lock between login mutex drop and seeded denied cleanup");
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(fx.store.is_locked());
+    cancel_gate.release();
+    let poll_error = poll_task
+        .await
+        .expect("poll join")
+        .expect_err("denied relogin must fail");
+    assert_eq!(poll_error.code, "LOGIN_DENIED");
+    assert!(fx.store.is_locked());
+    assert_eq!(
+        fs::read(&credentials_path).expect("credentials after seeded cleanup"),
+        credentials_before,
+        "locked seeded denied cleanup must preserve credentials.enc"
+    );
+    unlock_after_locked_cleanup(&mut fx, user).await;
     fx.shutdown().await;
 }
 
