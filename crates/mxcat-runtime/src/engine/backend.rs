@@ -15,7 +15,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use mxcat_matrix::identity::{DeviceDisplayName, ResolvedHomeserver, ServerName};
-use mxcat_protocol::{EnrollmentMessage, Message};
+use mxcat_protocol::{EnrollmentKind, EnrollmentMessage, Message};
 
 use super::EngineError;
 use crate::store::{ApprovalState, SecretText, StoredCredentials};
@@ -379,6 +379,138 @@ pub fn validate_homeserver_override(
 ) -> Result<ResolvedHomeserver, EngineError> {
     mxcat_matrix::identity::resolve_explicit_homeserver(server, raw)
         .map_err(|err| EngineError::InvalidRequest(format!("invalid homeserver URL: {err}")))
+}
+
+/// Validate the transport-origin constraints for one outgoing enrollment
+/// message.
+///
+/// A device may send its own requester enrollment request and its own named
+/// approver approval/denial. A listener may relay a remote approver's
+/// [`EnrollmentKind::EnrollmentDenial`] to the named requester, so a denial
+/// addressed to the requester named in the message is accepted even when the
+/// transport sender is not the named approver. The recipient-side actor still
+/// enforces that the transport sender is the prompt's listener and that the
+/// named approver matches the prompt's approver.
+pub fn validate_enrollment_send(
+    own_device: &str,
+    recipient_device: &str,
+    message: &EnrollmentMessage,
+) -> Result<(), EngineError> {
+    if recipient_device == own_device {
+        return Err(EngineError::AuthDenied(
+            "refusing enrollment message to the local device".into(),
+        ));
+    }
+    if message.to.as_str() != recipient_device {
+        return Err(EngineError::InvalidRequest(
+            "enrollment recipient does not match message target".into(),
+        ));
+    }
+    message
+        .validate()
+        .map_err(|err| EngineError::Protocol(err.to_string()))?;
+    match message.kind {
+        EnrollmentKind::EnrollmentRequest => {
+            if message.requester_device.as_ref().map(|d| d.as_str()) != Some(own_device) {
+                return Err(EngineError::AuthDenied(
+                    "enrollment request must originate from this device".into(),
+                ));
+            }
+        }
+        EnrollmentKind::EnrollmentApproval => {
+            if message.approver.as_ref().map(|d| d.as_str()) != Some(own_device) {
+                return Err(EngineError::AuthDenied(
+                    "enrollment decision must be sent by the named approver device".into(),
+                ));
+            }
+        }
+        EnrollmentKind::EnrollmentDenial => {
+            let approver_is_own = message.approver.as_ref().map(|d| d.as_str()) == Some(own_device);
+            let relayed_to_requester = message
+                .requester_device
+                .as_ref()
+                .is_some_and(|device| device.as_str() == recipient_device)
+                && message.requester_key.is_some();
+            if !approver_is_own && !relayed_to_requester {
+                return Err(EngineError::AuthDenied(
+                    "enrollment denial must be sent by the named approver device or relayed to its named requester"
+                        .into(),
+                ));
+            }
+        }
+        EnrollmentKind::EnrollmentChallenge => {
+            let requester = message
+                .requester_device
+                .as_ref()
+                .map(|device| device.as_str())
+                .unwrap_or("");
+            let approver = message
+                .approver
+                .as_ref()
+                .map(|device| device.as_str())
+                .unwrap_or("");
+            if recipient_device != requester && recipient_device != approver {
+                return Err(EngineError::AuthDenied(
+                    "enrollment challenge must target the requester or named approver".into(),
+                ));
+            }
+        }
+        EnrollmentKind::EnrollmentConfirmed
+        | EnrollmentKind::ApproverAdd
+        | EnrollmentKind::ApproverRemove => {}
+    }
+    Ok(())
+}
+
+/// Validate that a listener-relayed denial's named requester binding matches a
+/// verified device directory entry before the message is sent.
+#[cfg_attr(not(any(feature = "matrix-sdk", test)), allow(dead_code))]
+fn validate_relayed_denial_requester(
+    directory: &mxcat_matrix::identity::DeviceDirectory,
+    recipient_device: &str,
+    message: &EnrollmentMessage,
+) -> Result<(), EngineError> {
+    let requester_device = message
+        .requester_device
+        .as_ref()
+        .map(|device| device.as_str())
+        .ok_or_else(|| {
+            EngineError::AuthDenied("relayed enrollment denial is missing its requester".into())
+        })?;
+    if requester_device != recipient_device {
+        return Err(EngineError::AuthDenied(
+            "relayed enrollment denial must be addressed to its named requester".into(),
+        ));
+    }
+    let requester_key = message
+        .requester_key
+        .as_ref()
+        .ok_or_else(|| {
+            EngineError::AuthDenied("relayed enrollment denial is missing its requester key".into())
+        })
+        .and_then(|key| {
+            mxcat_matrix::identity::DeviceKey::parse(key.as_str()).map_err(|_| {
+                EngineError::AuthDenied("relayed enrollment denial requester key is invalid".into())
+            })
+        })?;
+    let requester_id = mxcat_matrix::identity::DeviceId::parse(requester_device).map_err(|_| {
+        EngineError::AuthDenied("relayed enrollment denial requester device is invalid".into())
+    })?;
+    let requester_ok = directory.get(&requester_id).is_some_and(|record| {
+        !record.session_revoked
+            && record.verification == mxcat_matrix::identity::VerificationState::Verified
+            && record
+                .key
+                .as_ref()
+                .is_some_and(|key| key.full_fingerprint() == requester_key.full_fingerprint())
+    });
+    if !requester_ok {
+        return Err(EngineError::AuthDenied(
+            "relayed enrollment denial requester key does not match a verified device directory entry"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Authenticated inbound protocol event.
@@ -3892,6 +4024,29 @@ mod production {
             })
         }
 
+        fn validate_enrollment_send_for_live(
+            live: &LiveShared,
+            directory: &DeviceDirectory,
+            recipient_device: &MatrixDeviceId,
+            message: &EnrollmentMessage,
+        ) -> Result<(), EngineError> {
+            super::validate_enrollment_send(
+                live.own_device.as_str(),
+                recipient_device.as_str(),
+                message,
+            )?;
+            let approver_is_own = message.approver.as_ref().map(|device| device.as_str())
+                == Some(live.own_device.as_str());
+            if message.kind == EnrollmentKind::EnrollmentDenial && !approver_is_own {
+                super::validate_relayed_denial_requester(
+                    directory,
+                    recipient_device.as_str(),
+                    message,
+                )?;
+            }
+            Ok(())
+        }
+
         pub fn send_enrollment<'a>(
             &'a self,
             recipient: &'a str,
@@ -3901,67 +4056,16 @@ mod production {
                 let live = self.ensure_live()?;
                 let recipient_device = MatrixDeviceId::parse(recipient)
                     .map_err(|_| EngineError::InvalidRequest("invalid recipient device".into()))?;
-                if recipient_device.as_str() == live.own_device.as_str() {
-                    return Err(EngineError::AuthDenied(
-                        "refusing enrollment message to the local device".into(),
-                    ));
-                }
-                if message.to.as_str() != recipient_device.as_str() {
-                    return Err(EngineError::InvalidRequest(
-                        "enrollment recipient does not match message target".into(),
-                    ));
-                }
-                message
-                    .validate()
-                    .map_err(|err| EngineError::Protocol(err.to_string()))?;
-                match message.kind {
-                    EnrollmentKind::EnrollmentRequest => {
-                        if message.requester_device.as_ref().map(|d| d.as_str())
-                            != Some(live.own_device.as_str())
-                        {
-                            return Err(EngineError::AuthDenied(
-                                "enrollment request must originate from this device".into(),
-                            ));
-                        }
-                    }
-                    EnrollmentKind::EnrollmentApproval | EnrollmentKind::EnrollmentDenial => {
-                        if message.approver.as_ref().map(|d| d.as_str())
-                            != Some(live.own_device.as_str())
-                        {
-                            return Err(EngineError::AuthDenied(
-                                "enrollment decision must be sent by the named approver device"
-                                    .into(),
-                            ));
-                        }
-                    }
-                    EnrollmentKind::EnrollmentChallenge => {
-                        let requester = message
-                            .requester_device
-                            .as_ref()
-                            .map(|device| device.as_str())
-                            .unwrap_or("");
-                        let approver = message
-                            .approver
-                            .as_ref()
-                            .map(|device| device.as_str())
-                            .unwrap_or("");
-                        if recipient_device.as_str() != requester
-                            && recipient_device.as_str() != approver
-                        {
-                            return Err(EngineError::AuthDenied(
-                                "enrollment challenge must target the requester or named approver"
-                                    .into(),
-                            ));
-                        }
-                    }
-                    EnrollmentKind::EnrollmentConfirmed
-                    | EnrollmentKind::ApproverAdd
-                    | EnrollmentKind::ApproverRemove => {}
-                }
+                let directory = live.directory_snapshot();
+                Self::validate_enrollment_send_for_live(
+                    &live,
+                    &directory,
+                    &recipient_device,
+                    &message,
+                )?;
                 let bytes = message
                     .to_json_bytes()
                     .map_err(|err| EngineError::Protocol(err.to_string()))?;
-                let directory = live.directory_snapshot();
                 let request = {
                     let signaling = live.signaling.lock().expect("signaling mutex poisoned");
                     signaling
@@ -6502,6 +6606,89 @@ mod production {
         }
 
         #[tokio::test]
+        async fn enrollment_send_validation_accepts_relayed_denial_and_rejects_foreign_decision() {
+            let request_id = "0123456789abcdef0123456789abcdef";
+            let challenge = "fedcba9876543210fedcba9876543210";
+            let requester_key_text = "curve-key-NEW-secret";
+            let now = crate::engine::proto::now_ms();
+
+            let (inner, live, base) = offline_production_live("WORK", 1).await;
+            let requester_id = MatrixDeviceId::parse("NEW").unwrap();
+            let requester_key = DeviceKey::parse(requester_key_text).unwrap();
+            {
+                let mut directory = live.directory.lock().expect("directory mutex poisoned");
+                directory.update_device(
+                    requester_id.clone(),
+                    None,
+                    Some(requester_key.clone()),
+                    true,
+                    false,
+                );
+                directory
+                    .mark_verified(&requester_id, &requester_key, true)
+                    .expect("verify requester");
+            }
+            let relayed = crate::engine::proto::enrollment_decision(
+                EnrollmentKind::EnrollmentDenial,
+                "NEW",
+                request_id,
+                7,
+                challenge,
+                "NEW",
+                requester_key_text,
+                "ADMIN",
+                now,
+            )
+            .expect("relayed denial message");
+            let directory = live.directory_snapshot();
+            ProductionInner::validate_enrollment_send_for_live(
+                &live,
+                &directory,
+                &requester_id,
+                &relayed,
+            )
+            .expect("production validation accepts listener-relayed remote denial");
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+
+            // A live session without a matching verified requester binding rejects
+            // the relayed denial before attempting any network delivery.
+            let (inner, live, base) = offline_production_live("WORK", 2).await;
+            let error = inner
+                .send_enrollment("NEW", relayed)
+                .await
+                .expect_err("missing verified requester binding must be rejected");
+            assert!(matches!(error, EngineError::AuthDenied(_)));
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+
+            // An arbitrary non-approver cannot send a decision directly.
+            let (inner, live, base) = offline_production_live("SPOOF", 3).await;
+            let foreign = crate::engine::proto::enrollment_decision(
+                EnrollmentKind::EnrollmentDenial,
+                "WORK",
+                request_id,
+                7,
+                challenge,
+                "NEW",
+                requester_key_text,
+                "ADMIN",
+                now,
+            )
+            .expect("foreign decision message");
+            let error = inner
+                .send_enrollment("WORK", foreign)
+                .await
+                .expect_err("non-approver direct decision must be rejected");
+            assert!(matches!(error, EngineError::AuthDenied(_)));
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
         async fn cancel_pending_login_logs_out_discarded_flow() {
             let (inner, live, base) = offline_production_live("DEV", 1).await;
             let (tx, rx) = oneshot::channel();
@@ -7059,5 +7246,128 @@ mod production {
                 "bounded retry must not spawn another untracked attempt"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod enrollment_send_validation_tests {
+    use super::*;
+    use mxcat_matrix::identity::{DeviceDirectory, DeviceId, DeviceKey};
+
+    const REQUEST_ID: &str = "0123456789abcdef0123456789abcdef";
+    const CHALLENGE: &str = "fedcba9876543210fedcba9876543210";
+    const REQUESTER_KEY: &str = "curve-key-NEW-secret";
+
+    fn decision(
+        kind: EnrollmentKind,
+        to: &str,
+        requester: &str,
+        requester_key: &str,
+        approver: &str,
+    ) -> EnrollmentMessage {
+        crate::engine::proto::enrollment_decision(
+            kind,
+            to,
+            REQUEST_ID,
+            7,
+            CHALLENGE,
+            requester,
+            requester_key,
+            approver,
+            1_000,
+        )
+        .expect("valid enrollment decision")
+    }
+
+    fn denial(to: &str, requester: &str, approver: &str) -> EnrollmentMessage {
+        decision(
+            EnrollmentKind::EnrollmentDenial,
+            to,
+            requester,
+            REQUESTER_KEY,
+            approver,
+        )
+    }
+
+    fn approval(to: &str, requester: &str, approver: &str) -> EnrollmentMessage {
+        decision(
+            EnrollmentKind::EnrollmentApproval,
+            to,
+            requester,
+            REQUESTER_KEY,
+            approver,
+        )
+    }
+
+    fn directory_with_requester(key_text: &str, verified: bool) -> DeviceDirectory {
+        let mut directory = DeviceDirectory::new();
+        let device = DeviceId::parse("NEW").expect("device id");
+        let key = DeviceKey::parse(key_text).expect("device key");
+        directory.update_device(device.clone(), None, Some(key.clone()), verified, false);
+        if verified {
+            directory
+                .mark_verified(&device, &key, true)
+                .expect("verified requester");
+        }
+        directory
+    }
+
+    #[test]
+    fn listener_relayed_remote_approver_denial_is_accepted_to_named_requester() {
+        let message = denial("NEW", "NEW", "ADMIN");
+        validate_enrollment_send("WORK", "NEW", &message)
+            .expect("listener may relay remote approver denial to named requester");
+        let directory = directory_with_requester(REQUESTER_KEY, true);
+        validate_relayed_denial_requester(&directory, "NEW", &message)
+            .expect("relayed denial requester key matches verified directory entry");
+    }
+
+    #[test]
+    fn relayed_denial_requires_matching_verified_requester_key_and_target() {
+        let message = denial("NEW", "NEW", "ADMIN");
+        let wrong_key_directory = directory_with_requester("curve-key-OTHER-secret", true);
+        assert!(matches!(
+            validate_relayed_denial_requester(&wrong_key_directory, "NEW", &message),
+            Err(EngineError::AuthDenied(_))
+        ));
+        let unverified_directory = directory_with_requester(REQUESTER_KEY, false);
+        assert!(matches!(
+            validate_relayed_denial_requester(&unverified_directory, "NEW", &message),
+            Err(EngineError::AuthDenied(_))
+        ));
+        let valid_directory = directory_with_requester(REQUESTER_KEY, true);
+        assert!(matches!(
+            validate_relayed_denial_requester(&valid_directory, "OTHER", &message),
+            Err(EngineError::AuthDenied(_))
+        ));
+    }
+
+    #[test]
+    fn foreign_approver_decisions_are_rejected_while_direct_and_relayed_denials_are_allowed() {
+        let spoof_denial = denial("WORK", "NEW", "ADMIN");
+        assert!(matches!(
+            validate_enrollment_send("SPOOF", "WORK", &spoof_denial),
+            Err(EngineError::AuthDenied(_))
+        ));
+        let spoof_approval = approval("WORK", "NEW", "ADMIN");
+        assert!(matches!(
+            validate_enrollment_send("SPOOF", "WORK", &spoof_approval),
+            Err(EngineError::AuthDenied(_))
+        ));
+        let relayed_approval = approval("NEW", "NEW", "ADMIN");
+        assert!(matches!(
+            validate_enrollment_send("WORK", "NEW", &relayed_approval),
+            Err(EngineError::AuthDenied(_))
+        ));
+
+        let direct_denial = denial("WORK", "NEW", "ADMIN");
+        validate_enrollment_send("ADMIN", "WORK", &direct_denial)
+            .expect("named approver may send direct denial");
+        let direct_approval = approval("WORK", "NEW", "ADMIN");
+        validate_enrollment_send("ADMIN", "WORK", &direct_approval)
+            .expect("named approver may send direct approval");
+        let relayed_denial = denial("NEW", "NEW", "ADMIN");
+        validate_enrollment_send("WORK", "NEW", &relayed_denial)
+            .expect("listener may relay denial addressed to named requester");
     }
 }

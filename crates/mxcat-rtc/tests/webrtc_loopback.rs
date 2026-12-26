@@ -1369,6 +1369,32 @@ async fn terminal_stream_failure_releases_backend_and_other_channels_progress() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_verified_loopback_session_rejects_connected_and_fingerprint_waiters() {
+    let (connector, listener) = connect_pair(SessionLimits::default()).await;
+    connector.close().await.expect("close connector");
+    let connected = tokio::time::timeout(Duration::from_secs(2), connector.wait_connected())
+        .await
+        .expect("wait_connected timeout");
+    assert!(matches!(connected, Err(RtcError::Closed)), "{connected:?}");
+    let verified = tokio::time::timeout(
+        Duration::from_secs(2),
+        connector.wait_fingerprint_verified(),
+    )
+    .await
+    .expect("wait_fingerprint_verified timeout");
+    assert!(matches!(verified, Err(RtcError::Closed)), "{verified:?}");
+    listener.close().await.expect("close listener");
+    assert!(matches!(
+        listener.wait_connected().await,
+        Err(RtcError::Closed)
+    ));
+    assert!(matches!(
+        listener.wait_fingerprint_verified().await,
+        Err(RtcError::Closed)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_wakes_control_and_stream_waiters() {
     let (connector, listener) = make_pair(SessionLimits::default()).await;
     let connector_control = connector

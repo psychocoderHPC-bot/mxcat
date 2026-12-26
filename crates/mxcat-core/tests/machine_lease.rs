@@ -1070,6 +1070,66 @@ fn has_overdue_timers_reports_lease_and_attempt_deadlines_after_jump() {
 }
 
 #[test]
+fn has_overdue_timers_ignores_past_suspect_deadline_for_suspect_lease() {
+    let mut machine = SessionMachine::new();
+    let clock = ManualClock::new(MonotonicMs::ZERO);
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, _) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        Tick::ZERO,
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+
+    let first = machine.step(tick_at(&clock, 20_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(ping_count(&first), 1);
+    let second = machine.step(tick_at(&clock, 40_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(ping_count(&second), 1);
+    assert!(!machine.has_overdue_timers(Tick::from_millis(59_999)));
+    let transitioned = machine.step(tick_at(&clock, 60_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(ping_count(&transitioned), 1);
+    let admission = machine.admission(&session_id).expect("admission");
+    assert_eq!(admission.lease_state(), Some(LeaseState::Suspect));
+    assert_eq!(
+        admission.lease_next_ping_at(),
+        Some(Tick::from_millis(80_000))
+    );
+    assert_eq!(
+        admission.lease_release_deadline(),
+        Some(Tick::from_millis(120_000))
+    );
+
+    assert!(!machine.has_overdue_timers(Tick::from_millis(60_000)));
+    assert!(!machine.has_overdue_timers(Tick::from_millis(79_999)));
+    assert!(machine.has_overdue_timers(Tick::from_millis(80_000)));
+    let next = machine.step(tick_at(&clock, 80_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(ping_count(&next), 1);
+    assert_eq!(
+        machine
+            .admission(&session_id)
+            .expect("admission")
+            .lease_state(),
+        Some(LeaseState::Suspect)
+    );
+    assert!(!machine.has_overdue_timers(Tick::from_millis(80_000)));
+    assert!(!machine.has_overdue_timers(Tick::from_millis(99_999)));
+    assert!(machine.has_overdue_timers(Tick::from_millis(100_000)));
+    assert!(machine.has_overdue_timers(Tick::from_millis(120_000)));
+    let closed = machine.step(tick_at(&clock, 120_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(count_release(&closed), 1);
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Closed)
+    );
+}
+
+#[test]
 fn suspect_suppressed_catch_up_ping_reschedules_and_allows_recovery() {
     let mut machine = SessionMachine::new();
     let clock = ManualClock::new(MonotonicMs::ZERO);

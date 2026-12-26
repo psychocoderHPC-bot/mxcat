@@ -87,6 +87,34 @@ fn drain_decision(
     }
 }
 
+fn drain_pending_decisions(
+    pending: &mut VecDeque<VerificationDecision>,
+    failure: VerificationFailure,
+) {
+    while let Some(decision) = pending.pop_front() {
+        let _ = decision.ack.send(Err(failure.clone().into_engine_error()));
+    }
+}
+
+fn drain_terminal_decisions(
+    decisions: &mut mpsc::UnboundedReceiver<VerificationDecision>,
+    pending: &mut VecDeque<VerificationDecision>,
+    failure: VerificationFailure,
+) {
+    decisions.close();
+    drain_decision(decisions, failure.clone());
+    drain_pending_decisions(pending, failure);
+}
+
+fn finish_done_decisions(
+    decisions: &mut mpsc::UnboundedReceiver<VerificationDecision>,
+    pending: &mut VecDeque<VerificationDecision>,
+) {
+    decisions.close();
+    reject_queued_confirmations(decisions, pending);
+    drain_pending_decisions(pending, completed_failure());
+}
+
 fn confirmation_not_ready_error() -> EngineError {
     EngineError::VerificationUnsupported("SAS symbols are not ready for confirmation".into())
 }
@@ -181,6 +209,13 @@ fn mismatch_failure(message: &str) -> VerificationFailure {
     VerificationFailure {
         kind: VerificationFailureKind::Mismatch,
         message: message.to_owned(),
+    }
+}
+
+fn completed_failure() -> VerificationFailure {
+    VerificationFailure {
+        kind: VerificationFailureKind::Cancelled,
+        message: "verification already completed".to_owned(),
     }
 }
 
@@ -561,8 +596,16 @@ pub(crate) async fn run_verification_driver(
             }
         }
     };
-    if let VerificationOutcome::Failed(failure) = &outcome {
-        drain_decision(&mut decisions, failure.clone());
+    match &outcome {
+        VerificationOutcome::Failed(failure) => {
+            drain_terminal_decisions(&mut decisions, &mut pending_decisions, failure.clone());
+        }
+        VerificationOutcome::Snapshot(snapshot)
+            if matches!(&snapshot.status, VerificationStatus::Done) =>
+        {
+            finish_done_decisions(&mut decisions, &mut pending_decisions);
+        }
+        _ => {}
     }
     send_terminal_update(
         &tx,
@@ -596,6 +639,7 @@ mod tests {
         confirm_started: tokio::sync::Notify,
         confirm_release: tokio::sync::Notify,
         advance_to_done_on_poll: bool,
+        fail_confirm_on_release: bool,
     }
 
     impl DriverTestBackend {
@@ -607,7 +651,14 @@ mod tests {
                 confirm_started: tokio::sync::Notify::new(),
                 confirm_release: tokio::sync::Notify::new(),
                 advance_to_done_on_poll,
+                fail_confirm_on_release: false,
             }
+        }
+
+        fn failing_confirm(status: VerificationStatus) -> Self {
+            let mut backend = Self::new(status, false);
+            backend.fail_confirm_on_release = true;
+            backend
         }
 
         fn snapshot(&self) -> VerificationSnapshot {
@@ -685,6 +736,11 @@ mod tests {
                 self.confirm_calls.fetch_add(1, Ordering::SeqCst);
                 self.confirm_started.notify_one();
                 self.confirm_release.notified().await;
+                if self.fail_confirm_on_release {
+                    return Err(EngineError::VerificationCancelled(
+                        "backend confirmation failed".into(),
+                    ));
+                }
                 *self.status.lock().unwrap() = VerificationStatus::Done;
                 Ok(self.snapshot())
             })
@@ -926,5 +982,173 @@ mod tests {
             .await,
             UpdateSend::TimedOut
         ));
+    }
+
+    #[tokio::test]
+    async fn drain_terminal_decisions_acks_receiver_and_pending_decisions() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (ack_one, reply_one) = oneshot::channel();
+        let (ack_two, reply_two) = oneshot::channel();
+        let (ack_three, reply_three) = oneshot::channel();
+        tx.send(VerificationDecision {
+            confirm: true,
+            ack: ack_one,
+        })
+        .unwrap();
+        tx.send(VerificationDecision {
+            confirm: false,
+            ack: ack_two,
+        })
+        .unwrap();
+        let mut pending = VecDeque::from([VerificationDecision {
+            confirm: false,
+            ack: ack_three,
+        }]);
+        drain_terminal_decisions(
+            &mut rx,
+            &mut pending,
+            cancelled_failure("verification failed"),
+        );
+        assert!(
+            tx.send(VerificationDecision {
+                confirm: false,
+                ack: oneshot::channel().0,
+            })
+            .is_err(),
+            "terminal cleanup must close the decision receiver"
+        );
+        for reply in [reply_one, reply_two, reply_three] {
+            let error = reply
+                .await
+                .expect("decision acknowledgement")
+                .expect_err("queued decision must fail");
+            assert!(matches!(
+                error,
+                EngineError::VerificationCancelled(message) if message == "verification failed"
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_rejection_while_confirm_in_flight_is_acked_on_done() {
+        let backend = Arc::new(DriverTestBackend::new(prompt_status(), false));
+        let shared: SharedBackend = backend.clone();
+        let (tx, _rx) = mpsc::channel(8);
+        let (decisions_tx, decisions_rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(run_verification_driver(
+            shared,
+            tx,
+            7,
+            1,
+            test_snapshot(prompt_status()),
+            decisions_rx,
+            CancellationToken::new(),
+            30_000,
+            Arc::new(SystemSuspendClock),
+        ));
+
+        let (ack_confirm, reply_confirm) = oneshot::channel();
+        decisions_tx
+            .send(VerificationDecision {
+                confirm: true,
+                ack: ack_confirm,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), backend.confirm_started.notified())
+            .await
+            .expect("confirm must reach the gated backend");
+
+        let (ack_reject, reply_reject) = oneshot::channel();
+        decisions_tx
+            .send(VerificationDecision {
+                confirm: false,
+                ack: ack_reject,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        backend.confirm_release.notify_one();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), reply_confirm)
+            .await
+            .expect("first confirmation must complete")
+            .expect("first acknowledgement")
+            .expect("first confirmation must succeed");
+        assert!(matches!(
+            outcome,
+            VerificationOutcome::Snapshot(VerificationSnapshot {
+                status: VerificationStatus::Done,
+                ..
+            })
+        ));
+        let error = tokio::time::timeout(Duration::from_secs(2), reply_reject)
+            .await
+            .expect("queued rejection must be acknowledged on Done")
+            .expect("rejection acknowledgement")
+            .expect_err("queued rejection must fail after verification completed");
+        assert!(matches!(
+            &error,
+            EngineError::VerificationCancelled(message) if message == "verification already completed"
+        ));
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("driver must stop after Done")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_rejection_while_confirm_in_flight_is_acked_on_confirm_failure() {
+        let backend = Arc::new(DriverTestBackend::failing_confirm(prompt_status()));
+        let shared: SharedBackend = backend.clone();
+        let (tx, _rx) = mpsc::channel(8);
+        let (decisions_tx, decisions_rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(run_verification_driver(
+            shared,
+            tx,
+            7,
+            1,
+            test_snapshot(prompt_status()),
+            decisions_rx,
+            CancellationToken::new(),
+            30_000,
+            Arc::new(SystemSuspendClock),
+        ));
+
+        let (ack_confirm, reply_confirm) = oneshot::channel();
+        decisions_tx
+            .send(VerificationDecision {
+                confirm: true,
+                ack: ack_confirm,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), backend.confirm_started.notified())
+            .await
+            .expect("confirm must reach the gated backend");
+
+        let (ack_reject, reply_reject) = oneshot::channel();
+        decisions_tx
+            .send(VerificationDecision {
+                confirm: false,
+                ack: ack_reject,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        backend.confirm_release.notify_one();
+
+        for reply in [reply_confirm, reply_reject] {
+            let error = tokio::time::timeout(Duration::from_secs(2), reply)
+                .await
+                .expect("queued decision must be acknowledged on failure")
+                .expect("decision acknowledgement")
+                .expect_err("decision must fail with confirm failure");
+            assert!(matches!(
+                &error,
+                EngineError::VerificationCancelled(message)
+                    if message == "verification cancelled: backend confirmation failed"
+            ));
+        }
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("driver must stop after failure")
+            .unwrap();
     }
 }

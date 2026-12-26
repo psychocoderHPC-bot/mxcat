@@ -632,11 +632,7 @@ async fn accept_loop(
             drop(tcp);
             continue;
         };
-        shared.pending_handshakes.fetch_add(1, Ordering::Relaxed);
-        let task_shared = shared.clone();
-        let handle = tokio::spawn(async move {
-            handle_connection(tcp, connection_permit, permit, task_shared).await;
-        });
+        let handle = spawn_connection(&shared, tcp, connection_permit, permit);
         let mut tasks = shared
             .connection_tasks
             .lock()
@@ -646,9 +642,35 @@ async fn accept_loop(
     }
 }
 
+fn spawn_connection(
+    shared: &Arc<SharedState>,
+    tcp: TcpStream,
+    connection_permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
+) -> JoinHandle<()> {
+    // Reserve the pending-handshake slot in an RAII guard before spawning so a
+    // task aborted before its first poll still releases the counter when its
+    // future is dropped.
+    let handshake_guard = HandshakeGuard::new(shared.clone(), permit);
+    let task_shared = shared.clone();
+    tokio::spawn(async move {
+        handle_connection(tcp, connection_permit, handshake_guard, task_shared).await;
+    })
+}
+
 struct HandshakeGuard {
     shared: Arc<SharedState>,
     permit: Option<OwnedSemaphorePermit>,
+}
+
+impl HandshakeGuard {
+    fn new(shared: Arc<SharedState>, permit: OwnedSemaphorePermit) -> Self {
+        shared.pending_handshakes.fetch_add(1, Ordering::Relaxed);
+        Self {
+            shared,
+            permit: Some(permit),
+        }
+    }
 }
 
 impl Drop for HandshakeGuard {
@@ -770,17 +792,14 @@ impl PreGrantContext<'_> {
 async fn handle_connection(
     tcp: TcpStream,
     connection_permit: OwnedSemaphorePermit,
-    permit: OwnedSemaphorePermit,
+    handshake_guard: HandshakeGuard,
     shared: Arc<SharedState>,
 ) {
     let _connection_permit = connection_permit;
     let acceptor = shared.acceptor.clone();
     let names = shared.connector_names.clone();
     let accepted = {
-        let _handshake_guard = HandshakeGuard {
-            shared: shared.clone(),
-            permit: Some(permit),
-        };
+        let _handshake_guard = handshake_guard;
         accept_tls(&acceptor, tcp, &names).await
     };
     let Ok((stream, peer)) = accepted else {
@@ -1030,6 +1049,9 @@ pub struct Session {
     ice_out: IceTracker,
     seen_in: HashSet<MessageId>,
     closed: bool,
+    /// Outbound envelope queued to the stream whose send future was cancelled
+    /// after the first accepted byte but before completing.
+    retry_committed_id: Option<MessageId>,
     cancel_rx: Option<watch::Receiver<bool>>,
     shutdown_rx: Option<watch::Receiver<bool>>,
     cleanup: Option<SessionCleanup>,
@@ -1083,6 +1105,7 @@ impl Session {
             ice_out: IceTracker::new(session_id, attempt),
             seen_in: HashSet::new(),
             closed: false,
+            retry_committed_id: None,
             cancel_rx: Some(cancel_rx),
             shutdown_rx: Some(shutdown_rx),
             cleanup: Some(cleanup),
@@ -1113,6 +1136,7 @@ impl Session {
             local_role: EnvelopeRole::Connector,
             seen_in: HashSet::new(),
             closed: false,
+            retry_committed_id: None,
             cancel_rx: None,
             shutdown_rx: None,
             cleanup: None,
@@ -1220,6 +1244,27 @@ impl Session {
 
     /// Send one session-bound envelope. Signaling stays open after grant.
     pub async fn send(&mut self, envelope: &Envelope) -> LocalResult<()> {
+        if self.retry_committed_id.as_ref() == Some(&envelope.id) {
+            if self.pending_cancel() {
+                self.retry_committed_id = None;
+                self.fail_and_close();
+                close_channel(&mut self.channel).await;
+                return Err(LocalError::Revoked);
+            }
+            if self.pending_shutdown() {
+                self.retry_committed_id = None;
+                self.fail_and_close();
+                close_channel(&mut self.channel).await;
+                return Err(LocalError::Shutdown);
+            }
+            if self.closed && !matches!(envelope.kind, EnvelopeKind::Close | EnvelopeKind::Cancel) {
+                self.retry_committed_id = None;
+                self.fail_and_close();
+                close_channel(&mut self.channel).await;
+                return Err(LocalError::ConnectionClosed);
+            }
+            return self.finish_committed_retry().await;
+        }
         if self.closed {
             return Err(LocalError::ConnectionClosed);
         }
@@ -1243,6 +1288,8 @@ impl Session {
         } else {
             None
         };
+        let envelope_id = envelope.id.clone();
+        let closes_session = matches!(envelope.kind, EnvelopeKind::Close | EnvelopeKind::Cancel);
         enum SendWake {
             Cancel,
             Shutdown,
@@ -1250,57 +1297,87 @@ impl Session {
         }
         let wake = {
             let channel = &mut self.channel;
-            match (&mut self.cancel_rx, &mut self.shutdown_rx) {
+            let cancel_rx = &mut self.cancel_rx;
+            let shutdown_rx = &mut self.shutdown_rx;
+            let ice_out = &mut self.ice_out;
+            let closed = &mut self.closed;
+            let cleanup = &mut self.cleanup;
+            let retry_committed_id = &mut self.retry_committed_id;
+            let send_fut = channel.send_committed(envelope, move || {
+                if let Some(next) = next_ice_out {
+                    *ice_out = next;
+                }
+                if closes_session {
+                    *closed = true;
+                    if let Some(cleanup) = cleanup.take() {
+                        drop(cleanup);
+                    }
+                }
+                *retry_committed_id = Some(envelope_id);
+            });
+            tokio::pin!(send_fut);
+            match (cancel_rx, shutdown_rx) {
                 (Some(cancel), Some(shutdown)) => {
                     tokio::select! {
                         biased;
                         _ = wait_true(cancel) => SendWake::Cancel,
                         _ = wait_true(shutdown) => SendWake::Shutdown,
-                        result = channel.send(envelope) => SendWake::Result(result),
+                        result = &mut send_fut => SendWake::Result(result),
                     }
                 }
                 (Some(cancel), None) => {
                     tokio::select! {
                         biased;
                         _ = wait_true(cancel) => SendWake::Cancel,
-                        result = channel.send(envelope) => SendWake::Result(result),
+                        result = &mut send_fut => SendWake::Result(result),
                     }
                 }
                 (None, Some(shutdown)) => {
                     tokio::select! {
                         biased;
                         _ = wait_true(shutdown) => SendWake::Shutdown,
-                        result = channel.send(envelope) => SendWake::Result(result),
+                        result = &mut send_fut => SendWake::Result(result),
                     }
                 }
-                (None, None) => SendWake::Result(channel.send(envelope).await),
+                (None, None) => SendWake::Result(send_fut.await),
             }
         };
         match wake {
             SendWake::Cancel => {
+                self.retry_committed_id = None;
                 self.fail_and_close();
                 close_channel(&mut self.channel).await;
                 Err(LocalError::Revoked)
             }
             SendWake::Shutdown => {
+                self.retry_committed_id = None;
                 self.fail_and_close();
                 close_channel(&mut self.channel).await;
                 Err(LocalError::Shutdown)
             }
             SendWake::Result(result) => {
+                self.retry_committed_id = None;
                 if result.is_err() {
                     self.fail_and_close();
                     close_channel(&mut self.channel).await;
-                } else {
-                    if let Some(next) = next_ice_out {
-                        self.ice_out = next;
-                    }
-                    if matches!(envelope.kind, EnvelopeKind::Close | EnvelopeKind::Cancel) {
-                        self.closed = true;
-                        self.cleanup();
-                    }
                 }
                 result
+            }
+        }
+    }
+
+    async fn finish_committed_retry(&mut self) -> LocalResult<()> {
+        let result = self.channel.flush_pending().await;
+        match result {
+            Ok(()) => {
+                self.retry_committed_id = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.retry_committed_id = None;
+                self.fail_and_close();
+                close_channel(&mut self.channel).await;
+                Err(err)
             }
         }
     }
@@ -2049,6 +2126,182 @@ mod tests {
         Identity::load(dir).unwrap()
     }
 
+    async fn test_session_pair(
+        tag: &str,
+        fingerprint_byte: u8,
+    ) -> (Session, TlsStream<TcpStream>, ServiceName) {
+        let mut entropy = [0u8; 8];
+        getrandom::fill(&mut entropy).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-direct-{tag}-{}-{}",
+            std::process::id(),
+            hex::encode(entropy)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (ca_pem, issuer) = test_ca();
+        let listener_san = "listener.mxcat.test";
+        let connector_san = "connector.mxcat.test";
+        let listener_identity = write_test_identity(
+            &root.join("listener"),
+            &ca_pem,
+            &issuer,
+            listener_san,
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            connector_san,
+        );
+        let connector_identity = write_test_identity(
+            &root.join("connector"),
+            &ca_pem,
+            &issuer,
+            connector_san,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            listener_san,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        let acceptor = build_server_tls(&listener_identity).unwrap();
+        let (connector, server_name, _expected) = build_client_tls(&connector_identity).unwrap();
+        let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = raw_listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = raw_listener.accept().await.unwrap();
+            TlsStream::Server(acceptor.accept(tcp).await.unwrap())
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let client_stream = TlsStream::Client(connector.connect(server_name, tcp).await.unwrap());
+        let peer_stream = server.await.unwrap();
+
+        let service_name = ServiceName::new("foo").unwrap();
+        let peer = VerifiedPeer {
+            name: listener_san.to_owned(),
+            fingerprint: Fingerprint::from_bytes([fingerprint_byte; 32]),
+        };
+        let channel = SignalChannel::new(client_stream, peer.clone()).unwrap();
+        let session = Session::new_connector(
+            channel,
+            peer,
+            service_name.clone(),
+            Port::new(18080).unwrap(),
+            ServiceMode::Exclusive,
+            SessionIds {
+                instance: fresh_instance_id().unwrap(),
+                session: fresh_session_id().unwrap(),
+                attempt: fresh_attempt_id().unwrap(),
+            },
+            GrantTiming {
+                handshake_limit_ms: DEFAULT_HANDSHAKE_LIMIT_MS,
+                heartbeat_ms: DEFAULT_HEARTBEAT_MS,
+                lease_timeout_ms: DEFAULT_LEASE_TIMEOUT_MS,
+            },
+        );
+        (session, peer_stream, service_name)
+    }
+
+    async fn read_peer_envelope(stream: &mut TlsStream<TcpStream>) -> Envelope {
+        let payload =
+            tokio::time::timeout(Duration::from_secs(2), crate::frame::read_frame(stream))
+                .await
+                .expect("peer frame timeout")
+                .expect("peer frame read");
+        crate::frame::decode_envelope(&payload).expect("decode peer frame")
+    }
+
+    fn session_ice_candidate(session: &Session, service: &ServiceName) -> Envelope {
+        let mut envelope = Envelope::new(EnvelopeKind::Ice, service.clone()).unwrap();
+        envelope.session = Some(session.session_id().clone());
+        envelope.attempt = Some(session.attempt_id().clone());
+        envelope.ice_generation = Some(mxcat_protocol::IceGeneration::new(1));
+        envelope.candidates = Some(vec![
+            mxcat_protocol::IceCandidate::new(
+                "candidate:1 1 udp 2122260223 127.0.0.1 12345 typ host",
+            )
+            .unwrap(),
+        ]);
+        envelope
+    }
+
+    fn session_rtc_offer(session: &Session, service: &ServiceName) -> Envelope {
+        let value = (0..32).map(|_| "AB").collect::<Vec<_>>().join(":");
+        let mut envelope = Envelope::new(EnvelopeKind::RtcOffer, service.clone()).unwrap();
+        envelope.session = Some(session.session_id().clone());
+        envelope.attempt = Some(session.attempt_id().clone());
+        envelope.dtls_fingerprints = Some(vec![
+            mxcat_protocol::DtlsFingerprint::new(
+                mxcat_protocol::FingerprintAlgorithm::Sha256,
+                &value,
+            )
+            .unwrap(),
+        ]);
+        envelope.sdp = Some(mxcat_protocol::SdpText::new("v=0\r\ns=mxcat\r\n").unwrap());
+        envelope
+    }
+
+    fn session_ice_done(session: &Session, service: &ServiceName) -> Envelope {
+        let mut envelope = Envelope::new(EnvelopeKind::IceDone, service.clone()).unwrap();
+        envelope.session = Some(session.session_id().clone());
+        envelope.attempt = Some(session.attempt_id().clone());
+        envelope.ice_generation = Some(mxcat_protocol::IceGeneration::new(1));
+        envelope
+    }
+
+    fn session_close(session: &Session, service: &ServiceName) -> Envelope {
+        let mut envelope = Envelope::new(EnvelopeKind::Close, service.clone()).unwrap();
+        envelope.session = Some(session.session_id().clone());
+        envelope
+    }
+
+    fn session_cancel(session: &Session, service: &ServiceName) -> Envelope {
+        let mut envelope = Envelope::new(EnvelopeKind::Cancel, service.clone()).unwrap();
+        envelope.attempt = Some(session.attempt_id().clone());
+        envelope
+    }
+
+    fn attach_cleanup(session: &mut Session, byte: u8) -> std::sync::Arc<SessionRegistry> {
+        let registry = std::sync::Arc::new(SessionRegistry::new(1));
+        let (session_id, _cancel_rx) = registry
+            .try_reserve(
+                Fingerprint::from_bytes([byte; 32]),
+                session.attempt_id().clone(),
+            )
+            .unwrap();
+        assert_eq!(registry.count(), 1);
+        session.cleanup = Some(SessionCleanup {
+            registry: registry.clone(),
+            session_id,
+            attempt: session.attempt_id().clone(),
+        });
+        registry
+    }
+
+    async fn cancel_send_after_first_byte(session: &mut Session, envelope: &Envelope) {
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        session.channel.stall_next_partial_write(gate.clone());
+        let mut send_fut = Box::pin(session.send(envelope));
+        tokio::select! {
+            biased;
+            _ = gate.notified() => {}
+            result = send_fut.as_mut() => {
+                panic!("send completed before partial write stall: {result:?}")
+            }
+        }
+        drop(send_fut);
+    }
+
+    async fn cancel_send_during_final_flush(session: &mut Session, envelope: &Envelope) {
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        session.channel.stall_next_flush(gate.clone());
+        let mut send_fut = Box::pin(session.send(envelope));
+        tokio::select! {
+            biased;
+            _ = gate.notified() => {}
+            result = send_fut.as_mut() => {
+                panic!("send completed before final flush stall: {result:?}")
+            }
+        }
+        drop(send_fut);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn attempt_timeout_mapping_distinguishes_deadline_from_handshake_cap() {
         let now = Instant::now();
@@ -2252,6 +2505,412 @@ mod tests {
             ))
         ));
         drop(session);
+    }
+
+    #[tokio::test]
+    async fn abort_before_first_poll_releases_pending_handshake_reservation() {
+        let mut entropy = [0u8; 8];
+        getrandom::fill(&mut entropy).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-direct-abort-pending-{}-{}",
+            std::process::id(),
+            hex::encode(entropy)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (ca_pem, issuer) = test_ca();
+        let listener_san = "listener.mxcat.test";
+        let connector_san = "connector.mxcat.test";
+        write_test_identity(
+            &root.join("listener"),
+            &ca_pem,
+            &issuer,
+            listener_san,
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            connector_san,
+        );
+        let cfg = ListenerConfig::new(
+            root.join("listener"),
+            "127.0.0.1:0".parse().unwrap(),
+            ServiceConfig::new(
+                ServiceName::new("foo").unwrap(),
+                Port::new(19000).unwrap(),
+                ServiceMode::Exclusive,
+            ),
+        );
+        let listener = DirectListener::bind(cfg).await.unwrap();
+
+        let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_addr = raw_listener.local_addr().unwrap();
+        let connector = tokio::spawn(async move { TcpStream::connect(raw_addr).await.unwrap() });
+        let (tcp, _) = raw_listener.accept().await.unwrap();
+        let _connector = connector.await.unwrap();
+        let connection_permit = listener
+            .shared
+            .connections
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        let permit = listener
+            .shared
+            .semaphore
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        let handle = spawn_connection(&listener.shared, tcp, connection_permit, permit);
+        assert_eq!(listener.status().pending_handshakes, 1);
+        // Current-thread runtime has not polled the spawned task yet.
+        handle.abort();
+        let join = handle.await;
+        assert!(join.is_err() && join.unwrap_err().is_cancelled());
+        assert_eq!(listener.status().pending_handshakes, 0);
+
+        listener.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cancelled_final_flush_commits_ice_state_and_retry_is_idempotent() {
+        let (mut session, mut peer_stream, service_name) =
+            test_session_pair("cancel-flush-ice", 0x33).await;
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        session.channel.stall_next_flush(gate.clone());
+        let first = session_ice_candidate(&session, &service_name);
+        let first_id = first.id.clone();
+
+        let mut send_fut = Box::pin(session.send(&first));
+        tokio::select! {
+            biased;
+            _ = gate.notified() => {}
+            result = send_fut.as_mut() => panic!("send completed before final flush stall: {result:?}"),
+        }
+        drop(send_fut);
+
+        session
+            .send(&first)
+            .await
+            .expect("retry of committed envelope must be idempotent");
+        assert_eq!(
+            session.ice_out.candidate_count(),
+            1,
+            "retry must not account ICE candidates twice"
+        );
+        let received = read_peer_envelope(&mut peer_stream).await;
+        assert_eq!(received.kind, EnvelopeKind::Ice);
+        assert_eq!(received.id, first_id);
+
+        let second = session_ice_candidate(&session, &service_name);
+        let second_id = second.id.clone();
+        session.send(&second).await.expect("session remains usable");
+        assert_eq!(session.ice_out.candidate_count(), 2);
+        let received = read_peer_envelope(&mut peer_stream).await;
+        assert_eq!(
+            received.id, second_id,
+            "peer must see exactly one copy of the first frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_final_flush_commits_close_state_and_retry_is_idempotent() {
+        let (mut session, mut peer_stream, service_name) =
+            test_session_pair("cancel-flush-close", 0x44).await;
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        session.channel.stall_next_flush(gate.clone());
+        let mut close = Envelope::new(EnvelopeKind::Close, service_name.clone()).unwrap();
+        close.session = Some(session.session_id().clone());
+        let close_id = close.id.clone();
+
+        let mut send_fut = Box::pin(session.send(&close));
+        tokio::select! {
+            biased;
+            _ = gate.notified() => {}
+            result = send_fut.as_mut() => panic!("send completed before final flush stall: {result:?}"),
+        }
+        drop(send_fut);
+
+        session
+            .send(&close)
+            .await
+            .expect("retry of committed close must be idempotent");
+        assert!(
+            session.is_closed(),
+            "close state must be committed after retry"
+        );
+        let received = read_peer_envelope(&mut peer_stream).await;
+        assert_eq!(received.kind, EnvelopeKind::Close);
+        assert_eq!(received.id, close_id);
+
+        let offer = session_rtc_offer(&session, &service_name);
+        assert_eq!(
+            session.send(&offer).await.unwrap_err(),
+            LocalError::ConnectionClosed
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_after_first_byte_commits_ice_done_state_and_retry_is_idempotent() {
+        let (mut session, mut peer_stream, service_name) =
+            test_session_pair("partial-ice-done", 0x51).await;
+        let done = session_ice_done(&session, &service_name);
+        let done_id = done.id.clone();
+
+        cancel_send_after_first_byte(&mut session, &done).await;
+        assert!(
+            session.ice_out.is_done(),
+            "partial IceDone write must commit ICE state"
+        );
+        assert_eq!(
+            session.ice_out.generation(),
+            Some(mxcat_protocol::IceGeneration::new(1))
+        );
+
+        session
+            .send(&done)
+            .await
+            .expect("retry must finish queued IceDone once");
+        let received = read_peer_envelope(&mut peer_stream).await;
+        assert_eq!(received.kind, EnvelopeKind::IceDone);
+        assert_eq!(received.id, done_id);
+
+        let offer = session_rtc_offer(&session, &service_name);
+        let offer_id = offer.id.clone();
+        session
+            .send(&offer)
+            .await
+            .expect("session remains usable after IceDone");
+        let received = read_peer_envelope(&mut peer_stream).await;
+        assert_eq!(received.kind, EnvelopeKind::RtcOffer);
+        assert_eq!(
+            received.id, offer_id,
+            "peer must not receive duplicate IceDone before the next frame"
+        );
+        assert_eq!(
+            session.send(&done).await.unwrap_err(),
+            LocalError::Protocol(mxcat_protocol::ProtocolError::IceAlreadyDone)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_after_first_byte_commits_close_state_and_retry_is_idempotent() {
+        let (mut session, mut peer_stream, service_name) =
+            test_session_pair("partial-close", 0x52).await;
+        let registry = attach_cleanup(&mut session, 0x52);
+        let close = session_close(&session, &service_name);
+        let close_id = close.id.clone();
+
+        cancel_send_after_first_byte(&mut session, &close).await;
+        assert!(
+            session.is_closed(),
+            "partial Close write must commit closed state"
+        );
+        assert_eq!(
+            registry.count(),
+            0,
+            "close must release cleanup once queued"
+        );
+
+        session
+            .send(&close)
+            .await
+            .expect("retry must finish queued Close once");
+        let received = read_peer_envelope(&mut peer_stream).await;
+        assert_eq!(received.kind, EnvelopeKind::Close);
+        assert_eq!(received.id, close_id);
+
+        let offer = session_rtc_offer(&session, &service_name);
+        assert_eq!(
+            session.send(&offer).await.unwrap_err(),
+            LocalError::ConnectionClosed
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_after_first_byte_commits_cancel_state_and_retry_is_idempotent() {
+        let (mut session, mut peer_stream, service_name) =
+            test_session_pair("partial-cancel", 0x53).await;
+        let cancel = session_cancel(&session, &service_name);
+        let cancel_id = cancel.id.clone();
+
+        cancel_send_after_first_byte(&mut session, &cancel).await;
+        assert!(
+            session.is_closed(),
+            "partial Cancel write must commit closed state"
+        );
+
+        session
+            .send(&cancel)
+            .await
+            .expect("retry must finish queued Cancel once");
+        let received = read_peer_envelope(&mut peer_stream).await;
+        assert_eq!(received.kind, EnvelopeKind::Cancel);
+        assert_eq!(received.id, cancel_id);
+
+        let offer = session_rtc_offer(&session, &service_name);
+        assert_eq!(
+            session.send(&offer).await.unwrap_err(),
+            LocalError::ConnectionClosed
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_final_flush_commits_ice_done_state_and_retry_is_idempotent() {
+        let (mut session, mut peer_stream, service_name) =
+            test_session_pair("flush-ice-done", 0x54).await;
+        let done = session_ice_done(&session, &service_name);
+        let done_id = done.id.clone();
+
+        cancel_send_during_final_flush(&mut session, &done).await;
+        assert!(
+            session.ice_out.is_done(),
+            "complete queued IceDone must commit ICE state before flush"
+        );
+
+        session
+            .send(&done)
+            .await
+            .expect("retry must finish pending IceDone flush once");
+        let received = read_peer_envelope(&mut peer_stream).await;
+        assert_eq!(received.kind, EnvelopeKind::IceDone);
+        assert_eq!(received.id, done_id);
+
+        let offer = session_rtc_offer(&session, &service_name);
+        let offer_id = offer.id.clone();
+        session.send(&offer).await.expect("session remains usable");
+        let received = read_peer_envelope(&mut peer_stream).await;
+        assert_eq!(received.id, offer_id);
+    }
+
+    #[tokio::test]
+    async fn cancelled_final_flush_commits_close_state_and_retry_is_idempotent_again() {
+        let (mut session, mut peer_stream, service_name) =
+            test_session_pair("flush-close-second", 0x55).await;
+        let registry = attach_cleanup(&mut session, 0x55);
+        let close = session_close(&session, &service_name);
+        let close_id = close.id.clone();
+
+        cancel_send_during_final_flush(&mut session, &close).await;
+        assert!(
+            session.is_closed(),
+            "complete queued Close must commit closed state before flush"
+        );
+        assert_eq!(
+            registry.count(),
+            0,
+            "close must release cleanup before flush"
+        );
+
+        session
+            .send(&close)
+            .await
+            .expect("retry must finish pending Close flush once");
+        let received = read_peer_envelope(&mut peer_stream).await;
+        assert_eq!(received.kind, EnvelopeKind::Close);
+        assert_eq!(received.id, close_id);
+
+        let offer = session_rtc_offer(&session, &service_name);
+        assert_eq!(
+            session.send(&offer).await.unwrap_err(),
+            LocalError::ConnectionClosed
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_final_flush_commits_cancel_state_and_retry_is_idempotent() {
+        let (mut session, mut peer_stream, service_name) =
+            test_session_pair("flush-cancel", 0x56).await;
+        let registry = attach_cleanup(&mut session, 0x56);
+        let cancel = session_cancel(&session, &service_name);
+        let cancel_id = cancel.id.clone();
+
+        cancel_send_during_final_flush(&mut session, &cancel).await;
+        assert!(
+            session.is_closed(),
+            "complete queued Cancel must commit closed state before flush"
+        );
+        assert_eq!(
+            registry.count(),
+            0,
+            "cancel must release cleanup before flush"
+        );
+
+        session
+            .send(&cancel)
+            .await
+            .expect("retry must finish pending Cancel flush once");
+        let received = read_peer_envelope(&mut peer_stream).await;
+        assert_eq!(received.kind, EnvelopeKind::Cancel);
+        assert_eq!(received.id, cancel_id);
+
+        let offer = session_rtc_offer(&session, &service_name);
+        assert_eq!(
+            session.send(&offer).await.unwrap_err(),
+            LocalError::ConnectionClosed
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_of_committed_send_is_rejected_after_peer_close() {
+        let (mut session, _peer_stream, service_name) =
+            test_session_pair("retry-closed", 0x55).await;
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        session.channel.stall_next_flush(gate.clone());
+        let first = session_ice_candidate(&session, &service_name);
+        let mut send_fut = Box::pin(session.send(&first));
+        tokio::select! {
+            biased;
+            _ = gate.notified() => {}
+            result = send_fut.as_mut() => panic!("send completed before final flush stall: {result:?}"),
+        }
+        drop(send_fut);
+        session.closed = true;
+        let result = tokio::time::timeout(Duration::from_secs(2), session.send(&first))
+            .await
+            .expect("retry must complete after peer close");
+        assert!(matches!(result, Err(LocalError::ConnectionClosed)));
+    }
+
+    #[tokio::test]
+    async fn retry_of_committed_send_is_rejected_after_cancel_signal() {
+        let (mut session, _peer_stream, service_name) =
+            test_session_pair("retry-cancel", 0x66).await;
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        session.channel.stall_next_flush(gate.clone());
+        let first = session_ice_candidate(&session, &service_name);
+        let mut send_fut = Box::pin(session.send(&first));
+        tokio::select! {
+            biased;
+            _ = gate.notified() => {}
+            result = send_fut.as_mut() => panic!("send completed before final flush stall: {result:?}"),
+        }
+        drop(send_fut);
+        let (_cancel_tx, cancel_rx) = watch::channel(true);
+        session.cancel_rx = Some(cancel_rx);
+        let result = tokio::time::timeout(Duration::from_secs(2), session.send(&first))
+            .await
+            .expect("retry must complete after cancel signal");
+        assert!(matches!(result, Err(LocalError::Revoked)));
+    }
+
+    #[tokio::test]
+    async fn retry_of_committed_send_is_rejected_after_shutdown_signal() {
+        let (mut session, _peer_stream, service_name) =
+            test_session_pair("retry-shutdown", 0x77).await;
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        session.channel.stall_next_flush(gate.clone());
+        let first = session_ice_candidate(&session, &service_name);
+        let mut send_fut = Box::pin(session.send(&first));
+        tokio::select! {
+            biased;
+            _ = gate.notified() => {}
+            result = send_fut.as_mut() => panic!("send completed before final flush stall: {result:?}"),
+        }
+        drop(send_fut);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(true);
+        session.shutdown_rx = Some(shutdown_rx);
+        let result = tokio::time::timeout(Duration::from_secs(2), session.send(&first))
+            .await
+            .expect("retry must complete after shutdown signal");
+        assert!(matches!(result, Err(LocalError::Shutdown)));
     }
 
     #[tokio::test(start_paused = true)]

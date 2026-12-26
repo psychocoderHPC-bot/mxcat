@@ -358,6 +358,7 @@ async fn connector_accept_loop(rt: Arc<ConnectorRuntime>, listener: TcpListener)
             }
         }
     }
+    drop(listener);
     rt.stop.mark_if_none(SessionStopReason::Shutdown);
     let _ = rt.transport.close().await;
     rt.tracker.close();

@@ -1494,7 +1494,8 @@ impl SessionMachine {
                     if let Some(lease) = admission.lease.as_ref() {
                         let now_ms = now.as_millis();
                         if now_ms >= lease.release_deadline().as_millis()
-                            || now_ms >= lease.suspect_deadline().as_millis()
+                            || (lease.state() == LeaseState::Active
+                                && now_ms >= lease.suspect_deadline().as_millis())
                             || now_ms >= lease.next_ping_at().as_millis()
                         {
                             return true;

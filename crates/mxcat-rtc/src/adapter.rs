@@ -594,6 +594,27 @@ impl AdapterConfig {
             return Err(RtcError::NetworkDisclosureRequired);
         }
         self.limits.validate()?;
+        for (name, timeout) in [
+            ("ice_disconnected_timeout", self.ice_disconnected_timeout),
+            ("ice_failed_timeout", self.ice_failed_timeout),
+            ("ice_keepalive_interval", self.ice_keepalive_interval),
+        ] {
+            if let Some(timeout) = timeout
+                && std::time::Instant::now().checked_add(timeout).is_none()
+            {
+                return Err(RtcError::InvalidConfig(format!(
+                    "{name} {timeout:?} exceeds the maximum representable instant"
+                )));
+            }
+        }
+        if let (Some(disconnected), Some(failed)) =
+            (self.ice_disconnected_timeout, self.ice_failed_timeout)
+            && disconnected.checked_add(failed).is_none()
+        {
+            return Err(RtcError::InvalidConfig(
+                "ice_disconnected_timeout + ice_failed_timeout overflows Duration".to_owned(),
+            ));
+        }
         let mut parsed_bind_addrs = Vec::new();
         if let Some(addrs) = &self.udp_bind_addrs {
             if addrs.is_empty() {
@@ -856,8 +877,9 @@ mod backend {
         IpFamily, LocalPolicyViolation, LocalRtcPolicy, NetworkPolicy, ResolvedIceServers, TurnMode,
     };
     use crate::stats::{
-        CandidateKind, PathStats, RelayOnlyViolation, RelayProtocol, SelectedPairSnapshot,
-        path_stats_from_report_with_selected, remote_certificate_fingerprint,
+        CandidateKind, PathStats, RelayOnlyViolation, SelectedPairSnapshot,
+        path_stats_from_report_with_selected, relay_protocol_from_debug,
+        remote_certificate_fingerprint,
     };
 
     struct BudgetState {
@@ -1129,6 +1151,12 @@ mod backend {
         }
     }
 
+    #[cfg(test)]
+    struct ShutdownPause {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
     struct GatheringTracker {
         relay_candidates: usize,
         allowed_candidates: usize,
@@ -1190,6 +1218,8 @@ mod backend {
         create_offer_pause: Mutex<Option<Arc<StreamCreatePause>>>,
         #[cfg(test)]
         accept_remote_description_pause: Mutex<Option<Arc<StreamCreatePause>>>,
+        #[cfg(test)]
+        shutdown_pause: Mutex<Option<Arc<ShutdownPause>>>,
     }
 
     impl RtcSessionInner {
@@ -1199,6 +1229,10 @@ mod backend {
                 .expect("peer connection mutex poisoned")
                 .clone()
                 .ok_or(RtcError::Closed)
+        }
+
+        fn is_shutting_down(&self) -> bool {
+            self.closed.load(Ordering::Acquire) || self.cancel.is_cancelled()
         }
 
         fn state(&self) -> RtcConnectionState {
@@ -1253,6 +1287,19 @@ mod backend {
             match self.terminal_error() {
                 Some(err) => Err(err),
                 None => Ok(()),
+            }
+        }
+
+        #[cfg(test)]
+        async fn pause_shutdown_if_requested(&self) {
+            let pause = self
+                .shutdown_pause
+                .lock()
+                .expect("shutdown pause mutex poisoned")
+                .clone();
+            if let Some(pause) = pause {
+                pause.entered.notify_one();
+                pause.release.notified().await;
             }
         }
 
@@ -1492,7 +1539,8 @@ mod backend {
             state: RtcConnectionState,
         ) -> Result<(), RtcError> {
             self.closed.store(true, Ordering::Release);
-            self.cancel.cancel();
+            #[cfg(test)]
+            self.pause_shutdown_if_requested().await;
             let control = self.control.lock().expect("control mutex poisoned").take();
             if let Some(channel) = control {
                 let _ = channel.close().await;
@@ -1525,7 +1573,9 @@ mod backend {
                 // Concurrent shutdown callers (peer close, peer loss, local
                 // policy failure, explicit close) must preserve the first
                 // terminal state instead of overwriting Failed with Closed or
-                // vice versa.
+                // vice versa. Publish the terminal state before cancellation so
+                // every cancel-woken waiter observes the terminal connection
+                // state.
                 if !matches!(
                     *self.state_tx.borrow(),
                     RtcConnectionState::Failed | RtcConnectionState::Closed
@@ -1533,6 +1583,7 @@ mod backend {
                     self.state_tx.send_replace(state);
                 }
             }
+            self.cancel.cancel();
             Ok(())
         }
 
@@ -1865,10 +1916,10 @@ mod backend {
                 address: Some(candidate.address.clone()),
                 port: Some(candidate.port),
                 protocol: Some(candidate.protocol.to_string()),
-                relay_protocol: map_relay_protocol_debug(&format!(
-                    "{:?}",
-                    candidate.relay_protocol
-                )),
+                relay_protocol: relay_protocol_from_debug(
+                    &format!("{:?}", candidate.relay_protocol),
+                    url.as_deref(),
+                ),
                 url,
             };
             self.emit_signaling(SignalingEvent::LocalCandidate(local));
@@ -2299,16 +2350,6 @@ mod backend {
         }
     }
 
-    fn map_relay_protocol_debug(value: &str) -> Option<RelayProtocol> {
-        match value {
-            "Udp" => Some(RelayProtocol::Udp),
-            "Tcp" => Some(RelayProtocol::Tcp),
-            "Tls" => Some(RelayProtocol::Tls),
-            "Unspecified" => None,
-            _ => Some(RelayProtocol::Unknown),
-        }
-    }
-
     fn bind_addresses(config: &AdapterConfig) -> Vec<String> {
         if let Some(local) = config.policy.local_policy() {
             if let Some(addresses) = &config.udp_bind_addrs {
@@ -2389,9 +2430,12 @@ mod backend {
         let local_type = map_candidate_kind(local.typ);
         let remote_type = map_candidate_kind(remote.typ);
         let relay_protocol = if local_type.is_relay() {
-            map_relay_protocol_debug(&format!("{:?}", local.relay_protocol))
+            relay_protocol_from_debug(&format!("{:?}", local.relay_protocol), local.url.as_deref())
         } else if remote_type.is_relay() {
-            map_relay_protocol_debug(&format!("{:?}", remote.relay_protocol))
+            relay_protocol_from_debug(
+                &format!("{:?}", remote.relay_protocol),
+                remote.url.as_deref(),
+            )
         } else {
             None
         };
@@ -2504,6 +2548,8 @@ mod backend {
                 create_offer_pause: Mutex::new(None),
                 #[cfg(test)]
                 accept_remote_description_pause: Mutex::new(None),
+                #[cfg(test)]
+                shutdown_pause: Mutex::new(None),
             });
 
             let handler = Arc::new(SessionHandler {
@@ -3131,29 +3177,6 @@ mod backend {
                 }
                 let state = *state_rx.borrow_and_update();
                 match state {
-                    RtcConnectionState::Connected => {
-                        if self.inner.local_policy().is_some() {
-                            self.inner.enforce_local_path().await?;
-                        }
-                        let fp_state = fp_rx.borrow_and_update().clone();
-                        match fp_state {
-                            FingerprintState::Verified => {
-                                if self.inner.local_policy().is_some() {
-                                    self.inner.enforce_local_path().await?;
-                                }
-                                return Ok(());
-                            }
-                            FingerprintState::Failed(message) => {
-                                if let Some(violation) = self.inner.local_policy_error() {
-                                    return Err(RtcError::LocalPolicy(violation));
-                                }
-                                return Err(RtcError::FingerprintVerificationFailed(message));
-                            }
-                            FingerprintState::Pending => {
-                                self.inner.start_verification();
-                            }
-                        }
-                    }
                     RtcConnectionState::Failed => {
                         if let Some(violation) = self.inner.local_policy_error() {
                             return Err(RtcError::LocalPolicy(violation));
@@ -3166,6 +3189,38 @@ mod backend {
                         return Err(self.inner.local_policy_or(RtcError::Closed));
                     }
                     _ => {}
+                }
+                if self.inner.is_shutting_down() {
+                    return Err(self.inner.local_policy_or(RtcError::Closed));
+                }
+                if state == RtcConnectionState::Connected {
+                    if self.inner.local_policy().is_some() {
+                        self.inner.enforce_local_path().await?;
+                    }
+                    let fp_state = fp_rx.borrow_and_update().clone();
+                    match fp_state {
+                        FingerprintState::Verified => {
+                            if self.inner.local_policy().is_some() {
+                                self.inner.enforce_local_path().await?;
+                            }
+                            if self.inner.is_shutting_down() {
+                                return Err(self.inner.local_policy_or(RtcError::Closed));
+                            }
+                            return Ok(());
+                        }
+                        FingerprintState::Failed(message) => {
+                            if let Some(violation) = self.inner.local_policy_error() {
+                                return Err(RtcError::LocalPolicy(violation));
+                            }
+                            return Err(RtcError::FingerprintVerificationFailed(message));
+                        }
+                        FingerprintState::Pending => {
+                            self.inner.start_verification();
+                        }
+                    }
+                }
+                if self.inner.is_shutting_down() {
+                    return Err(self.inner.local_policy_or(RtcError::Closed));
                 }
                 tokio::select! {
                     _ = self.inner.cancel.cancelled() => {
@@ -3193,10 +3248,18 @@ mod backend {
                     return Err(RtcError::LocalPolicy(violation));
                 }
                 let fp_state = fp_rx.borrow_and_update().clone();
+                if self.inner.is_shutting_down()
+                    && !matches!(&fp_state, FingerprintState::Failed(_))
+                {
+                    return Err(self.inner.local_policy_or(RtcError::Closed));
+                }
                 match fp_state {
                     FingerprintState::Verified => {
                         if self.inner.local_policy().is_some() {
                             self.inner.enforce_local_path().await?;
+                        }
+                        if self.inner.is_shutting_down() {
+                            return Err(self.inner.local_policy_or(RtcError::Closed));
                         }
                         return Ok(());
                     }
@@ -3207,13 +3270,13 @@ mod backend {
                         return Err(RtcError::FingerprintVerificationFailed(message));
                     }
                     FingerprintState::Pending => {
-                        if self.inner.closed.load(Ordering::Acquire) {
-                            return Err(self.inner.local_policy_or(RtcError::Closed));
-                        }
                         if self.inner.state() == RtcConnectionState::Connected {
                             self.inner.start_verification();
                         }
                     }
+                }
+                if self.inner.is_shutting_down() {
+                    return Err(self.inner.local_policy_or(RtcError::Closed));
                 }
                 tokio::select! {
                     _ = self.inner.cancel.cancelled() => {
@@ -3431,6 +3494,7 @@ mod backend {
         use crate::network::{
             IpSubnet, StunOption, TurnCredentialProvider, TurnCredentials, TurnProviderError,
         };
+        use crate::stats::RelayProtocol;
         use webrtc::peer_connection::{RTCIceCandidate, RTCIceProtocol};
 
         struct StaticTurnProvider;
@@ -3615,6 +3679,126 @@ mod backend {
                     other => panic!("unexpected terminal state {other:?} in round {round}"),
                 }
             }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn shutdown_gates_connected_and_verified_waiters_before_terminal_state() {
+            let session = host_only_session(821, SessionRole::Connector).await;
+            fake_verified_admission(&session);
+            session
+                .inner
+                .state_tx
+                .send_replace(RtcConnectionState::Connected);
+            let pause = Arc::new(ShutdownPause {
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            *session
+                .inner
+                .shutdown_pause
+                .lock()
+                .expect("shutdown pause mutex poisoned") = Some(Arc::clone(&pause));
+            let close = {
+                let session = session.clone();
+                tokio::spawn(async move { session.close().await })
+            };
+            tokio::time::timeout(Duration::from_secs(2), pause.entered.notified())
+                .await
+                .expect("shutdown did not reach its gate");
+            assert!(session.inner.closed.load(Ordering::Acquire));
+            assert!(!session.inner.cancel.is_cancelled());
+            let connected = tokio::time::timeout(Duration::from_secs(2), session.wait_connected())
+                .await
+                .expect("wait_connected must not hang during shutdown");
+            assert!(
+                matches!(connected, Err(RtcError::Closed)),
+                "concurrent wait_connected returned {connected:?}"
+            );
+            let verified =
+                tokio::time::timeout(Duration::from_secs(2), session.wait_fingerprint_verified())
+                    .await
+                    .expect("wait_fingerprint_verified must not hang during shutdown");
+            assert!(
+                matches!(verified, Err(RtcError::Closed)),
+                "concurrent wait_fingerprint_verified returned {verified:?}"
+            );
+            pause.release.notify_one();
+            close.await.unwrap().expect("close");
+            assert_eq!(session.connection_state(), RtcConnectionState::Closed);
+            assert!(session.inner.cancel.is_cancelled());
+            assert!(matches!(
+                session.wait_connected().await,
+                Err(RtcError::Closed)
+            ));
+            assert!(matches!(
+                session.wait_fingerprint_verified().await,
+                Err(RtcError::Closed)
+            ));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn local_relay_candidate_derives_relay_protocol_from_turn_url() {
+            let policy =
+                NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any)
+                    .unwrap();
+            let session = RtcSession::new_listener(
+                AdapterConfig::loopback_for_tests(Generation::new(705), policy)
+                    .with_network_consent(true)
+                    .with_turn_provider(Arc::new(StaticTurnProvider)),
+            )
+            .await
+            .expect("matrix listener");
+
+            // Default relay_protocol is Unspecified; candidate.url supplies UDP.
+            let event = ice_candidate_event(
+                RTCIceCandidateType::Relay,
+                "127.0.0.1",
+                6000,
+                "127.0.0.1",
+                3478,
+            );
+            assert_eq!(
+                format!("{:?}", event.candidate.relay_protocol),
+                "Unspecified"
+            );
+            session.inner.handle_local_candidate(event);
+            match session
+                .next_signaling_event()
+                .await
+                .expect("candidate event")
+            {
+                SignalingEvent::LocalCandidate(candidate) => {
+                    assert_eq!(candidate.relay_protocol, Some(RelayProtocol::Udp));
+                    assert_eq!(
+                        candidate.url.as_deref(),
+                        Some("turn:127.0.0.1:3478?transport=udp")
+                    );
+                }
+                other => panic!("unexpected signaling event: {other:?}"),
+            }
+
+            // event.url takes precedence over candidate.url for the transport.
+            let mut event = ice_candidate_event(
+                RTCIceCandidateType::Relay,
+                "127.0.0.1",
+                6001,
+                "127.0.0.1",
+                3478,
+            );
+            event.candidate.url = None;
+            event.url = "turns:127.0.0.1:5349?transport=tcp".to_owned();
+            session.inner.handle_local_candidate(event);
+            match session
+                .next_signaling_event()
+                .await
+                .expect("candidate event")
+            {
+                SignalingEvent::LocalCandidate(candidate) => {
+                    assert_eq!(candidate.relay_protocol, Some(RelayProtocol::Tcp));
+                }
+                other => panic!("unexpected signaling event: {other:?}"),
+            }
+            let _ = session.close().await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

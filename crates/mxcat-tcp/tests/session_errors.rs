@@ -1388,6 +1388,43 @@ async fn connector_cancelled_shutdown_does_not_detach_cleanup() {
     assert_eq!(connector.active_streams(), 0);
     assert_eq!(connector.tracked_tasks(), 0);
 }
+
+#[tokio::test]
+async fn connector_shutdown_drops_listener_before_blocked_transport_close() {
+    let (gate, connector) = gated_connector(66, 42022).await;
+    let local_addr = connector.local_addr();
+    let connector = Arc::new(connector);
+    let shutdown = tokio::spawn({
+        let connector = Arc::clone(&connector);
+        async move { connector.shutdown().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.close_entered.notified())
+        .await
+        .expect("accept loop never reached transport close");
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown returned before blocked transport close completed"
+    );
+
+    let connect_result =
+        tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(local_addr))
+            .await
+            .expect("local connect attempt timed out");
+    assert!(
+        connect_result.is_err(),
+        "local connect succeeded while transport close was blocked"
+    );
+
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(2), shutdown)
+        .await
+        .expect("shutdown timed out")
+        .expect("shutdown task panicked");
+    assert!(gate.is_closed(), "transport close did not complete");
+    assert_eq!(connector.active_streams(), 0);
+    assert_eq!(connector.tracked_tasks(), 0);
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn listener_open_deadline_bounds_target_dial_and_releases_slot() {
