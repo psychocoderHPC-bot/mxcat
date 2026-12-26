@@ -288,10 +288,15 @@ pub fn full_backlog_listener() -> (std::net::TcpListener, SocketAddr) {
 /// Test-side transport paired with a listener session for raw OPEN/credit and
 /// duplicate-stream checks. Only listener acceptance is supported.
 pub struct ManualTransport {
-    inbox_tx: mpsc::Sender<StreamChannel>,
-    inbox_rx: AsyncMutex<mpsc::Receiver<StreamChannel>>,
+    inbox_tx: mpsc::Sender<ManualInboxItem>,
+    inbox_rx: AsyncMutex<mpsc::Receiver<ManualInboxItem>>,
     closed: CancellationToken,
     frame_capacity: usize,
+}
+
+enum ManualInboxItem {
+    Channel(StreamChannel),
+    Error(TransportError),
 }
 
 impl ManualTransport {
@@ -312,9 +317,16 @@ impl ManualTransport {
         let listener_channel =
             StreamChannel::new(id, label.clone(), b_tx, a_rx, self.closed.child_token());
         self.inbox_tx
-            .try_send(listener_channel)
+            .try_send(ManualInboxItem::Channel(listener_channel))
             .expect("manual transport inbox has capacity");
         StreamChannel::new(id, label, a_tx, b_rx, self.closed.child_token())
+    }
+
+    /// Inject a per-channel accept error into the listener.
+    pub fn inject_error(&self, error: TransportError) {
+        self.inbox_tx
+            .try_send(ManualInboxItem::Error(error))
+            .expect("manual transport inbox has capacity");
     }
 }
 
@@ -333,7 +345,11 @@ impl StreamTransport for ManualTransport {
             tokio::select! {
                 biased;
                 () = self.closed.cancelled() => Err(TransportError::Closed),
-                received = inbox.recv() => Ok(received),
+                received = inbox.recv() => match received {
+                    Some(ManualInboxItem::Channel(channel)) => Ok(Some(channel)),
+                    Some(ManualInboxItem::Error(error)) => Err(error),
+                    None => Ok(None),
+                },
             }
         })
     }

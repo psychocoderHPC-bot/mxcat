@@ -260,6 +260,11 @@ async fn listener_accept_loop(rt: Arc<ListenerRuntime>) {
                 rt.stop.request(SessionStopReason::TransportClosed);
                 break;
             }
+            Err(TransportError::InvalidLabel { .. }) => {
+                // Per-channel rejection must not stop the session or affect
+                // other active streams.
+                continue;
+            }
             Err(_) => {
                 if !rt.cancel.is_cancelled() {
                     rt.stop.request(SessionStopReason::TransportClosed);
