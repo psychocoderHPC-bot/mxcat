@@ -1188,6 +1188,41 @@ impl AuthState {
         ))
     }
 
+    /// Validate the stored policy for a connector-side session.
+    ///
+    /// Connector local authorization enforces explicit approval of the remote
+    /// peer instead of running the service policy as a listener. A stored
+    /// TOTP policy is accepted only when the negotiated grant is `totp-v1`,
+    /// keeping a device-v1 downgrade rejected while allowing a TOTP-protected
+    /// service name to be used as a connector target.
+    pub fn validate_connector_policy(
+        &self,
+        service: &str,
+        totp_negotiated: bool,
+    ) -> Result<(), EngineError> {
+        if let Some(record) = self
+            .policies
+            .policies
+            .iter()
+            .find(|record| record.service == service)
+        {
+            record.validate().map_err(map_policy_error)?;
+            if record.is_totp() {
+                if !totp_negotiated {
+                    return Err(EngineError::AuthUnsupported(
+                        "stored authorization policy requires TOTP; device-v1 connector session is rejected"
+                            .into(),
+                    ));
+                }
+            } else if record.required_method != mxcat_core::AuthorizationMethod::DEVICE_V1_ID {
+                return Err(EngineError::AuthUnsupported(
+                    "stored authorization policy method is not device-v1".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Validate the stored policy record and return its required method.
     pub fn listener_required_method(&self, service: &str) -> Result<Option<String>, EngineError> {
         if let Some(record) = self
@@ -3084,6 +3119,32 @@ mod tests {
         );
         // Unprotected services still build the device-v1 policy.
         assert!(state.listener_policy("unprotected").is_ok());
+    }
+
+    #[cfg(feature = "totp-v1")]
+    #[test]
+    fn connector_policy_accepts_stored_totp_only_for_totp_negotiated() {
+        let mut state = state_with_own_identity();
+        state.policies = ServicePolicyState {
+            schema_version: 1,
+            policies: vec![ServicePolicyRecord {
+                schema_version: 1,
+                service: "opencode".into(),
+                required_method: crate::totp::TOTP_AUTH_METHOD.into(),
+                require_verified_device: true,
+            }],
+        };
+        assert!(matches!(
+            state.validate_connector_policy("opencode", false),
+            Err(EngineError::AuthUnsupported(_))
+        ));
+        assert!(state.validate_connector_policy("opencode", true).is_ok());
+        assert!(
+            state
+                .validate_connector_policy("unprotected", false)
+                .is_ok()
+        );
+        assert!(state.validate_connector_policy("unprotected", true).is_ok());
     }
 
     #[test]

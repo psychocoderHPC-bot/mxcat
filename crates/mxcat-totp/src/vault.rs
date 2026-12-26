@@ -22,8 +22,14 @@
 //! admitting a session.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File};
+#[cfg(unix)]
+use std::io::Read;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::fd::AsFd;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -39,7 +45,15 @@ use zeroize::Zeroizing;
 use crate::error::VaultError;
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use nix::errno::Errno;
+#[cfg(unix)]
+use nix::fcntl::{AtFlags, OFlag, open, openat, renameat};
+#[cfg(unix)]
+use nix::sys::stat::{Mode, fstatat};
+#[cfg(unix)]
+use nix::unistd::{UnlinkatFlags, geteuid, unlinkat};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 /// Current vault envelope and marker schema version.
 pub const VAULT_SCHEMA_VERSION: u32 = 1;
@@ -777,43 +791,141 @@ pub struct StoredWrappedKey {
     pub marker: StoreMarker,
 }
 
+#[cfg(all(test, unix))]
+mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static EFFECTIVE_UID: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn set_effective_uid(uid: Option<u32>) {
+        EFFECTIVE_UID.with(|slot| slot.set(uid));
+    }
+
+    pub(super) fn effective_uid_override() -> Option<u32> {
+        EFFECTIVE_UID.with(Cell::get)
+    }
+}
+
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    #[cfg(test)]
+    if let Some(uid) = test_hooks::effective_uid_override() {
+        return uid;
+    }
+    geteuid().as_raw()
+}
+
 /// Owner-only atomic file store for encrypted vault artifacts.
 pub struct VaultStore {
     root: PathBuf,
+    #[cfg(unix)]
+    root_dir: File,
 }
 
 impl VaultStore {
     /// Open or create a vault store directory.
     ///
     /// A new directory is created with mode 0700. An existing directory must
-    /// already be owner-only and must not be a symlink.
+    /// already be owner-only and must not be a symlink. On Unix the directory
+    /// is opened once with `O_DIRECTORY|O_NOFOLLOW`, validated using
+    /// descriptor metadata and retained so every entry is opened relative to
+    /// that descriptor with `O_NOFOLLOW`.
     ///
     /// # Errors
     ///
     /// Returns [`VaultError::InvalidPath`] for a non-directory or symlink,
-    /// [`VaultError::InsecurePermissions`] for wider permissions and I/O errors
-    /// on failure.
+    /// [`VaultError::InsecurePermissions`] for foreign ownership or wider
+    /// permissions and I/O errors on failure.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
         let root = root.into();
+        #[cfg(unix)]
+        {
+            Self::open_unix(root)
+        }
+        #[cfg(not(unix))]
+        {
+            Self::open_portable(root)
+        }
+    }
+
+    #[cfg(unix)]
+    fn open_unix(root: PathBuf) -> Result<Self, VaultError> {
+        let (dir_file, created) = match Self::open_root_fd(&root) {
+            Ok(file) => (file, false),
+            Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = DirBuilder::new();
+                builder.recursive(true);
+                builder.mode(0o700);
+                builder.create(&root).map_err(VaultError::Io)?;
+                (Self::open_root_fd(&root)?, true)
+            }
+            Err(error) => return Err(error),
+        };
+        let metadata = dir_file.metadata().map_err(VaultError::Io)?;
+        if !metadata.is_dir() {
+            return Err(VaultError::InvalidPath);
+        }
+        Self::check_owner(&metadata)?;
+        if created {
+            dir_file
+                .set_permissions(fs::Permissions::from_mode(0o700))
+                .map_err(VaultError::Io)?;
+        }
+        let metadata = dir_file.metadata().map_err(VaultError::Io)?;
+        Self::check_owner(&metadata)?;
+        if metadata.mode() & 0o077 != 0 {
+            return Err(VaultError::InsecurePermissions);
+        }
+        Ok(Self {
+            root,
+            root_dir: dir_file,
+        })
+    }
+
+    #[cfg(unix)]
+    fn open_root_fd(root: &Path) -> Result<File, VaultError> {
+        let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let fd = open(root, flags, Mode::empty()).map_err(|errno| match errno {
+            Errno::ELOOP | Errno::ENOTDIR => VaultError::InvalidPath,
+            other => VaultError::Io(other.into()),
+        })?;
+        Ok(File::from(fd))
+    }
+
+    #[cfg(unix)]
+    fn check_owner(metadata: &fs::Metadata) -> Result<(), VaultError> {
+        if metadata.uid() != effective_uid() {
+            return Err(VaultError::InsecurePermissions);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn validate_private_metadata(metadata: &fs::Metadata) -> Result<(), VaultError> {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(VaultError::InvalidPath);
+        }
+        Self::check_owner(metadata)?;
+        if metadata.mode() & 0o077 != 0 {
+            return Err(VaultError::InsecurePermissions);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn open_portable(root: PathBuf) -> Result<Self, VaultError> {
         match fs::symlink_metadata(&root) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.is_dir() {
                     return Err(VaultError::InvalidPath);
                 }
-                #[cfg(unix)]
-                if metadata.permissions().mode() & 0o077 != 0 {
-                    return Err(VaultError::InsecurePermissions);
-                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut builder = DirBuilder::new();
                 builder.recursive(true);
-                #[cfg(unix)]
-                builder.mode(0o700);
                 builder.create(&root).map_err(VaultError::Io)?;
-                #[cfg(unix)]
-                fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
-                    .map_err(VaultError::Io)?;
             }
             Err(error) => return Err(VaultError::Io(error)),
         }
@@ -825,60 +937,123 @@ impl VaultStore {
         &self.root
     }
 
-    fn current_path(&self, artifact: &str) -> PathBuf {
-        self.root.join(format!("{artifact}.vault"))
+    fn current_name(artifact: &str) -> String {
+        format!("{artifact}.vault")
     }
 
-    fn backup_path(&self, artifact: &str) -> PathBuf {
-        self.root.join(format!("{artifact}.vault.bak"))
+    fn backup_name(artifact: &str) -> String {
+        format!("{artifact}.vault.bak")
     }
 
-    fn marker_path(&self, artifact: &str) -> PathBuf {
-        self.root.join(format!("{artifact}.vault.meta"))
+    fn marker_name(artifact: &str) -> String {
+        format!("{artifact}.vault.meta")
     }
 
-    fn path_exists(path: &Path) -> Result<bool, VaultError> {
-        match fs::symlink_metadata(path) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(VaultError::Io(error)),
-        }
-    }
-
-    fn check_private_file(path: &Path) -> Result<(), VaultError> {
-        let metadata = fs::symlink_metadata(path).map_err(VaultError::Io)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(VaultError::InvalidPath);
-        }
+    fn path_exists(&self, name: &str) -> Result<bool, VaultError> {
         #[cfg(unix)]
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(VaultError::InsecurePermissions);
+        {
+            match fstatat(self.root_dir.as_fd(), name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(_) => Ok(true),
+                Err(Errno::ENOENT) => Ok(false),
+                Err(errno) => Err(VaultError::Io(errno.into())),
+            }
         }
-        Ok(())
+        #[cfg(not(unix))]
+        {
+            match fs::symlink_metadata(self.root.join(name)) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(VaultError::Io(error)),
+            }
+        }
     }
 
-    fn read_private_bytes(path: &Path) -> Result<Vec<u8>, VaultError> {
-        Self::check_private_file(path)?;
-        let metadata = fs::metadata(path).map_err(VaultError::Io)?;
+    #[cfg(unix)]
+    fn read_private_bytes_at_with<F: FnOnce()>(
+        &self,
+        name: &str,
+        after_validate: F,
+    ) -> Result<Vec<u8>, VaultError> {
+        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+        let fd =
+            openat(self.root_dir.as_fd(), name, flags, Mode::empty()).map_err(
+                |errno| match errno {
+                    Errno::ELOOP | Errno::ENOTDIR => VaultError::InvalidPath,
+                    other => VaultError::Io(other.into()),
+                },
+            )?;
+        let file = File::from(fd);
+        let metadata = file.metadata().map_err(VaultError::Io)?;
+        Self::validate_private_metadata(&metadata)?;
         if metadata.len() > MAX_ARTIFACT_BYTES as u64 {
             return Err(VaultError::InvalidEnvelope);
         }
-        fs::read(path).map_err(VaultError::Io)
+        after_validate();
+        let mut out = Vec::new();
+        let mut limited = (&file).take(MAX_ARTIFACT_BYTES as u64 + 1);
+        limited.read_to_end(&mut out).map_err(VaultError::Io)?;
+        if out.len() > MAX_ARTIFACT_BYTES {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        Ok(out)
     }
 
-    fn sync_dir(path: &Path) -> Result<(), VaultError> {
+    fn read_private_bytes(&self, name: &str) -> Result<Vec<u8>, VaultError> {
         #[cfg(unix)]
         {
-            let dir = File::open(path).map_err(VaultError::Io)?;
-            dir.sync_all().map_err(VaultError::Io)?;
+            self.read_private_bytes_at_with(name, || {})
         }
         #[cfg(not(unix))]
-        let _ = path;
-        Ok(())
+        {
+            let path = self.root.join(name);
+            let metadata = fs::symlink_metadata(&path).map_err(VaultError::Io)?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(VaultError::InvalidPath);
+            }
+            let metadata = fs::metadata(&path).map_err(VaultError::Io)?;
+            if metadata.len() > MAX_ARTIFACT_BYTES as u64 {
+                return Err(VaultError::InvalidEnvelope);
+            }
+            fs::read(&path).map_err(VaultError::Io)
+        }
     }
 
-    fn atomic_write(&self, path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
-        let parent = path.parent().ok_or(VaultError::InvalidPath)?;
+    fn remove_private_file(&self, name: &str) -> Result<(), VaultError> {
+        #[cfg(unix)]
+        {
+            unlinkat(self.root_dir.as_fd(), name, UnlinkatFlags::NoRemoveDir)
+                .map_err(|errno| VaultError::Io(errno.into()))
+        }
+        #[cfg(not(unix))]
+        {
+            fs::remove_file(self.root.join(name)).map_err(VaultError::Io)
+        }
+    }
+
+    fn sync_root(&self) -> Result<(), VaultError> {
+        #[cfg(unix)]
+        {
+            self.root_dir.sync_all().map_err(VaultError::Io)
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(())
+        }
+    }
+
+    fn atomic_write(&self, name: &str, bytes: &[u8]) -> Result<(), VaultError> {
+        #[cfg(unix)]
+        {
+            self.atomic_write_unix(name, bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            self.atomic_write_portable(name, bytes)
+        }
+    }
+
+    #[cfg(unix)]
+    fn atomic_write_unix(&self, name: &str, bytes: &[u8]) -> Result<(), VaultError> {
         let mut suffix = [0u8; 8];
         getrandom::fill(&mut suffix).map_err(|_| VaultError::Randomness)?;
         let tmp_name = format!(
@@ -886,12 +1061,63 @@ impl VaultStore {
             std::process::id(),
             data_encoding::BASE64URL_NOPAD.encode(&suffix)
         );
-        let tmp_path = parent.join(tmp_name);
+        let flags =
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let fd = openat(
+            self.root_dir.as_fd(),
+            tmp_name.as_str(),
+            flags,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(|errno| match errno {
+            Errno::ELOOP => VaultError::InvalidPath,
+            other => VaultError::Io(other.into()),
+        })?;
+        let mut file = File::from(fd);
+        let result = (|| -> Result<(), VaultError> {
+            file.write_all(bytes).map_err(VaultError::Io)?;
+            file.sync_all().map_err(VaultError::Io)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = unlinkat(
+                self.root_dir.as_fd(),
+                tmp_name.as_str(),
+                UnlinkatFlags::NoRemoveDir,
+            );
+            return Err(error);
+        }
+        if let Err(errno) = renameat(
+            self.root_dir.as_fd(),
+            tmp_name.as_str(),
+            self.root_dir.as_fd(),
+            name,
+        ) {
+            let _ = unlinkat(
+                self.root_dir.as_fd(),
+                tmp_name.as_str(),
+                UnlinkatFlags::NoRemoveDir,
+            );
+            return Err(VaultError::Io(errno.into()));
+        }
+        self.root_dir.sync_all().map_err(VaultError::Io)?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn atomic_write_portable(&self, name: &str, bytes: &[u8]) -> Result<(), VaultError> {
+        let mut suffix = [0u8; 8];
+        getrandom::fill(&mut suffix).map_err(|_| VaultError::Randomness)?;
+        let tmp_name = format!(
+            ".tmp-{}-{}",
+            std::process::id(),
+            data_encoding::BASE64URL_NOPAD.encode(&suffix)
+        );
+        let tmp_path = self.root.join(tmp_name);
+        let path = self.root.join(name);
         {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
-            #[cfg(unix)]
-            options.mode(0o600);
             let mut file = options.open(&tmp_path).map_err(VaultError::Io)?;
             let result = (|| -> Result<(), VaultError> {
                 file.write_all(bytes).map_err(VaultError::Io)?;
@@ -903,11 +1129,10 @@ impl VaultStore {
                 return Err(error);
             }
         }
-        if let Err(error) = fs::rename(&tmp_path, path) {
+        if let Err(error) = fs::rename(&tmp_path, &path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(VaultError::Io(error));
         }
-        Self::sync_dir(parent)?;
         Ok(())
     }
 
@@ -928,21 +1153,21 @@ impl VaultStore {
     }
 
     fn read_marker_if_present(&self, artifact: &str) -> Result<Option<StoreMarker>, VaultError> {
-        let marker_path = self.marker_path(artifact);
-        if !Self::path_exists(&marker_path)? {
+        let marker_name = Self::marker_name(artifact);
+        if !self.path_exists(&marker_name)? {
             return Ok(None);
         }
-        let bytes = Self::read_private_bytes(&marker_path)?;
+        let bytes = self.read_private_bytes(&marker_name)?;
         Ok(Some(Self::parse_marker(&bytes, artifact)?))
     }
 
     fn load_artifact(&self, artifact: &str) -> Result<Option<LoadedArtifact>, VaultError> {
-        let current_path = self.current_path(artifact);
-        let backup_path = self.backup_path(artifact);
-        let marker_path = self.marker_path(artifact);
-        let marker_exists = Self::path_exists(&marker_path)?;
-        let current_exists = Self::path_exists(&current_path)?;
-        let backup_exists = Self::path_exists(&backup_path)?;
+        let current_name = Self::current_name(artifact);
+        let backup_name = Self::backup_name(artifact);
+        let marker_name = Self::marker_name(artifact);
+        let marker_exists = self.path_exists(&marker_name)?;
+        let current_exists = self.path_exists(&current_name)?;
+        let backup_exists = self.path_exists(&backup_name)?;
         if !marker_exists {
             if current_exists || backup_exists {
                 return Err(VaultError::StoreInconsistent);
@@ -952,11 +1177,11 @@ impl VaultStore {
         if !current_exists {
             return Err(VaultError::StoreInconsistent);
         }
-        let marker_bytes = Self::read_private_bytes(&marker_path)?;
+        let marker_bytes = self.read_private_bytes(&marker_name)?;
         let marker = Self::parse_marker(&marker_bytes, artifact)?;
-        let current = Self::read_private_bytes(&current_path)?;
+        let current = self.read_private_bytes(&current_name)?;
         let backup = if backup_exists {
-            Some(Self::read_private_bytes(&backup_path)?)
+            Some(self.read_private_bytes(&backup_name)?)
         } else {
             None
         };
@@ -981,12 +1206,12 @@ impl VaultStore {
         if generation == 0 {
             return Err(VaultError::InvalidGeneration);
         }
-        let current_path = self.current_path(artifact);
-        let backup_path = self.backup_path(artifact);
-        let marker_path = self.marker_path(artifact);
+        let current_name = Self::current_name(artifact);
+        let backup_name = Self::backup_name(artifact);
+        let marker_name = Self::marker_name(artifact);
         let existing_marker = self.read_marker_if_present(artifact)?;
-        let current_exists = Self::path_exists(&current_path)?;
-        let backup_exists = Self::path_exists(&backup_path)?;
+        let current_exists = self.path_exists(&current_name)?;
+        let backup_exists = self.path_exists(&backup_name)?;
         let previous = match &existing_marker {
             Some(marker) => {
                 if generation <= marker.generation {
@@ -995,9 +1220,9 @@ impl VaultStore {
                 if !current_exists {
                     return Err(VaultError::StoreInconsistent);
                 }
-                let current = Self::read_private_bytes(&current_path)?;
+                let current = self.read_private_bytes(&current_name)?;
                 let backup = if backup_exists {
-                    Some(Self::read_private_bytes(&backup_path)?)
+                    Some(self.read_private_bytes(&backup_name)?)
                 } else {
                     None
                 };
@@ -1016,7 +1241,7 @@ impl VaultStore {
         };
         if retain_backup {
             if let Some(old) = &previous {
-                self.atomic_write(&backup_path, old)?;
+                self.atomic_write(&backup_name, old)?;
             }
         } else {
             // Passphrase rewraps must not leave the old wrapped-key envelope
@@ -1024,22 +1249,22 @@ impl VaultStore {
             // any retained backup before publishing the new envelope and fail
             // closed if it cannot be removed.
             if backup_exists {
-                fs::remove_file(&backup_path).map_err(VaultError::Io)?;
-                Self::sync_dir(&self.root)?;
+                self.remove_private_file(&backup_name)?;
+                self.sync_root()?;
             }
         }
-        self.atomic_write(&current_path, bytes)?;
+        self.atomic_write(&current_name, bytes)?;
         let marker = StoreMarker {
             schema_version: VAULT_SCHEMA_VERSION,
             artifact: artifact.to_string(),
             generation,
         };
         let marker_bytes = serde_json::to_vec(&marker).map_err(|_| VaultError::InvalidEnvelope)?;
-        if let Err(error) = self.atomic_write(&marker_path, &marker_bytes) {
+        if let Err(error) = self.atomic_write(&marker_name, &marker_bytes) {
             if let Some(old) = &previous {
-                let _ = self.atomic_write(&current_path, old);
+                let _ = self.atomic_write(&current_name, old);
             } else {
-                let _ = fs::remove_file(&current_path);
+                let _ = self.remove_private_file(&current_name);
             }
             return Err(error);
         }
@@ -1172,17 +1397,17 @@ impl VaultStore {
         if current.namespace != namespace || current.generation != expected_generation {
             return Err(VaultError::StoreInconsistent);
         }
-        let current_path = self.current_path(artifact);
-        let backup_path = self.backup_path(artifact);
-        let marker_path = self.marker_path(artifact);
+        let current_name = Self::current_name(artifact);
+        let backup_name = Self::backup_name(artifact);
+        let marker_name = Self::marker_name(artifact);
         let previous_generation = expected_generation - 1;
         if previous_generation == 0 {
-            fs::remove_file(&current_path).map_err(VaultError::Io)?;
-            if Self::path_exists(&backup_path)? {
-                fs::remove_file(&backup_path).map_err(VaultError::Io)?;
+            self.remove_private_file(&current_name)?;
+            if self.path_exists(&backup_name)? {
+                self.remove_private_file(&backup_name)?;
             }
-            fs::remove_file(&marker_path).map_err(VaultError::Io)?;
-            Self::sync_dir(&self.root)?;
+            self.remove_private_file(&marker_name)?;
+            self.sync_root()?;
             return Ok(());
         }
         let backup_bytes = loaded.backup.ok_or(VaultError::StoreInconsistent)?;
@@ -1190,14 +1415,14 @@ impl VaultStore {
         if backup.namespace != namespace || backup.generation != previous_generation {
             return Err(VaultError::StoreInconsistent);
         }
-        self.atomic_write(&current_path, &backup_bytes)?;
+        self.atomic_write(&current_name, &backup_bytes)?;
         let marker = StoreMarker {
             schema_version: VAULT_SCHEMA_VERSION,
             artifact: artifact.to_string(),
             generation: previous_generation,
         };
         let marker_bytes = serde_json::to_vec(&marker).map_err(|_| VaultError::InvalidEnvelope)?;
-        self.atomic_write(&marker_path, &marker_bytes)?;
+        self.atomic_write(&marker_name, &marker_bytes)?;
         Ok(())
     }
 
@@ -1245,5 +1470,61 @@ impl VaultStore {
                 Self::validate_wrapped_key_artifact(marker, current, backup).map(|_| ())
             },
         )
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-vault-unit-{}-{}-{}",
+            std::process::id(),
+            tag,
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).expect("create temp dir");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("chmod temp dir");
+        root
+    }
+
+    #[test]
+    fn owner_and_descriptor_swap_checks_fail_closed() {
+        let root = temp_root("owner-swap");
+        let store = VaultStore::open(&root).expect("open store");
+        let name = "probe.vault";
+        store
+            .atomic_write(name, b"ORIGINAL VALIDATED CONTENT")
+            .expect("write probe");
+
+        let real_uid = geteuid().as_raw();
+        test_hooks::set_effective_uid(Some(real_uid.wrapping_add(1)));
+        let open_result = VaultStore::open(&root);
+        let read_result = store.read_private_bytes(name);
+        test_hooks::set_effective_uid(None);
+        assert!(matches!(open_result, Err(VaultError::InsecurePermissions)));
+        assert!(matches!(read_result, Err(VaultError::InsecurePermissions)));
+
+        let swapped = root.join("swapped-target");
+        fs::write(&swapped, b"SWAPPED CONTENT MUST NOT BE READ").expect("write swapped");
+        fs::set_permissions(&swapped, fs::Permissions::from_mode(0o600)).expect("chmod swapped");
+        let original = store
+            .read_private_bytes_at_with(name, || {
+                fs::remove_file(root.join(name)).expect("remove original");
+                symlink(&swapped, root.join(name)).expect("swap to symlink");
+            })
+            .expect("read original opened descriptor");
+        assert_eq!(&original[..], b"ORIGINAL VALIDATED CONTENT");
+        assert!(matches!(
+            store.read_private_bytes(name),
+            Err(VaultError::InvalidPath)
+        ));
+        let _ = fs::remove_dir_all(&root);
     }
 }

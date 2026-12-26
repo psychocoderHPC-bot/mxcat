@@ -260,6 +260,10 @@ pub fn render_ipc_result_with_signaling(
             "login_cancelled",
             format!("cancelled login {}", escape_control(&login_id)),
         ),
+        IpcResult::LoginNotPending { login_id } => CommandOutcome::result(
+            "login_not_pending",
+            format!("no pending login {} to cancel", escape_control(&login_id)),
+        ),
         IpcResult::Unlocked {
             user,
             device: _,

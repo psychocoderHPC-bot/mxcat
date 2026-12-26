@@ -1251,7 +1251,7 @@ pub(crate) async fn cancel_login_for_connection(inner: &Arc<EngineInner>, connec
 async fn login_cancel(inner: &Arc<EngineInner>, login_id: &str) -> Result<IpcResult, EngineError> {
     let mut guard = inner.login.lock().await;
     let Some(mut pending) = guard.take() else {
-        return Ok(IpcResult::LoginCancelled {
+        return Ok(IpcResult::LoginNotPending {
             login_id: login_id.to_owned(),
         });
     };

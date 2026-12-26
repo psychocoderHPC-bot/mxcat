@@ -15,8 +15,8 @@ use mxcat_core::auth::{
 use mxcat_core::model::{
     DEFAULT_DISCOVERY_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_HEARTBEAT,
     DEFAULT_MULTI_MAX_CLIENTS, DEFAULT_STUN_URI, DEFAULT_TIMEOUT, DEFAULT_WAIT,
-    MAX_MULTI_MAX_CLIENTS, MIN_MULTI_MAX_CLIENTS, MIN_TIMEOUT_HEARTBEATS,
-    validate_application_addr,
+    MAX_HANDSHAKE_LIMIT_MS, MAX_HEARTBEAT_MS, MAX_LEASE_TIMEOUT_MS, MAX_MULTI_MAX_CLIENTS,
+    MIN_MULTI_MAX_CLIENTS, MIN_TIMEOUT_HEARTBEATS, validate_application_addr,
 };
 use mxcat_core::{
     Admission, AttemptId, AuthorizationMethod, AuthorizedSession, BindSpec, ChallengeHandle,
@@ -274,6 +274,36 @@ fn model_service_name_mode_and_durations() {
     assert_eq!(DEFAULT_WAIT, ms(150_000));
     assert_eq!(DEFAULT_DISCOVERY_TIMEOUT, ms(3_000));
     assert_eq!(MIN_TIMEOUT_HEARTBEATS, 3);
+}
+
+#[test]
+fn model_listen_spec_enforces_protocol_timing_maxima() {
+    assert_eq!(MAX_HANDSHAKE_LIMIT_MS, 300_000);
+    assert_eq!(MAX_HEARTBEAT_MS, 120_000);
+    assert_eq!(MAX_LEASE_TIMEOUT_MS, 3_600_000);
+    let name = ServiceName::new("foo").unwrap();
+    let target = TargetEndpoint::parse("127.0.0.1:4096").unwrap();
+    let listen = ListenSpec::new(name, target).unwrap();
+
+    assert!(listen.clone().with_handshake_timeout(ms(300_001)).is_err());
+    assert!(listen.clone().with_timeout(ms(3_600_001)).is_err());
+    let at_heartbeat_limit = listen
+        .clone()
+        .with_timeout(ms(3 * 120_001))
+        .unwrap()
+        .with_heartbeat(ms(120_001));
+    assert!(at_heartbeat_limit.is_err());
+
+    assert!(listen.clone().with_handshake_timeout(ms(300_000)).is_ok());
+    assert!(listen.clone().with_timeout(ms(3_600_000)).is_ok());
+    assert!(
+        listen
+            .clone()
+            .with_timeout(ms(3 * 120_000))
+            .unwrap()
+            .with_heartbeat(ms(120_000))
+            .is_ok()
+    );
 }
 
 #[test]

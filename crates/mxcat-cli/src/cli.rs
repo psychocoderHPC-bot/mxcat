@@ -423,7 +423,8 @@ pub struct ConnectJob {
     pub discovery_timeout_explicit: bool,
     /// ICE and network policy.
     pub ice: IcePolicy,
-    /// Resolved TOTP factor name when `--2fa[=NAME]` was requested.
+    /// Resolved marker when bare `--2fa` was requested; explicit factor names
+    /// are rejected for `connect` and never transmitted over IPC.
     pub totp: Option<String>,
     /// Whether `--2fa-stdin` was requested.
     pub totp_stdin: bool,
@@ -1247,7 +1248,7 @@ fn normalize_connect(args: ConnectArgs) -> Result<(ConnectJob, SignalingConfig),
         return Err(legacy_syntax_error("connect"));
     }
     let name = require_exactly_one_name(name_pos.as_deref(), name_opt.as_deref(), "connect")?;
-    let totp = resolve_twofa_flag(twofa, name.as_str())?;
+    let totp = resolve_connect_twofa_flag(twofa, name.as_str())?;
     if twofa_stdin && totp.is_some() {
         return Err(CliError::new(
             INVALID_ARGUMENT,
@@ -1426,6 +1427,20 @@ fn resolve_twofa_flag(
             }
             Ok(Some(validate_factor_name(&value)?))
         }
+    }
+}
+
+fn resolve_connect_twofa_flag(
+    raw: Option<Option<String>>,
+    service_name: &str,
+) -> Result<Option<String>, CliError> {
+    match raw {
+        None => Ok(None),
+        Some(None) => Ok(Some(service_name.to_owned())),
+        Some(Some(_)) => Err(CliError::new(
+            INVALID_ARGUMENT,
+            "`connect` accepts only bare `--2fa` or `--2fa-stdin`; TOTP factor names are listener-side bindings and cannot be selected on a connector",
+        )),
     }
 }
 

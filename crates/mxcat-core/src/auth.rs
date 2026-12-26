@@ -692,6 +692,52 @@ pub trait SessionAuthorizer {
     }
 }
 
+/// Authorize one connector-side local session from explicit peer approval.
+///
+/// Connector sessions have already completed the remote listener's negotiated
+/// authorization method. Local connector policy still requires the negotiated
+/// method, a DTLS-bound context, verified peer state and an exact approved key
+/// binding before minting the opaque session capability.
+pub fn authorize_connector_peer<I>(
+    required_method: AuthorizationMethod,
+    approved_peers: I,
+    context: VerifiedSessionContext,
+) -> Admission
+where
+    I: IntoIterator<Item = (DeviceId, String)>,
+{
+    if context.validate().is_err() {
+        return Admission::Denied(DenialCode::InvalidContext);
+    }
+    if !required_method.is_supported() || context.method() != &required_method {
+        return Admission::Denied(DenialCode::UnsupportedMethod);
+    }
+    if !context.dtls_bound() {
+        return Admission::Denied(DenialCode::DtlsNotBound);
+    }
+    let peer = context.peer();
+    match peer.verification() {
+        PeerVerification::Verified => {}
+        PeerVerification::Unverified => return Admission::Denied(DenialCode::UnverifiedPeer),
+        PeerVerification::Unknown => return Admission::Denied(DenialCode::UnknownPeer),
+    }
+    match peer.approval() {
+        PeerApproval::Approved => {}
+        PeerApproval::Unapproved => return Admission::Denied(DenialCode::UnapprovedPeer),
+        PeerApproval::Unknown => return Admission::Denied(DenialCode::UnknownPeer),
+    }
+    if !approved_peers.into_iter().any(|(device_id, fingerprint)| {
+        device_id.as_str() == peer.device_id().as_str()
+            && fingerprint.as_str() == peer.key_fingerprint()
+    }) {
+        return Admission::Denied(DenialCode::UnknownPeer);
+    }
+    Admission::Granted(AuthorizedSession::mint(
+        context.session_id().clone(),
+        context.generation(),
+    ))
+}
+
 struct IssuedSession {
     session: AuthorizedSession,
     generation: Generation,

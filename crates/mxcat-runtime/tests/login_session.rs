@@ -1516,6 +1516,67 @@ async fn acknowledged_login_flow_survives_owner_connection_disconnect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_cancel_distinguishes_not_pending_from_cancelled_flow() {
+    let mut fixture = start_fixture("login-cancel-not-pending").await;
+    let missing = fixture
+        .client
+        .call(IpcRequest::LoginCancel {
+            login_id: "login-missing".into(),
+        })
+        .await
+        .expect("cancel absent flow");
+    assert!(
+        matches!(&missing, IpcResult::LoginNotPending { .. }),
+        "absent flow must not report cancellation: {missing:?}"
+    );
+
+    let user = "@alice:example.org";
+    fixture.backend.push_outcome(success_outcome(
+        user,
+        "DEV-NEW",
+        "https://matrix.example.org",
+        "ACCESS-TOKEN-SECRET-A",
+    ));
+    let started = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("start login");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(login_id),
+            ..
+        } => login_id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fixture.clock.advance(1_000);
+    let completed = fixture
+        .client
+        .call(IpcRequest::LoginPoll {
+            login_id: login_id.clone(),
+        })
+        .await
+        .expect("complete login");
+    assert!(matches!(completed, IpcResult::LoginCompleted { .. }));
+    let after_completion = fixture
+        .client
+        .call(IpcRequest::LoginCancel { login_id })
+        .await
+        .expect("cancel completed flow");
+    assert!(
+        matches!(&after_completion, IpcResult::LoginNotPending { .. }),
+        "completed flow must not report cancellation: {after_completion:?}"
+    );
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disconnect_during_login_start_leaves_no_pending_flow() {
     let mut fixture = start_fixture("login-start-disconnect").await;
     let user = "@alice:example.org";

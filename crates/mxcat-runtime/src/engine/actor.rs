@@ -2310,6 +2310,10 @@ impl Actor {
         events: JobEventSender,
         reply: oneshot::Sender<Result<(), IpcError>>,
     ) {
+        if cancel.is_cancelled() {
+            let _ = reply.send(Ok(()));
+            return;
+        }
         if let Err(error) = self.approval_gate.ensure_available() {
             let _ = reply.send(Err(error.to_ipc_error()));
             return;
@@ -4349,6 +4353,7 @@ impl Actor {
         let fingerprint = entry.peer_fingerprint.clone();
         let service_name = entry.service.as_str().to_owned();
         let daemon_job_id = entry.daemon_job_id.clone();
+        let totp_protected = entry.totp_protected;
         let connect_bind = entry
             .connect_bind
             .clone()
@@ -4384,49 +4389,49 @@ impl Actor {
         }
         let stored_policy = {
             let auth = self.auth.lock().expect("auth mutex poisoned");
-            auth.listener_policy(&service_name)
+            auth.validate_connector_policy(&service_name, totp_protected)
         };
-        let policy = match stored_policy {
-            Ok(policy) => policy.with_approved_peers([(peer.clone(), fingerprint.clone())]),
-            Err(error) => {
-                self.finish_job(&daemon_job_id, Err(error.to_ipc_error()));
-                return;
-            }
+        if let Err(error) = stored_policy {
+            self.finish_job(&daemon_job_id, Err(error.to_ipc_error()));
+            return;
+        }
+        let method = if totp_protected {
+            core::AuthorizationMethod::TotpV1
+        } else {
+            core::AuthorizationMethod::DeviceV1
         };
-        let auth_capability = match core::DeviceV1Authorizer::new(policy) {
-            Ok(mut authorizer) => match core::VerifiedSessionContext::new(
-                session_id.clone(),
-                generation,
-                peer_verified,
-                true,
-                core::AuthorizationMethod::DeviceV1,
+        let auth_capability = match core::VerifiedSessionContext::new(
+            session_id.clone(),
+            generation,
+            peer_verified,
+            true,
+            method.clone(),
+        ) {
+            Ok(context) => match core::auth::authorize_connector_peer(
+                method,
+                [(peer.clone(), fingerprint.clone())],
+                context,
             ) {
-                Ok(context) => match core::SessionAuthorizer::begin(&mut authorizer, context) {
-                    core::Admission::Granted(capability) => capability,
-                    _ => {
-                        self.finish_job(
-                            &daemon_job_id,
-                            Err(EngineError::AuthDenied(
-                                "local connector policy denied session".into(),
-                            )
-                            .to_ipc_error()),
-                        );
-                        return;
-                    }
-                },
-                Err(_) => {
+                core::Admission::Granted(capability) => capability,
+                _ => {
                     self.finish_job(
                         &daemon_job_id,
-                        Err(
-                            EngineError::AuthDenied("invalid connector session context".into())
-                                .to_ipc_error(),
-                        ),
+                        Err(EngineError::AuthDenied(
+                            "local connector policy denied session".into(),
+                        )
+                        .to_ipc_error()),
                     );
                     return;
                 }
             },
-            Err(error) => {
-                self.finish_job(&daemon_job_id, Err(EngineError::Core(error).to_ipc_error()));
+            Err(_) => {
+                self.finish_job(
+                    &daemon_job_id,
+                    Err(
+                        EngineError::AuthDenied("invalid connector session context".into())
+                            .to_ipc_error(),
+                    ),
+                );
                 return;
             }
         };
@@ -5092,33 +5097,31 @@ impl Actor {
             .authorization_method
             .map(|method| core::AuthorizationMethod::from_identifier(&method.to_string()))
             .unwrap_or(core::AuthorizationMethod::DeviceV1);
+        let attempt_matches = |attempt: &AttemptInfo| {
+            attempt.request_id == request_id
+                && attempt.service == service
+                && attempt.selected_device.as_ref() == Some(peer.device_id())
+        };
+        let matched_attempt = self
+            .attempts
+            .iter()
+            .find(|(_, attempt)| attempt_matches(attempt))
+            .map(|(id, attempt)| (id.clone(), attempt.totp_stdin));
         if !authorization_method.is_supported()
             || (authorization_method.is_totp_v1() && !totp::enabled())
         {
-            if let Some(attempt_id) = self
-                .attempts
-                .iter()
-                .find(|(_, attempt)| attempt.request_id == request_id)
-                .map(|(id, _)| id.clone())
-            {
+            if let Some((attempt_id, _)) = matched_attempt {
                 self.fail_attempt(attempt_id, EngineError::Totp(TotpRuntimeError::Unsupported));
             }
             log_inbound_protocol_drop(message, peer_device, "unsupported_grant_method");
             return;
         }
         if authorization_method.is_device_v1()
-            && self
-                .attempts
-                .values()
-                .find(|attempt| attempt.request_id == request_id)
-                .is_some_and(|attempt| attempt.totp_stdin)
+            && matched_attempt
+                .as_ref()
+                .is_some_and(|(_, totp_stdin)| *totp_stdin)
         {
-            if let Some(attempt_id) = self
-                .attempts
-                .iter()
-                .find(|(_, attempt)| attempt.request_id == request_id)
-                .map(|(id, _)| id.clone())
-            {
+            if let Some((attempt_id, _)) = matched_attempt {
                 self.fail_attempt(
                     attempt_id,
                     EngineError::InvalidRequest(
@@ -5129,12 +5132,7 @@ impl Actor {
             log_inbound_protocol_drop(message, peer_device, "totp_input_not_required");
             return;
         }
-        let attempt_matches = self.attempts.values().any(|attempt| {
-            attempt.request_id == request_id
-                && attempt.service == service
-                && attempt.selected_device.as_ref() == Some(peer.device_id())
-        });
-        if !attempt_matches {
+        if matched_attempt.is_none() {
             log_inbound_protocol_drop(message, peer_device, "unknown_or_mismatched_attempt");
             return;
         }
@@ -9510,6 +9508,88 @@ mod tests {
         actor.apply_input(Input::Command(core::Command::Listen(spec)), None);
         assert!(actor.machine.pending_effects().is_empty());
         assert!(actor.machine.service(&service).is_some());
+    }
+
+    #[test]
+    fn inbound_grant_early_rejections_require_matching_attempt_peer() {
+        let auth = Arc::new(Mutex::new(AuthState::new()));
+        let (tx, _rx) = mpsc::channel(8);
+        let mut actor = verification_test_actor(auth, tx);
+        let service = core::ServiceName::new("foo").expect("service");
+        let selected = core::DeviceId::new("PEER1").expect("selected device");
+        let wrong_peer =
+            core::VerifiedPeer::trusted(core::DeviceId::new("PEER2").expect("wrong peer"), "fp2")
+                .expect("verified wrong peer");
+        let request_id = core::RequestId::from_bytes([0x11; 16]);
+        let totp_attempt = core::AttemptId::from_bytes([0x22; 16]);
+        actor.attempts.insert(
+            totp_attempt.clone(),
+            AttemptInfo {
+                request_id: request_id.clone(),
+                daemon_job_id: "c-totp".into(),
+                service: service.clone(),
+                selected_device: Some(selected.clone()),
+                spec: core::ConnectSpec::new(service.clone(), core::BindSpec::default())
+                    .expect("connect spec"),
+                network_consent: false,
+                totp_stdin: true,
+            },
+        );
+        let wrong_device_grant = proto::message_grant(
+            "CONNECTOR1",
+            &service,
+            &request_id,
+            core::Generation::new(1).expect("generation"),
+            &core::SessionId::from_bytes([0x33; 16]),
+            &core::AuthorizationMethod::DeviceV1,
+            core::DurationMs::from_millis(30_000),
+            core::DurationMs::from_millis(20_000),
+            core::DurationMs::from_millis(120_000),
+            proto::now_ms(),
+        )
+        .expect("grant");
+        actor.inbound_grant(&wrong_device_grant, &wrong_peer);
+        assert!(
+            actor.attempts.contains_key(&totp_attempt),
+            "wrong approved peer device-v1 grant must not fail a totp_stdin attempt"
+        );
+
+        #[cfg(not(feature = "totp-v1"))]
+        {
+            let unsupported_attempt = core::AttemptId::from_bytes([0x44; 16]);
+            let unsupported_request = core::RequestId::from_bytes([0x55; 16]);
+            actor.attempts.insert(
+                unsupported_attempt.clone(),
+                AttemptInfo {
+                    request_id: unsupported_request.clone(),
+                    daemon_job_id: "c-unsupported".into(),
+                    service: service.clone(),
+                    selected_device: Some(selected),
+                    spec: core::ConnectSpec::new(service.clone(), core::BindSpec::default())
+                        .expect("connect spec"),
+                    network_consent: false,
+                    totp_stdin: false,
+                },
+            );
+            let wrong_totp_grant = proto::message_grant(
+                "CONNECTOR1",
+                &service,
+                &unsupported_request,
+                core::Generation::new(1).expect("generation"),
+                &core::SessionId::from_bytes([0x66; 16]),
+                &core::AuthorizationMethod::TotpV1,
+                core::DurationMs::from_millis(30_000),
+                core::DurationMs::from_millis(20_000),
+                core::DurationMs::from_millis(120_000),
+                proto::now_ms(),
+            )
+            .expect("grant");
+            actor.inbound_grant(&wrong_totp_grant, &wrong_peer);
+            assert!(
+                actor.attempts.contains_key(&unsupported_attempt),
+                "wrong approved peer unsupported grant must not fail another peer's attempt"
+            );
+        }
     }
 
     #[test]
