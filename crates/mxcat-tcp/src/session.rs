@@ -107,12 +107,31 @@ impl SessionConfig {
             )));
         }
         let initial_window = self.stream.initial_receive_window as usize;
-        if self.stream.stream_queue_limit < initial_window {
+        NegotiatedLimits::new(self.stream.max_data_payload).map_err(|error| {
+            SessionError::InvalidConfig(format!("invalid negotiated DATA payload limit: {error}"))
+        })?;
+        // Inbound and outbound directions use separate per-stream budgets: the
+        // inbound stream budget reserves the initial receive window, while the
+        // outbound stream budget needs headroom for one maximum DATA chunk.
+        let outbound_headroom = self.stream.max_data_payload;
+        let required_stream_limit = initial_window.max(outbound_headroom);
+        if self.stream.stream_queue_limit < required_stream_limit {
             return Err(SessionError::InvalidConfig(format!(
-                "stream queue limit {} is smaller than the initial receive window {}",
-                self.stream.stream_queue_limit, self.stream.initial_receive_window
+                "stream queue limit {} is smaller than max(initial receive window {initial_window}, max DATA payload {outbound_headroom}) ({required_stream_limit} bytes required)",
+                self.stream.stream_queue_limit
             )));
         }
+        // Session and daemon budgets are shared across stream admission and
+        // outbound reservations, so they need the initial receive window plus
+        // one maximum outbound DATA chunk.
+        let required_data_limit =
+            initial_window
+                .checked_add(outbound_headroom)
+                .ok_or_else(|| {
+                    SessionError::InvalidConfig(
+                        "session and daemon queue data capacity overflows usize".to_owned(),
+                    )
+                })?;
         for (scope, limit) in [
             ("session", self.stream.session_queue_limit),
             ("daemon", self.stream.daemon_queue_limit),
@@ -123,9 +142,9 @@ impl SessionConfig {
                     self.stream.control_reserve
                 )));
             };
-            if data_limit < initial_window {
+            if data_limit < required_data_limit {
                 return Err(SessionError::InvalidConfig(format!(
-                    "{scope} queue limit {limit} provides {data_limit} bytes of data capacity, smaller than the initial receive window {initial_window}"
+                    "{scope} queue limit {limit} provides {data_limit} bytes of data capacity, smaller than the initial receive window {initial_window} plus outbound headroom {outbound_headroom} ({required_data_limit} bytes required)"
                 )));
             }
         }
@@ -140,9 +159,6 @@ impl SessionConfig {
                 self.stream.max_streams_per_session
             )));
         }
-        NegotiatedLimits::new(self.stream.max_data_payload).map_err(|error| {
-            SessionError::InvalidConfig(format!("invalid negotiated DATA payload limit: {error}"))
-        })?;
         QueueBudgets::from_config(&self.stream).map_err(|error| {
             SessionError::InvalidConfig(format!("invalid queue budget configuration: {error}"))
         })?;

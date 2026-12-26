@@ -1582,6 +1582,7 @@ fn mxcat_no_color_suppresses_ansi_for_early_errors_on_pty() {
     let config = env.config_home.join("mxcat").join("config.toml");
     fs::create_dir_all(config.parent().expect("config parent")).expect("config dir");
     fs::write(&config, "not valid = [").expect("write invalid config");
+    set_mode(&config, 0o600);
     let (code, output) = run_in_pty(
         &env,
         &["status"],

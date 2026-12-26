@@ -777,6 +777,40 @@ pub struct StoredWrappedKey {
     pub marker: StoreMarker,
 }
 
+enum AtomicWriteError {
+    /// The target path keeps its previous contents (or stays absent).
+    Unchanged(VaultError),
+    /// The target path was installed and could not be rolled back, or a
+    /// committed write could not be rolled back after a directory sync
+    /// failure.
+    Installed {
+        error: VaultError,
+        /// Hidden `.tmp-bak` still holding the previous target contents.
+        rollback_backup: Option<PathBuf>,
+    },
+}
+
+impl AtomicWriteError {
+    fn into_error(self) -> VaultError {
+        match self {
+            Self::Unchanged(error) => error,
+            Self::Installed {
+                error,
+                rollback_backup,
+            } => {
+                remove_rollback_backup(rollback_backup);
+                error
+            }
+        }
+    }
+}
+
+fn remove_rollback_backup(path: Option<PathBuf>) {
+    if let Some(path) = path {
+        let _ = fs::remove_file(path);
+    }
+}
+
 /// Owner-only atomic file store for encrypted vault artifacts.
 pub struct VaultStore {
     root: PathBuf,
@@ -877,22 +911,39 @@ impl VaultStore {
         Ok(())
     }
 
-    fn atomic_write(&self, path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
-        let parent = path.parent().ok_or(VaultError::InvalidPath)?;
+    fn sync_dir_with<F>(path: &Path, sync_parent: &mut F) -> Result<(), VaultError>
+    where
+        F: FnMut(&Path) -> Result<(), VaultError>,
+    {
+        sync_parent(path)
+    }
+
+    fn atomic_write_impl<F>(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        keep_committed: bool,
+        sync_parent: &mut F,
+    ) -> Result<(), AtomicWriteError>
+    where
+        F: FnMut(&Path) -> Result<(), VaultError>,
+    {
+        let parent = path
+            .parent()
+            .ok_or(AtomicWriteError::Unchanged(VaultError::InvalidPath))?;
         let mut suffix = [0u8; 8];
-        getrandom::fill(&mut suffix).map_err(|_| VaultError::Randomness)?;
-        let tmp_name = format!(
-            ".tmp-{}-{}",
-            std::process::id(),
-            data_encoding::BASE64URL_NOPAD.encode(&suffix)
-        );
-        let tmp_path = parent.join(tmp_name);
+        getrandom::fill(&mut suffix)
+            .map_err(|_| AtomicWriteError::Unchanged(VaultError::Randomness))?;
+        let encoded_suffix = data_encoding::BASE64URL_NOPAD.encode(&suffix);
+        let tmp_path = parent.join(format!(".tmp-{}-{encoded_suffix}", std::process::id()));
         {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
             options.mode(0o600);
-            let mut file = options.open(&tmp_path).map_err(VaultError::Io)?;
+            let mut file = options
+                .open(&tmp_path)
+                .map_err(|error| AtomicWriteError::Unchanged(VaultError::Io(error)))?;
             let result = (|| -> Result<(), VaultError> {
                 file.write_all(bytes).map_err(VaultError::Io)?;
                 file.sync_all().map_err(VaultError::Io)?;
@@ -900,15 +951,79 @@ impl VaultStore {
             })();
             if let Err(error) = result {
                 let _ = fs::remove_file(&tmp_path);
-                return Err(error);
+                return Err(AtomicWriteError::Unchanged(error));
             }
         }
+        let target_exists = match fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(AtomicWriteError::Unchanged(VaultError::Io(error)));
+            }
+        };
+        let backup_path = if target_exists {
+            let backup = parent.join(format!(".tmp-bak-{}-{encoded_suffix}", std::process::id()));
+            if let Err(error) = fs::hard_link(path, &backup) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(AtomicWriteError::Unchanged(VaultError::Io(error)));
+            }
+            Some(backup)
+        } else {
+            None
+        };
         if let Err(error) = fs::rename(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(VaultError::Io(error));
+            if let Some(backup) = &backup_path {
+                let _ = fs::remove_file(backup);
+            }
+            return Err(AtomicWriteError::Unchanged(VaultError::Io(error)));
         }
-        Self::sync_dir(parent)?;
-        Ok(())
+        let sync_result = Self::sync_dir_with(parent, sync_parent)
+            .or_else(|first| Self::sync_dir_with(parent, sync_parent).map_err(|_| first));
+        if sync_result.is_ok() {
+            if let Some(backup) = backup_path {
+                let _ = fs::remove_file(backup);
+            }
+            return Ok(());
+        }
+        let sync_error = sync_result.expect_err("sync failure checked");
+        if keep_committed {
+            if let Some(backup) = backup_path {
+                let _ = fs::remove_file(backup);
+            }
+            return Err(AtomicWriteError::Installed {
+                error: sync_error,
+                rollback_backup: None,
+            });
+        }
+        let rollback_result = match &backup_path {
+            Some(backup) => fs::rename(backup, path).map_err(VaultError::Io),
+            None => match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(VaultError::Io(error)),
+            },
+        };
+        match rollback_result {
+            Ok(()) => {
+                let _ = Self::sync_dir_with(parent, sync_parent);
+                if let Some(backup) = &backup_path {
+                    let _ = fs::remove_file(backup);
+                }
+                Err(AtomicWriteError::Unchanged(sync_error))
+            }
+            Err(rollback_error) => {
+                // Keep the `.tmp-bak` hard link until the caller decides
+                // whether the new contents are coherently committed or the
+                // old contents cannot be restored.
+                let _ = Self::sync_dir_with(parent, sync_parent);
+                Err(AtomicWriteError::Installed {
+                    error: rollback_error,
+                    rollback_backup: backup_path,
+                })
+            }
+        }
     }
 
     fn parse_marker(bytes: &[u8], expected_artifact: &str) -> Result<StoreMarker, VaultError> {
@@ -967,16 +1082,18 @@ impl VaultStore {
         }))
     }
 
-    fn commit_atomic<F>(
+    fn commit_atomic_with<F, S>(
         &self,
         artifact: &str,
         bytes: &[u8],
         generation: u64,
         retain_backup: bool,
         validate_existing: F,
+        sync_parent: &mut S,
     ) -> Result<StoreMarker, VaultError>
     where
         F: FnOnce(&StoreMarker, &[u8], Option<&[u8]>) -> Result<(), VaultError>,
+        S: FnMut(&Path) -> Result<(), VaultError>,
     {
         if generation == 0 {
             return Err(VaultError::InvalidGeneration);
@@ -1016,7 +1133,8 @@ impl VaultStore {
         };
         if retain_backup {
             if let Some(old) = &previous {
-                self.atomic_write(&backup_path, old)?;
+                self.atomic_write_impl(&backup_path, old, false, sync_parent)
+                    .map_err(AtomicWriteError::into_error)?;
             }
         } else {
             // Passphrase rewraps must not leave the old wrapped-key envelope
@@ -1025,25 +1143,144 @@ impl VaultStore {
             // closed if it cannot be removed.
             if backup_exists {
                 fs::remove_file(&backup_path).map_err(VaultError::Io)?;
-                Self::sync_dir(&self.root)?;
+                Self::sync_dir_with(&self.root, sync_parent)?;
             }
         }
-        self.atomic_write(&current_path, bytes)?;
+        let mut current_rollback_backup = None;
+        let current_installed =
+            match self.atomic_write_impl(&current_path, bytes, false, sync_parent) {
+                Ok(()) => false,
+                Err(AtomicWriteError::Unchanged(error)) => return Err(error),
+                // The new current artifact is live even though its directory
+                // sync failed and rollback did not restore the old contents.
+                // Roll forward so current and marker stay coherent instead of
+                // returning from a mixed-generation store.
+                Err(AtomicWriteError::Installed {
+                    error: _,
+                    rollback_backup,
+                }) => {
+                    current_rollback_backup = rollback_backup;
+                    true
+                }
+            };
         let marker = StoreMarker {
             schema_version: VAULT_SCHEMA_VERSION,
             artifact: artifact.to_string(),
             generation,
         };
         let marker_bytes = serde_json::to_vec(&marker).map_err(|_| VaultError::InvalidEnvelope)?;
-        if let Err(error) = self.atomic_write(&marker_path, &marker_bytes) {
-            if let Some(old) = &previous {
-                let _ = self.atomic_write(&current_path, old);
-            } else {
-                let _ = fs::remove_file(&current_path);
+        match self.atomic_write_impl(&marker_path, &marker_bytes, current_installed, sync_parent) {
+            Ok(()) => {
+                remove_rollback_backup(current_rollback_backup);
+                Ok(marker)
             }
-            return Err(error);
+            // The marker and current artifact are both live at the new
+            // generation; a sync failure that could not be rolled back still
+            // leaves a coherent committed store. The hidden backup is safe to
+            // remove: retained backups live in `.vault.bak`, and wrapped-key
+            // commits must never retain an old wrapped envelope.
+            Err(AtomicWriteError::Installed {
+                error: _,
+                rollback_backup,
+            }) => {
+                remove_rollback_backup(current_rollback_backup);
+                remove_rollback_backup(rollback_backup);
+                Ok(marker)
+            }
+            Err(AtomicWriteError::Unchanged(error)) => {
+                // The marker retained the previous generation (or absence).
+                // Restore the previous current artifact so the old marker is
+                // paired with old data even under persistent sync failure.
+                if self.restore_previous_current(&current_path, previous.as_deref(), sync_parent) {
+                    remove_rollback_backup(current_rollback_backup);
+                    return Err(error);
+                }
+                // The old current artifact could not be restored; publish the
+                // new marker so the new generation stays coherent rather than
+                // returning an error from a mixed-generation store.
+                match self.atomic_write_impl(&marker_path, &marker_bytes, true, sync_parent) {
+                    Ok(()) => {
+                        remove_rollback_backup(current_rollback_backup);
+                        Ok(marker)
+                    }
+                    Err(AtomicWriteError::Installed {
+                        error: _,
+                        rollback_backup,
+                    }) => {
+                        remove_rollback_backup(current_rollback_backup);
+                        remove_rollback_backup(rollback_backup);
+                        Ok(marker)
+                    }
+                    Err(AtomicWriteError::Unchanged(retry_error)) => {
+                        if self.restore_previous_current(
+                            &current_path,
+                            previous.as_deref(),
+                            sync_parent,
+                        ) {
+                            remove_rollback_backup(current_rollback_backup);
+                            Err(error)
+                        } else {
+                            // Terminal failure: old contents cannot be
+                            // restored. Retained-backup data keeps the only
+                            // preserved `.tmp-bak` copy; wrapped-key commits
+                            // still discard it to preserve the no-old-backup
+                            // invariant.
+                            if !retain_backup {
+                                remove_rollback_backup(current_rollback_backup);
+                            }
+                            Err(retry_error)
+                        }
+                    }
+                }
+            }
         }
-        Ok(marker)
+    }
+
+    fn restore_previous_current<S>(
+        &self,
+        current_path: &Path,
+        previous: Option<&[u8]>,
+        sync_parent: &mut S,
+    ) -> bool
+    where
+        S: FnMut(&Path) -> Result<(), VaultError>,
+    {
+        match previous {
+            Some(old) => !matches!(
+                self.atomic_write_impl(current_path, old, true, sync_parent),
+                Err(AtomicWriteError::Unchanged(_))
+            ),
+            None => match fs::remove_file(current_path) {
+                Ok(()) => {
+                    let _ = Self::sync_dir_with(&self.root, sync_parent);
+                    true
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            },
+        }
+    }
+
+    fn commit_atomic<F>(
+        &self,
+        artifact: &str,
+        bytes: &[u8],
+        generation: u64,
+        retain_backup: bool,
+        validate_existing: F,
+    ) -> Result<StoreMarker, VaultError>
+    where
+        F: FnOnce(&StoreMarker, &[u8], Option<&[u8]>) -> Result<(), VaultError>,
+    {
+        let mut sync_parent = Self::sync_dir;
+        self.commit_atomic_with(
+            artifact,
+            bytes,
+            generation,
+            retain_backup,
+            validate_existing,
+            &mut sync_parent,
+        )
     }
 
     fn validate_data_artifact(
@@ -1124,10 +1361,22 @@ impl VaultStore {
     /// Returns validation, non-monotonic, consistency, permission or I/O
     /// errors.
     pub fn store_data_atomic(&self, envelope: &DataEnvelope) -> Result<StoreMarker, VaultError> {
+        let mut sync_parent = Self::sync_dir;
+        self.store_data_atomic_with(envelope, &mut sync_parent)
+    }
+
+    fn store_data_atomic_with<S>(
+        &self,
+        envelope: &DataEnvelope,
+        sync_parent: &mut S,
+    ) -> Result<StoreMarker, VaultError>
+    where
+        S: FnMut(&Path) -> Result<(), VaultError>,
+    {
         envelope.validate_metadata()?;
         let bytes = envelope.to_bytes()?;
         let namespace = envelope.namespace;
-        self.commit_atomic(
+        self.commit_atomic_with(
             namespace.artifact(),
             &bytes,
             envelope.generation,
@@ -1135,6 +1384,7 @@ impl VaultStore {
             |marker, current, backup| {
                 Self::validate_data_artifact(namespace, marker, current, backup).map(|_| ())
             },
+            sync_parent,
         )
     }
 
@@ -1190,15 +1440,46 @@ impl VaultStore {
         if backup.namespace != namespace || backup.generation != previous_generation {
             return Err(VaultError::StoreInconsistent);
         }
-        self.atomic_write(&current_path, &backup_bytes)?;
+        let mut sync_parent = Self::sync_dir;
+        let mut sync_error = None;
+        match self.atomic_write_impl(&current_path, &backup_bytes, true, &mut sync_parent) {
+            Ok(()) => {}
+            Err(AtomicWriteError::Unchanged(error)) => return Err(error),
+            Err(AtomicWriteError::Installed {
+                error,
+                rollback_backup,
+            }) => {
+                remove_rollback_backup(rollback_backup);
+                sync_error = Some(error);
+            }
+        }
         let marker = StoreMarker {
             schema_version: VAULT_SCHEMA_VERSION,
             artifact: artifact.to_string(),
             generation: previous_generation,
         };
         let marker_bytes = serde_json::to_vec(&marker).map_err(|_| VaultError::InvalidEnvelope)?;
-        self.atomic_write(&marker_path, &marker_bytes)?;
-        Ok(())
+        match self.atomic_write_impl(&marker_path, &marker_bytes, true, &mut sync_parent) {
+            Ok(()) => {}
+            Err(AtomicWriteError::Unchanged(error)) => {
+                let _ =
+                    self.atomic_write_impl(&current_path, &loaded.current, true, &mut sync_parent);
+                return Err(error);
+            }
+            Err(AtomicWriteError::Installed {
+                error,
+                rollback_backup,
+            }) => {
+                remove_rollback_backup(rollback_backup);
+                if sync_error.is_none() {
+                    sync_error = Some(error);
+                }
+            }
+        }
+        match sync_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Load a wrapped-key envelope after marker and backup rollback checks.
@@ -1245,5 +1526,404 @@ impl VaultStore {
                 Self::validate_wrapped_key_artifact(marker, current, backup).map(|_| ())
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "mxcat-totp-vault-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            Self { path }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn test_passphrase() -> SecretString {
+        SecretString::from("synthetic vault test passphrase not a secret")
+    }
+
+    fn other_passphrase() -> SecretString {
+        SecretString::from("synthetic other vault test passphrase not a secret")
+    }
+
+    fn assert_no_temp_files(root: &Path) {
+        let leftovers: Vec<String> = fs::read_dir(root)
+            .expect("read root")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary files leaked: {leftovers:?}"
+        );
+    }
+
+    fn assert_clean_vault_root(root: &Path) {
+        let entries: Vec<String> = fs::read_dir(root)
+            .expect("read root")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        for name in &entries {
+            assert!(
+                matches!(
+                    name.as_str(),
+                    "totp.lock"
+                        | "vault-key.vault"
+                        | "vault-key.vault.bak"
+                        | "vault-key.vault.meta"
+                        | "totp.vault"
+                        | "totp.vault.bak"
+                        | "totp.vault.meta"
+                ),
+                "unexpected vault root entry: {name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn running_as_root(path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).expect("metadata").uid() == 0
+    }
+
+    #[cfg(unix)]
+    fn set_dir_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    #[test]
+    fn injected_post_rename_sync_failure_keeps_marker_and_current_coherent() {
+        let dir = TestDir::new("sync-marker");
+        let store = VaultStore::open(&dir.path).expect("open");
+        let vault = PassphraseVault::create(&test_passphrase()).expect("vault");
+        let envelope1 = vault
+            .seal_data(KeyNamespace::Totp, 1, b"one")
+            .expect("seal1");
+        let envelope2 = vault
+            .seal_data(KeyNamespace::Totp, 2, b"two")
+            .expect("seal2");
+        let mut sync = VaultStore::sync_dir;
+        store
+            .store_data_atomic_with(&envelope1, &mut sync)
+            .expect("store gen1");
+
+        // Backup and current writes sync successfully; the marker write and
+        // every rollback/retry sync afterwards fail.
+        let calls = Cell::new(0usize);
+        let mut fail_marker_sync = |path: &Path| {
+            let call = calls.get() + 1;
+            calls.set(call);
+            if call >= 3 {
+                Err(VaultError::Io(std::io::Error::other(
+                    "injected sync_dir failure",
+                )))
+            } else {
+                VaultStore::sync_dir(path)
+            }
+        };
+        let error = store
+            .store_data_atomic_with(&envelope2, &mut fail_marker_sync)
+            .expect_err("marker sync failure must fail the commit");
+        assert!(matches!(error, VaultError::Io(_)));
+
+        let loaded = store
+            .load_data(KeyNamespace::Totp)
+            .expect("load")
+            .expect("previous generation remains");
+        assert_eq!(loaded.envelope, envelope1);
+        assert_eq!(loaded.marker.generation, 1);
+        assert_eq!(
+            fs::read(store.current_path("totp")).expect("current"),
+            envelope1.to_bytes().expect("bytes")
+        );
+        assert_eq!(
+            serde_json::from_slice::<StoreMarker>(
+                &fs::read(store.marker_path("totp")).expect("marker")
+            )
+            .expect("marker json")
+            .generation,
+            1
+        );
+        assert_no_temp_files(&dir.path);
+        assert_clean_vault_root(&dir.path);
+
+        let mut sync = VaultStore::sync_dir;
+        store
+            .store_data_atomic_with(&envelope2, &mut sync)
+            .expect("retry gen2");
+        loaded_check(&store, &envelope2, 2);
+        assert_no_temp_files(&dir.path);
+        assert_clean_vault_root(&dir.path);
+    }
+
+    #[test]
+    fn injected_post_rename_sync_failure_removes_first_generation_artifacts() {
+        let dir = TestDir::new("sync-first");
+        let store = VaultStore::open(&dir.path).expect("open");
+        let vault = PassphraseVault::create(&test_passphrase()).expect("vault");
+        let envelope1 = vault
+            .seal_data(KeyNamespace::Totp, 1, b"one")
+            .expect("seal1");
+
+        // Current write syncs; marker write and every rollback sync fail.
+        let calls = Cell::new(0usize);
+        let mut fail_marker_sync = |path: &Path| {
+            let call = calls.get() + 1;
+            calls.set(call);
+            if call >= 2 {
+                Err(VaultError::Io(std::io::Error::other(
+                    "injected sync_dir failure",
+                )))
+            } else {
+                VaultStore::sync_dir(path)
+            }
+        };
+        let error = store
+            .store_data_atomic_with(&envelope1, &mut fail_marker_sync)
+            .expect_err("marker sync failure must fail the commit");
+        assert!(matches!(error, VaultError::Io(_)));
+        assert!(
+            store
+                .load_data(KeyNamespace::Totp)
+                .expect("load empty")
+                .is_none()
+        );
+        assert!(!store.current_path("totp").exists());
+        assert!(!store.marker_path("totp").exists());
+        assert_no_temp_files(&dir.path);
+        assert_clean_vault_root(&dir.path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn injected_current_sync_and_rollback_failure_rolls_forward_marker() {
+        let dir = TestDir::new("sync-current-rollback");
+        let store = VaultStore::open(&dir.path).expect("open");
+        if running_as_root(&dir.path) {
+            return;
+        }
+        let vault = PassphraseVault::create(&test_passphrase()).expect("vault");
+        let envelope1 = vault
+            .seal_data(KeyNamespace::Totp, 1, b"one")
+            .expect("seal1");
+        let envelope2 = vault
+            .seal_data(KeyNamespace::Totp, 2, b"two")
+            .expect("seal2");
+        let mut sync = VaultStore::sync_dir;
+        store
+            .store_data_atomic_with(&envelope1, &mut sync)
+            .expect("store gen1");
+
+        // Backup write syncs; the current write's sync fails and the parent
+        // directory is read-only for its rollback rename, leaving the new
+        // current artifact live with a preserved `.tmp-bak`. The rollback-error
+        // sync restores permissions so the marker write can commit forward.
+        let calls = Cell::new(0usize);
+        let mut fail_current_sync = |path: &Path| {
+            let call = calls.get() + 1;
+            calls.set(call);
+            match call {
+                2 => {
+                    set_dir_mode(path, 0o500);
+                    Err(VaultError::Io(std::io::Error::other(
+                        "injected current sync failure",
+                    )))
+                }
+                3 => Err(VaultError::Io(std::io::Error::other(
+                    "injected current sync retry failure",
+                ))),
+                4 => {
+                    set_dir_mode(path, 0o700);
+                    VaultStore::sync_dir(path)
+                }
+                _ => VaultStore::sync_dir(path),
+            }
+        };
+        let marker = store
+            .store_data_atomic_with(&envelope2, &mut fail_current_sync)
+            .expect("current rollback failure must roll forward coherently");
+        assert_eq!(marker.generation, 2);
+        loaded_check(&store, &envelope2, 2);
+        assert_eq!(
+            fs::read(store.backup_path("totp")).expect("artifact backup"),
+            envelope1.to_bytes().expect("bytes")
+        );
+        assert_no_temp_files(&dir.path);
+        assert_clean_vault_root(&dir.path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn injected_marker_sync_and_rollback_failure_keeps_committed_generation() {
+        let dir = TestDir::new("sync-marker-rollback");
+        let store = VaultStore::open(&dir.path).expect("open");
+        if running_as_root(&dir.path) {
+            return;
+        }
+        let vault = PassphraseVault::create(&test_passphrase()).expect("vault");
+        let envelope1 = vault
+            .seal_data(KeyNamespace::Totp, 1, b"one")
+            .expect("seal1");
+        let envelope2 = vault
+            .seal_data(KeyNamespace::Totp, 2, b"two")
+            .expect("seal2");
+        let mut sync = VaultStore::sync_dir;
+        store
+            .store_data_atomic_with(&envelope1, &mut sync)
+            .expect("store gen1");
+
+        // Backup and current writes sync; the marker write's sync fails and
+        // the parent directory is read-only for its rollback rename, leaving
+        // the new marker live next to the new current artifact.
+        let calls = Cell::new(0usize);
+        let mut fail_marker_sync = |path: &Path| {
+            let call = calls.get() + 1;
+            calls.set(call);
+            match call {
+                3 => {
+                    set_dir_mode(path, 0o500);
+                    Err(VaultError::Io(std::io::Error::other(
+                        "injected marker sync failure",
+                    )))
+                }
+                4 => Err(VaultError::Io(std::io::Error::other(
+                    "injected marker sync retry failure",
+                ))),
+                5 => {
+                    set_dir_mode(path, 0o700);
+                    VaultStore::sync_dir(path)
+                }
+                _ => VaultStore::sync_dir(path),
+            }
+        };
+        let marker = store
+            .store_data_atomic_with(&envelope2, &mut fail_marker_sync)
+            .expect("marker rollback failure must keep committed generation");
+        assert_eq!(marker.generation, 2);
+        loaded_check(&store, &envelope2, 2);
+        assert_eq!(
+            fs::read(store.backup_path("totp")).expect("artifact backup"),
+            envelope1.to_bytes().expect("bytes")
+        );
+        assert_no_temp_files(&dir.path);
+        assert_clean_vault_root(&dir.path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn injected_wrapped_key_sync_and_rollback_failure_discards_old_envelope() {
+        let dir = TestDir::new("sync-wrapped-rollback");
+        let store = VaultStore::open(&dir.path).expect("open");
+        if running_as_root(&dir.path) {
+            return;
+        }
+        let vault = PassphraseVault::create(&test_passphrase()).expect("vault");
+        let wrapped1 = vault.wrapped().clone();
+        let wrapped2 = vault.rewrap(&other_passphrase(), 2).expect("rewrap2");
+        store
+            .store_wrapped_key_atomic(&wrapped1)
+            .expect("store key1");
+
+        // No retained artifact backup exists for wrapped keys. The current
+        // write's sync and rollback fail, leaving both the new wrapped key and
+        // a hidden `.tmp-bak` with the old wrapped key; rolling forward the
+        // marker must remove that hidden old passphrase-wrapped envelope.
+        let calls = Cell::new(0usize);
+        let mut fail_current_sync = |path: &Path| {
+            let call = calls.get() + 1;
+            calls.set(call);
+            match call {
+                1 => {
+                    set_dir_mode(path, 0o500);
+                    Err(VaultError::Io(std::io::Error::other(
+                        "injected wrapped-key sync failure",
+                    )))
+                }
+                2 => Err(VaultError::Io(std::io::Error::other(
+                    "injected wrapped-key sync retry failure",
+                ))),
+                3 => {
+                    set_dir_mode(path, 0o700);
+                    VaultStore::sync_dir(path)
+                }
+                _ => VaultStore::sync_dir(path),
+            }
+        };
+        let marker = store
+            .commit_atomic_with(
+                KEY_ARTIFACT,
+                &wrapped2.to_bytes().expect("wrapped2 bytes"),
+                2,
+                false,
+                |marker, current, backup| {
+                    VaultStore::validate_wrapped_key_artifact(marker, current, backup).map(|_| ())
+                },
+                &mut fail_current_sync,
+            )
+            .expect("wrapped-key rollback failure must roll forward coherently");
+        assert_eq!(marker.generation, 2);
+        let loaded = store
+            .load_wrapped_key()
+            .expect("load wrapped")
+            .expect("present");
+        assert_eq!(loaded.wrapped, wrapped2);
+        assert_eq!(loaded.marker.generation, 2);
+        assert!(matches!(
+            PassphraseVault::unlock(&test_passphrase(), &loaded.wrapped),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        PassphraseVault::unlock(&other_passphrase(), &loaded.wrapped)
+            .expect("new passphrase unlocks current wrapped key");
+
+        let old_bytes = wrapped1.to_bytes().expect("wrapped1 bytes");
+        let mut parsed_wrapped = false;
+        for entry in fs::read_dir(&dir.path).expect("read root") {
+            let entry = entry.expect("entry");
+            let bytes = fs::read(entry.path()).expect("read entry");
+            assert_ne!(bytes, old_bytes, "old wrapped key file leaked");
+            if let Ok(wrapped) = serde_json::from_slice::<WrappedVaultKey>(&bytes) {
+                parsed_wrapped = true;
+                assert!(
+                    PassphraseVault::unlock(&test_passphrase(), &wrapped).is_err(),
+                    "old passphrase still unlocks a vault file"
+                );
+            }
+        }
+        assert!(parsed_wrapped, "current wrapped key must be present");
+        assert_no_temp_files(&dir.path);
+        assert_clean_vault_root(&dir.path);
+    }
+
+    fn loaded_check(store: &VaultStore, expected: &DataEnvelope, generation: u64) {
+        let loaded = store
+            .load_data(KeyNamespace::Totp)
+            .expect("load")
+            .expect("present");
+        assert_eq!(loaded.envelope, *expected);
+        assert_eq!(loaded.marker.generation, generation);
     }
 }

@@ -2147,8 +2147,10 @@ async fn refresh_devices(
     let devices = inner.backend.list_devices().await?;
     let now = proto::now_ms();
     let _operation = inner.approval_gate.lock().await?;
-    let changed;
+    let approvals_changed;
+    let audit_changed;
     let approvals;
+    let audit;
     let trust_update;
     let epoch;
     {
@@ -2159,9 +2161,11 @@ async fn refresh_devices(
                 "device trust state changed during refresh; retry".into(),
             ));
         }
-        changed = auth.reconcile_approvals(&devices);
-        auth.sync_devices(&devices, now)?;
+        let outcome = auth.sync_devices_with_outcome(&devices, now)?;
+        approvals_changed = outcome.approvals_changed;
+        audit_changed = outcome.audit_changed;
         approvals = auth.approvals.clone();
+        audit = auth.audit_log.clone();
         trust_update = if auth.take_device_trust_dirty() {
             Some(auth.device_trust_snapshot())
         } else {
@@ -2169,8 +2173,11 @@ async fn refresh_devices(
         };
         epoch = auth.trust_epoch;
     }
-    if changed {
+    if approvals_changed {
         save_approvals(inner, ctx, &approvals)?;
+    }
+    if audit_changed {
+        save_audit(inner, ctx, &audit)?;
     }
     if let Some(trust) = &trust_update {
         save_device_trust(inner, ctx, trust)?;
@@ -3111,11 +3118,10 @@ fn validate_local_approver(
     Ok((own_device, own_fp))
 }
 
-async fn verify_requester_fresh(
-    inner: &Arc<EngineInner>,
+fn verify_requester_fresh(
+    devices: &[super::backend::DirectoryDevice],
     pending: &PendingApproval,
 ) -> Result<(), EngineError> {
-    let devices = inner.backend.list_devices().await?;
     let requester = devices
         .iter()
         .find(|device| device.device_id == pending.requester_device)
@@ -3148,6 +3154,7 @@ async fn approve(
     }
     let now = proto::now_ms();
     let backend_fp = backend_own_key_fp(inner);
+    let (devices, _, _) = refresh_devices(inner, ctx).await?;
     let pending_snapshot = {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.sweep_pending(now);
@@ -3156,7 +3163,7 @@ async fn approve(
             .cloned()
             .ok_or_else(|| EngineError::NotFound("unknown approval request".into()))?
     };
-    verify_requester_fresh(inner, &pending_snapshot).await?;
+    verify_requester_fresh(&devices, &pending_snapshot)?;
     let (own_device, own_fp, local) = {
         let auth = inner.auth.lock().expect("auth mutex poisoned");
         let (device, fp) =

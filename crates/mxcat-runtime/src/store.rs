@@ -536,21 +536,33 @@ fn map_open_error(err: Errno) -> StoreError {
     }
 }
 
-fn open_private_read(path: &Path) -> Result<Option<File>, StoreError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => validate_private_file(&meta)?,
+/// Open an existing private regular file for reading without following
+/// symlinks or blocking if the path is replaced by a FIFO before open.
+pub fn open_private_read(path: &Path) -> Result<Option<File>, StoreError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
-    }
-    let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+    };
+    validate_private_file(&meta)?;
+    let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
     let fd = match open(path, flags, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::ENOENT) => return Ok(None),
         Err(err) => return Err(map_open_error(err)),
     };
     let file = File::from(fd);
-    let meta = file.metadata()?;
-    validate_private_file(&meta)?;
+    let opened_meta = file.metadata()?;
+    validate_private_file(&opened_meta)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != opened_meta.dev() || meta.ino() != opened_meta.ino() {
+            return Err(StoreError::Io(
+                "private file changed while it was being opened".into(),
+            ));
+        }
+    }
     Ok(Some(file))
 }
 

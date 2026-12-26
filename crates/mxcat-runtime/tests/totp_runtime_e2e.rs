@@ -14,7 +14,7 @@ use engine_common::*;
 use mxcat_runtime::{
     ConnectRequest, DaemonConfig, DaemonError, DaemonExitReport, IpcClient, IpcEvent, IpcRequest,
     IpcResult, ListenRequest, ListenerModeWire, ProfilePaths, ProfileStateStore, RuntimeEngine,
-    SecretKeyProvider, SecretText, StateStore, SuspendAwareClock, TotpService,
+    SecretKeyProvider, SecretText, StateStore, SuspendAwareClock, TotpRuntimeError, TotpService,
     UnlockablePassphraseKeyProvider,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1876,4 +1876,103 @@ async fn totp_rotation_notifies_after_client_disconnect_while_audit_queued() {
         IpcResult::TotpVerified { .. }
     ));
     pair.finish().await;
+}
+
+#[test]
+fn fresh_passphrase_unlock_persists_initialized_empty_marker() {
+    let env = EngineEnv::new("fresh-passphrase-marker");
+    let paths = env.paths("fresh");
+    paths.prepare_state().expect("prepare state");
+    let service = TotpService::new(paths.clone());
+    service.unlock(PASSPHRASE).expect("fresh unlock");
+    let anchor_root = paths.config_path.parent().expect("config root");
+    let marker_path = anchor_root
+        .join("totp-anchors")
+        .join(format!("{}.bindings", paths.profile));
+    let marker: serde_json::Value =
+        serde_json::from_slice(&fs::read(&marker_path).expect("empty binding marker"))
+            .expect("marker json");
+    assert_eq!(
+        marker["services"].as_array().expect("services array").len(),
+        0,
+        "fresh vault must persist an empty initialized marker"
+    );
+    service.lock();
+    let listing = service.list(&mxcat_runtime::ServicePolicyState::empty(), 0);
+    assert_eq!(listing.vault_state, "locked");
+    assert_eq!(listing.backend, "passphrase");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_rotate_begin_commit_discards_orphan_pending_entry() {
+    use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let env = EngineEnv::new("rotate-begin-commit-failure");
+    let paths = env.paths("default");
+    paths.prepare_state().expect("prepare state");
+    let service = TotpService::new(paths.clone());
+    service.unlock(PASSPHRASE).expect("fresh unlock");
+    let started = service
+        .init_begin("work", None, None, 1, 0)
+        .expect("init begin");
+    let qr = service
+        .enrollment_qr(&started.enrollment_id, &started.nonce, 1, 0)
+        .expect("enrollment qr");
+    let seed = secret_from_uri(&decode_terminal_qr(qr.expose()));
+    service
+        .init_confirm(
+            &started.enrollment_id,
+            &started.nonce,
+            1,
+            &SecretText::new(code_for(seed, BASE_UNIX)),
+            BASE_UNIX,
+            0,
+        )
+        .expect("init confirm");
+
+    let root = paths.profile_state_dir.join("totp");
+    let original_mode = fs::metadata(&root)
+        .expect("root metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).expect("restrict vault root");
+    let good = SecretText::new(PASSPHRASE);
+    let current = SecretText::new(code_for(seed, BASE_UNIX + 30));
+    let result = service.rotate_begin(
+        "work",
+        None,
+        None,
+        Some(&current),
+        false,
+        false,
+        Some(&good),
+        2,
+        BASE_UNIX + 30,
+        BASE_UNIX + 30,
+        0,
+    );
+    fs::set_permissions(&root, fs::Permissions::from_mode(original_mode)).expect("restore mode");
+    assert_eq!(result.unwrap_err(), TotpRuntimeError::Storage);
+    assert_eq!(
+        service.pending_count(),
+        0,
+        "failed rotate_begin commit must not leave an orphan pending seed"
+    );
+    let listing = service.list(&mxcat_runtime::ServicePolicyState::empty(), 0);
+    assert_eq!(listing.vault_state, "unlocked");
+    assert_eq!(listing.profiles.len(), 1);
+    assert_eq!(listing.profiles[0].generation, 1);
+    service
+        .verify_local(
+            "work",
+            &SecretText::new(code_for(seed, BASE_UNIX + 60)),
+            BASE_UNIX + 60,
+            BASE_UNIX + 60,
+            0,
+        )
+        .expect("old generation remains usable");
 }

@@ -6404,27 +6404,32 @@ impl Actor {
             }
             return;
         }
-        enum DecisionPersist {
-            Approval {
-                approved: PendingApproval,
-                approvals: ApprovalState,
-                audit: AuditLog,
-            },
-            Denial {
-                pending: PendingApproval,
-                audit: AuditLog,
-            },
+        enum DecisionSend {
+            Approval(PendingApproval),
+            Denial(PendingApproval),
             None,
         }
         let mut trust_update = None;
-        let decision = {
+        let mut approvals_snapshot: Option<ApprovalState> = None;
+        let mut audit_snapshot: Option<AuditLog> = None;
+        let mut decision = DecisionSend::None;
+        {
             let mut auth = self.auth.lock().expect("auth mutex poisoned");
-            if let Err(error) = auth.sync_devices(&devices, now) {
-                tracing::debug!(%error, "failed to sync device snapshot for enrollment decision");
-                return;
-            }
+            let sync_outcome = match auth.sync_devices_with_outcome(&devices, now) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::debug!(%error, "failed to sync device snapshot for enrollment decision");
+                    return;
+                }
+            };
             if auth.take_device_trust_dirty() {
                 trust_update = Some(auth.device_trust_snapshot());
+            }
+            if sync_outcome.approvals_changed {
+                approvals_snapshot = Some(auth.approvals.clone());
+            }
+            if sync_outcome.audit_changed {
+                audit_snapshot = Some(auth.audit_log.clone());
             }
             let requester_ok = auth
                 .devices
@@ -6439,152 +6444,100 @@ impl Actor {
                                 key.full_fingerprint() == pending.requester_key_fingerprint
                             })
                 });
-            if !requester_ok {
+            if !auth.pending_requests.contains_key(&request_id) {
+                // Sync reconciliation already cancelled and audited this request.
+            } else if !requester_ok {
                 auth.pending_requests.remove(&request_id);
                 auth.mark_closed(&request_id, "cancelled");
-                let audit = auth.record_audit(pending.audit_record(
+                audit_snapshot = Some(auth.record_audit(pending.audit_record(
                     now,
                     &pending.approver_device,
                     AuditDecision::Cancelled,
-                ));
-                drop(auth);
-                let trust_result = if let Some(trust) = &trust_update {
-                    approval::persist_device_trust(
-                        &self.approval_gate,
-                        self.store_handle().as_deref(),
-                        trust,
+                )));
+            } else {
+                let approver_pinned = auth
+                    .approver_key_fingerprint(&pending.approver_device)
+                    .map(str::to_owned);
+                let approver_ok = approver_pinned.as_deref()
+                    == Some(pending.approver_key_fingerprint.as_str())
+                    && auth.is_active_approver_with_fingerprint(
+                        &pending.approver_device,
+                        &pending.approver_key_fingerprint,
                     )
-                } else {
-                    Ok(())
-                };
-                let audit_result = approval::persist_audit(
-                    &self.approval_gate,
-                    self.store_handle().as_deref(),
-                    &audit,
-                );
-                drop(operation);
-                if let Err(error) = trust_result.and(audit_result) {
-                    self.stop_admissions_for_approval_failure(&error);
-                }
-                return;
-            }
-            let approver_pinned = auth
-                .approver_key_fingerprint(&pending.approver_device)
-                .map(str::to_owned);
-            let approver_ok = approver_pinned.as_deref()
-                == Some(pending.approver_key_fingerprint.as_str())
-                && auth.is_active_approver_with_fingerprint(
-                    &pending.approver_device,
-                    &pending.approver_key_fingerprint,
-                )
-                && auth
-                    .devices
-                    .get(&pending.approver_device)
-                    .is_some_and(|device| {
-                        device.verified
-                            && device
-                                .key
-                                .as_deref()
-                                .and_then(|key| mxcat_matrix::identity::DeviceKey::parse(key).ok())
-                                .is_some_and(|key| {
-                                    key.full_fingerprint() == pending.approver_key_fingerprint
-                                })
-                    });
-            if !approver_ok {
-                auth.pending_requests.remove(&request_id);
-                auth.mark_closed(&request_id, "cancelled");
-                let audit = auth.record_audit(pending.audit_record(
-                    now,
-                    &pending.approver_device,
-                    AuditDecision::Cancelled,
-                ));
-                drop(auth);
-                let trust_result = if let Some(trust) = &trust_update {
-                    approval::persist_device_trust(
-                        &self.approval_gate,
-                        self.store_handle().as_deref(),
-                        trust,
-                    )
-                } else {
-                    Ok(())
-                };
-                let audit_result = approval::persist_audit(
-                    &self.approval_gate,
-                    self.store_handle().as_deref(),
-                    &audit,
-                );
-                drop(operation);
-                if let Err(error) = trust_result.and(audit_result) {
-                    self.stop_admissions_for_approval_failure(&error);
-                }
-                return;
-            }
-            match message.kind {
-                EnrollmentKind::EnrollmentApproval => {
-                    let Ok((approved, _)) = auth.approve_pending(&request_id, now) else {
-                        return;
-                    };
-                    let approvals = auth.approvals.clone();
-                    let audit = auth.record_audit(approved.audit_record(
-                        now,
-                        &approved.approver_device,
-                        AuditDecision::Approved,
-                    ));
-                    DecisionPersist::Approval {
-                        approved,
-                        approvals,
-                        audit,
-                    }
-                }
-                EnrollmentKind::EnrollmentDenial => {
+                    && auth
+                        .devices
+                        .get(&pending.approver_device)
+                        .is_some_and(|device| {
+                            device.verified
+                                && device
+                                    .key
+                                    .as_deref()
+                                    .and_then(|key| {
+                                        mxcat_matrix::identity::DeviceKey::parse(key).ok()
+                                    })
+                                    .is_some_and(|key| {
+                                        key.full_fingerprint() == pending.approver_key_fingerprint
+                                    })
+                        });
+                if !approver_ok {
                     auth.pending_requests.remove(&request_id);
-                    auth.mark_closed(&request_id, "denied");
-                    let audit = auth.record_audit(pending.audit_record(
+                    auth.mark_closed(&request_id, "cancelled");
+                    audit_snapshot = Some(auth.record_audit(pending.audit_record(
                         now,
                         &pending.approver_device,
-                        AuditDecision::Denied,
-                    ));
-                    DecisionPersist::Denial { pending, audit }
+                        AuditDecision::Cancelled,
+                    )));
+                } else {
+                    match message.kind {
+                        EnrollmentKind::EnrollmentApproval => {
+                            match auth.approve_pending(&request_id, now) {
+                                Ok((approved, _)) => {
+                                    approvals_snapshot = Some(auth.approvals.clone());
+                                    audit_snapshot =
+                                        Some(auth.record_audit(approved.audit_record(
+                                            now,
+                                            &approved.approver_device,
+                                            AuditDecision::Approved,
+                                        )));
+                                    decision = DecisionSend::Approval(approved);
+                                }
+                                Err(error) => {
+                                    tracing::debug!(
+                                        %error,
+                                        "failed to approve pending enrollment request"
+                                    );
+                                }
+                            }
+                        }
+                        EnrollmentKind::EnrollmentDenial => {
+                            auth.pending_requests.remove(&request_id);
+                            auth.mark_closed(&request_id, "denied");
+                            audit_snapshot = Some(auth.record_audit(pending.audit_record(
+                                now,
+                                &pending.approver_device,
+                                AuditDecision::Denied,
+                            )));
+                            decision = DecisionSend::Denial(pending);
+                        }
+                        _ => {}
+                    }
                 }
-                _ => DecisionPersist::None,
             }
-        };
-        if let Some(trust) = &trust_update
-            && let Err(error) = approval::persist_device_trust(
-                &self.approval_gate,
-                self.store_handle().as_deref(),
-                trust,
+        }
+        let persist_result = self
+            .persist_enrollment_state(
+                trust_update.as_ref(),
+                approvals_snapshot.as_ref(),
+                audit_snapshot.as_ref(),
             )
-        {
-            drop(operation);
+            .await;
+        drop(operation);
+        if let Err(error) = persist_result {
             self.stop_admissions_for_approval_failure(&error);
             return;
         }
         match decision {
-            DecisionPersist::Approval {
-                approved,
-                approvals,
-                audit,
-            } => {
-                let store = self.store_handle();
-                let persist_result = async {
-                    approval::persist_approvals(&self.approval_gate, store.as_deref(), &approvals)?;
-                    approval::persist_audit(&self.approval_gate, store.as_deref(), &audit)?;
-                    approval::sync_approvals(
-                        &self.approval_gate,
-                        &self.backend,
-                        store.as_deref(),
-                        &approvals,
-                    )
-                    .await?;
-                    Ok::<(), EngineError>(())
-                }
-                .await;
-                drop(operation);
-                if let Err(error) = persist_result {
-                    self.stop_admissions_for_approval_failure(&error);
-                    return;
-                }
+            DecisionSend::Approval(approved) => {
                 if let Ok(confirmation) = proto::enrollment_confirmed(
                     &approved.requester_device,
                     &approved.request_id,
@@ -6596,17 +6549,7 @@ impl Actor {
                     self.spawn_send_enrollment(&approved.requester_device, confirmation);
                 }
             }
-            DecisionPersist::Denial { pending, audit } => {
-                let persist_result = approval::persist_audit(
-                    &self.approval_gate,
-                    self.store_handle().as_deref(),
-                    &audit,
-                );
-                drop(operation);
-                if let Err(error) = persist_result {
-                    self.stop_admissions_for_approval_failure(&error);
-                    return;
-                }
+            DecisionSend::Denial(pending) => {
                 if let Ok(denial) = proto::enrollment_decision(
                     EnrollmentKind::EnrollmentDenial,
                     &pending.requester_device,
@@ -6621,8 +6564,36 @@ impl Actor {
                     self.spawn_send_enrollment(&pending.requester_device, denial);
                 }
             }
-            DecisionPersist::None => {}
+            DecisionSend::None => {}
         }
+    }
+
+    async fn persist_enrollment_state(
+        &self,
+        trust: Option<&crate::store::DeviceTrustState>,
+        approvals: Option<&ApprovalState>,
+        audit: Option<&AuditLog>,
+    ) -> Result<(), EngineError> {
+        let store = self.store_handle();
+        if let Some(trust) = trust {
+            approval::persist_device_trust(&self.approval_gate, store.as_deref(), trust)?;
+        }
+        if let Some(approvals) = approvals {
+            approval::persist_approvals(&self.approval_gate, store.as_deref(), approvals)?;
+        }
+        if let Some(audit) = audit {
+            approval::persist_audit(&self.approval_gate, store.as_deref(), audit)?;
+        }
+        if let Some(approvals) = approvals {
+            approval::sync_approvals(
+                &self.approval_gate,
+                &self.backend,
+                store.as_deref(),
+                approvals,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     fn spawn_enrollment_decision_fetch(&self, inbound: InboundEnrollment, attempts: u8) {

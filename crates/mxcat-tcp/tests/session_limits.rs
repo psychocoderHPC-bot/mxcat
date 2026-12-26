@@ -692,6 +692,71 @@ async fn recv_frame(channel: &mut mxcat_tcp::StreamChannel) -> Frame {
 }
 
 #[tokio::test]
+async fn minimum_valid_config_forwards_stream_without_budget_stall() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let window = 16u32;
+    let max_data_payload = 8usize;
+    let payload = b"twelve bytes".to_vec();
+    assert!(payload.len() > max_data_payload);
+    assert!(payload.len() <= window as usize);
+    let expected = payload.clone();
+    let target_task = tokio::spawn(async move {
+        let (mut stream, _) = target_listener.accept().await.expect("target accept");
+        let mut request = vec![0u8; expected.len()];
+        stream.read_exact(&mut request).await.expect("target read");
+        assert_eq!(request, expected);
+        stream.write_all(&request).await.expect("target write");
+        stream.shutdown().await.expect("target shutdown");
+    });
+
+    let config = SessionConfig {
+        stream: StreamConfig {
+            initial_receive_window: window,
+            max_data_payload,
+            stream_queue_limit: (window as usize).max(max_data_payload),
+            session_queue_limit: window as usize + max_data_payload,
+            daemon_queue_limit: window as usize + max_data_payload,
+            control_reserve: 0,
+            ..StreamConfig::default()
+        },
+        ..fast_config()
+    };
+    config.validate().expect("minimum valid config");
+    let Stack {
+        connector,
+        listener,
+        ..
+    } = start_stack(target_addr, config).await;
+    let mut app = connect_local(connector.local_addr()).await;
+    app.set_nodelay(true).ok();
+    app.write_all(&payload).await.expect("app write");
+    app.shutdown().await.expect("app half-close");
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), app.read_to_end(&mut response))
+        .await
+        .expect("app read timeout")
+        .expect("app read response");
+    assert_eq!(response, payload);
+    tokio::time::timeout(Duration::from_secs(2), target_task)
+        .await
+        .expect("target task timeout")
+        .expect("target task panicked");
+    tokio::time::timeout(Duration::from_secs(3), connector.wait_idle())
+        .await
+        .expect("connector idle timeout");
+    tokio::time::timeout(Duration::from_secs(3), listener.wait_idle())
+        .await
+        .expect("listener idle timeout");
+    assert_eq!(connector.session_reserved_bytes(), 0);
+    assert_eq!(listener.session_reserved_bytes(), 0);
+    assert_eq!(connector.daemon_reserved_bytes(), 0);
+    assert_eq!(listener.daemon_reserved_bytes(), 0);
+    connector.shutdown().await;
+    listener.shutdown().await;
+}
+
+#[tokio::test]
 async fn shared_daemon_budget_limits_streams_across_sessions_and_releases() {
     let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
     let target_addr = target_listener.local_addr().expect("target address");

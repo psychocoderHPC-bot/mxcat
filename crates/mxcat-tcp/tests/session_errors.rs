@@ -539,9 +539,10 @@ async fn listener_queue_budget_refuses_third_stream_with_code_3() {
     let (listener_auth, _, _) = authorized_session(46, 1);
     let pin = pin_literal_target(target_addr, generation, Duration::from_secs(5));
     let mut config = fast_config();
+    let headroom = StreamConfig::default().max_data_payload;
     config.stream = StreamConfig {
         control_reserve: 1024,
-        session_queue_limit: 2 * INITIAL_RECEIVE_WINDOW as usize + 1024,
+        session_queue_limit: 2 * INITIAL_RECEIVE_WINDOW as usize + headroom + 1024,
         ..StreamConfig::default()
     };
     let listener = ListenerSession::new(
@@ -617,8 +618,9 @@ async fn listener_queue_budget_refuses_third_stream_with_code_3() {
 }
 
 #[test]
-fn session_config_rejects_queue_limits_with_data_capacity_below_initial_window() {
+fn session_config_rejects_queue_limits_without_outbound_headroom() {
     let window = INITIAL_RECEIVE_WINDOW as usize;
+    let headroom = StreamConfig::default().max_data_payload;
     let base = SessionConfig {
         stream: StreamConfig {
             control_reserve: 0,
@@ -628,40 +630,70 @@ fn session_config_rejects_queue_limits_with_data_capacity_below_initial_window()
     };
 
     let mut short_session = base.clone();
-    short_session.stream.session_queue_limit = window - 1;
+    short_session.stream.session_queue_limit = window + headroom - 1;
     assert!(matches!(
         short_session.validate(),
         Err(SessionError::InvalidConfig(_))
     ));
     let mut boundary_session = base.clone();
-    boundary_session.stream.session_queue_limit = window;
+    boundary_session.stream.session_queue_limit = window + headroom;
     boundary_session.validate().expect("session boundary valid");
 
     let mut short_daemon = base.clone();
-    short_daemon.stream.daemon_queue_limit = window - 1;
+    short_daemon.stream.daemon_queue_limit = window + headroom - 1;
     assert!(matches!(
         short_daemon.validate(),
         Err(SessionError::InvalidConfig(_))
     ));
     let mut boundary_daemon = base.clone();
-    boundary_daemon.stream.daemon_queue_limit = window;
+    boundary_daemon.stream.daemon_queue_limit = window + headroom;
     boundary_daemon.validate().expect("daemon boundary valid");
 
-    let mut reserved = base;
+    let mut reserved = base.clone();
     reserved.stream.control_reserve = 1;
-    reserved.stream.session_queue_limit = window;
-    reserved.stream.daemon_queue_limit = window;
+    reserved.stream.session_queue_limit = window + headroom;
+    reserved.stream.daemon_queue_limit = window + headroom;
     assert!(matches!(
         reserved.validate(),
         Err(SessionError::InvalidConfig(_))
     ));
 }
 
+#[test]
+fn session_config_rejects_data_capacity_exactly_at_initial_window() {
+    let window = INITIAL_RECEIVE_WINDOW as usize;
+    let base = SessionConfig {
+        stream: StreamConfig {
+            control_reserve: 0,
+            ..StreamConfig::default()
+        },
+        ..SessionConfig::default()
+    };
+    let headroom = base.stream.max_data_payload;
+
+    let mut session = base.clone();
+    session.stream.session_queue_limit = window;
+    session.stream.daemon_queue_limit = window + headroom;
+    assert!(
+        matches!(session.validate(), Err(SessionError::InvalidConfig(_))),
+        "session data capacity equal to initial window must be rejected"
+    );
+
+    let mut daemon = base;
+    daemon.stream.session_queue_limit = window + headroom;
+    daemon.stream.daemon_queue_limit = window;
+    assert!(
+        matches!(daemon.validate(), Err(SessionError::InvalidConfig(_))),
+        "daemon data capacity equal to initial window must be rejected"
+    );
+}
+
 #[tokio::test]
-async fn session_config_rejects_stream_queue_limit_below_initial_receive_window() {
+async fn session_config_rejects_stream_queue_limit_without_outbound_headroom() {
+    let window = INITIAL_RECEIVE_WINDOW as usize;
     let mut config = fast_config();
     config.stream = StreamConfig {
-        stream_queue_limit: INITIAL_RECEIVE_WINDOW as usize - 1,
+        stream_queue_limit: window - 1,
         ..StreamConfig::default()
     };
     assert!(matches!(
@@ -669,8 +701,25 @@ async fn session_config_rejects_stream_queue_limit_below_initial_receive_window(
         Err(SessionError::InvalidConfig(_))
     ));
 
+    let mut payload_over_stream = config.clone();
+    payload_over_stream.stream = StreamConfig {
+        initial_receive_window: 16,
+        max_data_payload: 32,
+        stream_queue_limit: 31,
+        control_reserve: 0,
+        ..StreamConfig::default()
+    };
+    assert!(matches!(
+        payload_over_stream.validate(),
+        Err(SessionError::InvalidConfig(_))
+    ));
+    payload_over_stream.stream.stream_queue_limit = 32;
+    payload_over_stream
+        .validate()
+        .expect("payload-sized stream queue is valid");
+
     let mut boundary = config.clone();
-    boundary.stream.stream_queue_limit = INITIAL_RECEIVE_WINDOW as usize;
+    boundary.stream.stream_queue_limit = window;
     boundary.validate().expect("boundary queue limit is valid");
 
     let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");

@@ -1758,6 +1758,32 @@ fn validate_startup_timeout(timeout: DurationMs) -> Result<(), CliError> {
 }
 
 fn validate_identity_dir(raw: &str) -> Result<String, CliError> {
+    validate_identity_dir_text(raw)?;
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        return Ok(raw.to_owned());
+    }
+    let cwd = std::env::current_dir().map_err(|error| {
+        CliError::new(
+            INVALID_ARGUMENT,
+            format!(
+                "cannot resolve relative `--identity-dir` against the current directory: {}",
+                error.kind()
+            ),
+        )
+    })?;
+    let absolute = cwd.join(path);
+    let Some(absolute) = absolute.to_str() else {
+        return Err(CliError::new(
+            INVALID_ARGUMENT,
+            "`--identity-dir` resolved path is not valid UTF-8",
+        ));
+    };
+    validate_identity_dir_text(absolute)?;
+    Ok(absolute.to_owned())
+}
+
+fn validate_identity_dir_text(raw: &str) -> Result<(), CliError> {
     if raw.is_empty()
         || raw.len() > MAX_IDENTITY_DIR_BYTES
         || raw.chars().any(|ch| ch == '\0' || ch.is_control())
@@ -1768,7 +1794,7 @@ fn validate_identity_dir(raw: &str) -> Result<String, CliError> {
             "`--identity-dir` must be a non-empty directory path of at most 4096 bytes without control characters or surrounding whitespace",
         ));
     }
-    Ok(raw.to_owned())
+    Ok(())
 }
 
 fn parse_signal_bind(raw: &str) -> Result<String, CliError> {

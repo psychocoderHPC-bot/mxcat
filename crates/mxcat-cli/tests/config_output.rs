@@ -60,6 +60,7 @@ impl TempDir {
             fs::create_dir_all(parent).expect("create config parent");
         }
         fs::write(&path, contents).expect("write config");
+        set_private_mode(&path, 0o600);
         path
     }
 
@@ -69,6 +70,7 @@ impl TempDir {
             fs::create_dir_all(parent).expect("create config parent");
         }
         fs::write(&path, contents).expect("write config");
+        set_private_mode(&path, 0o600);
         path
     }
 }
@@ -77,6 +79,11 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+fn set_private_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set config permissions");
 }
 
 fn parse(args: &[&str]) -> ParsedInvocation {
@@ -974,6 +981,47 @@ fn default_config_path_handles_empty_and_relative_xdg_bases() {
         assert_eq!(error.code(), ENV_INVALID, "key {key}");
         assert!(error.message().contains(key), "{key}: {error}");
     }
+}
+
+#[test]
+fn explicit_config_rejects_symlink_and_non_private_files() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new();
+    let target = temp.write_config("[ice]\nturn = \"matrix\"\n");
+    let link = temp.path().join("config-link.toml");
+    symlink(&target, &link).expect("symlink config");
+
+    let cli_link = parse(&["--config", path_str(&link), "status"]);
+    let error = resolve_err(&cli_link, &[]);
+    assert_eq!(error.code(), CONFIG_INVALID);
+    assert!(error.message().contains("symlink"), "{error}");
+
+    let error = resolve_err(&parse(&["status"]), &[(ENV_CONFIG, path_str(&link))]);
+    assert_eq!(error.code(), CONFIG_INVALID);
+    assert!(error.message().contains("symlink"), "{error}");
+
+    let wide = temp.write_named("wide.toml", "[ice]\nturn = \"matrix\"\n");
+    set_private_mode(&wide, 0o644);
+    let cli_wide = parse(&["--config", path_str(&wide), "status"]);
+    let error = resolve_err(&cli_wide, &[]);
+    assert_eq!(error.code(), CONFIG_INVALID);
+    assert!(error.message().contains("permissions"), "{error}");
+
+    let error = resolve_err(&parse(&["status"]), &[(ENV_CONFIG, path_str(&wide))]);
+    assert_eq!(error.code(), CONFIG_INVALID);
+    assert!(error.message().contains("permissions"), "{error}");
+
+    // Non-explicit default configuration keeps the legacy read behavior.
+    let home = TempDir::new();
+    let default_config = home.write_named(
+        ".config/mxcat/config.toml",
+        "[session]\nheartbeat_seconds = 14\ntimeout_seconds = 42\n",
+    );
+    set_private_mode(&default_config, 0o644);
+    let loaded = resolve(&parse(&["status"]), &[("HOME", path_str(home.path()))]);
+    assert!(loaded.settings.config_loaded);
+    assert_eq!(loaded.settings.heartbeat.as_millis(), 14_000);
 }
 
 #[test]
