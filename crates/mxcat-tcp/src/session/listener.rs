@@ -5,7 +5,7 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mxcat_core::{AuthorizedSession, Generation, StreamPermit};
 use mxcat_protocol::codec::{CloseCode, Frame, NegotiatedLimits};
@@ -356,7 +356,7 @@ async fn run_listener_stream(
             return Err(SessionError::Transport(TransportError::Closed));
         }
         Err(HandshakeError::Timeout) => {
-            send_open_err(&channel, CloseCode::Timeout, rt.config.open_deadline).await;
+            send_open_err_before(&channel, CloseCode::Timeout, deadline).await;
             let _ = channel.close().await;
             return Err(SessionError::HandshakeTimeout { id });
         }
@@ -365,7 +365,7 @@ async fn run_listener_stream(
             return Err(SessionError::Cancelled);
         }
         Err(HandshakeError::Expired) => {
-            send_open_err(&channel, CloseCode::Refused, rt.config.open_deadline).await;
+            send_open_err_before(&channel, CloseCode::Refused, deadline).await;
             let _ = channel.close().await;
             rt.stop.request(SessionStopReason::SessionLost);
             return Err(SessionError::Unauthorized);
@@ -376,7 +376,7 @@ async fn run_listener_stream(
         }
     };
     if first.validate(&rt.limits).is_err() {
-        send_open_err(&channel, CloseCode::Protocol, rt.config.open_deadline).await;
+        send_open_err_before(&channel, CloseCode::Protocol, deadline).await;
         let _ = channel.close().await;
         return Err(SessionError::InvalidChannel);
     }
@@ -384,18 +384,18 @@ async fn run_listener_stream(
     let receive_credit = match first {
         Frame::Open { receive_credit } => receive_credit,
         _ => {
-            send_open_err(&channel, CloseCode::Protocol, rt.config.open_deadline).await;
+            send_open_err_before(&channel, CloseCode::Protocol, deadline).await;
             let _ = channel.close().await;
             return Err(SessionError::InvalidChannel);
         }
     };
     if receive_credit == 0 {
-        send_open_err(&channel, CloseCode::Protocol, rt.config.open_deadline).await;
+        send_open_err_before(&channel, CloseCode::Protocol, deadline).await;
         let _ = channel.close().await;
         return Err(SessionError::InvalidChannel);
     }
     if receive_credit > INITIAL_RECEIVE_WINDOW {
-        send_open_err(&channel, CloseCode::Limit, rt.config.open_deadline).await;
+        send_open_err_before(&channel, CloseCode::Limit, deadline).await;
         let _ = channel.close().await;
         return Err(SessionError::Limit);
     }
@@ -410,7 +410,7 @@ async fn run_listener_stream(
         } else {
             CloseCode::Refused
         };
-        send_open_err(&channel, code, rt.config.open_deadline).await;
+        send_open_err_before(&channel, code, deadline).await;
         let _ = channel.close().await;
         if !live {
             rt.stop.request(SessionStopReason::SessionLost);
@@ -421,7 +421,7 @@ async fn run_listener_stream(
         rt.bind.apply_source_filter(rt.peer_ip),
         SourceDecision::Denied
     ) {
-        send_open_err(&channel, CloseCode::Refused, rt.config.open_deadline).await;
+        send_open_err_before(&channel, CloseCode::Refused, deadline).await;
         let _ = channel.close().await;
         return Err(SessionError::SourceDenied);
     }
@@ -438,12 +438,24 @@ async fn run_listener_stream(
     if let Some(expiry) = rt.expiry.as_deref() {
         context = context.with_expiry(expiry);
     }
+    let Some(dial_remaining) = remaining_handshake(deadline) else {
+        send_open_err_before(&channel, CloseCode::Timeout, deadline).await;
+        let _ = channel.close().await;
+        return Err(SessionError::HandshakeTimeout { id });
+    };
     rt.counters.inc_target_dials();
-    match dial_pinned_target(&context).await {
+    let dial_result = match tokio::time::timeout(dial_remaining, dial_pinned_target(&context)).await
+    {
+        Ok(result) => result,
+        Err(_) => Err(DialError::timeout(
+            "stream handshake deadline expired before target dial completed",
+        )),
+    };
+    match dial_result {
         Ok(stream) => {
             if !authorized_now(&rt.session, &rt.permit, rt.generation, rt.expiry.as_deref()) {
                 drop(stream);
-                send_open_err(&channel, CloseCode::Refused, rt.config.open_deadline).await;
+                send_open_err_before(&channel, CloseCode::Refused, deadline).await;
                 let _ = channel.close().await;
                 rt.stop.request(SessionStopReason::SessionLost);
                 return Err(SessionError::Unauthorized);
@@ -453,11 +465,10 @@ async fn run_listener_stream(
                 receive_credit: rt.config.stream.initial_receive_window,
             };
             ok_frame.validate(&rt.limits)?;
-            let reply_deadline = Instant::now() + rt.config.open_deadline;
             match send_handshake(
                 &channel,
                 ok_frame,
-                reply_deadline,
+                deadline,
                 &rt.cancel,
                 rt.expiry.as_deref(),
             )
@@ -530,15 +541,32 @@ async fn run_listener_stream(
                 return Err(SessionError::Cancelled);
             }
             if !authorized_now(&rt.session, &rt.permit, rt.generation, rt.expiry.as_deref()) {
-                send_open_err(&channel, CloseCode::Refused, rt.config.open_deadline).await;
+                send_open_err_before(&channel, CloseCode::Refused, deadline).await;
                 let _ = channel.close().await;
                 rt.stop.request(SessionStopReason::SessionLost);
                 return Err(SessionError::Unauthorized);
             }
             let code = close_code_for_dial(&error);
-            send_open_err(&channel, code, rt.config.open_deadline).await;
+            send_open_err_before(&channel, code, deadline).await;
             let _ = channel.close().await;
             Err(SessionError::Dial(error))
+        }
+    }
+}
+
+fn remaining_handshake(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+}
+
+async fn send_open_err_before(channel: &StreamChannel, code: CloseCode, deadline: Instant) {
+    match remaining_handshake(deadline) {
+        Some(remaining) => send_open_err(channel, code, remaining).await,
+        None => {
+            // The handshake deadline already elapsed: attempt one nonblocking
+            // error frame without holding the stream slot past the deadline.
+            let _ = channel.try_send(Frame::OpenErr(code));
         }
     }
 }

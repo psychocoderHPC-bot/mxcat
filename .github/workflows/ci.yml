@@ -48,11 +48,15 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
       - name: Check examples
         run: |
-          if [ -d examples ] && find examples -name '*.rs' -print -quit | grep -q .; then
+          examples="$(find . \( -name target -o -name .git \) -prune -o -path '*/examples/*.rs' -type f -print -quit)"
+          if [ -n "$examples" ]; then
+            echo "Checking workspace examples including ${examples#./}"
             cargo check --workspace --examples --locked
           else
             echo "No Rust examples present yet."
           fi
+      - name: Run examples check self-test
+        run: python3 tests/scripts/ci_examples_selftest.py
       - name: Build release binary
         run: cargo build --release --locked -p mxcat-cli --bin mxcat
       - name: Run release packaging target validation self-test

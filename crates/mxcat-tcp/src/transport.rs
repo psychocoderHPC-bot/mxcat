@@ -116,6 +116,14 @@ impl StreamChannel {
         self.closed.is_cancelled() || self.sender.is_closed()
     }
 
+    /// Try to queue one frame without waiting or extending a deadline.
+    pub(crate) fn try_send(&self, frame: Frame) -> bool {
+        if self.closed.is_cancelled() {
+            return false;
+        }
+        self.sender.try_send(frame).is_ok()
+    }
+
     /// Queue one frame for the peer, respecting bounded backpressure.
     pub async fn send(&self, frame: Frame) -> Result<(), TransportError> {
         if self.closed.is_cancelled() {
