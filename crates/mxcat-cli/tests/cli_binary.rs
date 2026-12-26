@@ -1700,6 +1700,12 @@ fn default_stop_still_auto_starts_daemon_and_reports_missing_job() {
         event["message"].as_str().unwrap().contains("job not found"),
         "event: {event}"
     );
+    let recovery = event["recovery"].as_str().unwrap();
+    assert!(
+        !recovery.to_ascii_lowercase().contains("2fa")
+            && !recovery.to_ascii_lowercase().contains("totp"),
+        "missing job recovery must be identifier-neutral: {recovery}"
+    );
     assert!(
         wait_for_socket(&paths, Duration::from_secs(2)),
         "ordinary stop did not auto-start the daemon"

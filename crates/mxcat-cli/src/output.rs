@@ -168,12 +168,8 @@ pub fn recovery_for_error_code(code: &str) -> &'static str {
         "UNIMPLEMENTED_AUTH_FLAG" | "INVALID_SELECTOR" => {
             "Check `mxcat --help` and use only supported options and selectors."
         }
-        "INVALID_REQUEST" => {
-            "Correct the request or TOTP input (exactly six ASCII digits with LF, CRLF or EOF after the verified challenge) and retry."
-        }
-        "NOT_FOUND" => {
-            "List local TOTP profiles and bindings with `mxcat 2fa list` and use an existing profile or binding name."
-        }
+        "INVALID_REQUEST" => "Correct the request input and retry.",
+        "NOT_FOUND" => "Check the requested name or identifier and retry.",
         "NETWORK_DISCLOSURE_REQUIRED" => {
             "Run `mxcat listen` or `mxcat connect` with a controlling terminal and confirm the STUN/TURN disclosure, or use `--no-stun --turn off` for host candidates only."
         }

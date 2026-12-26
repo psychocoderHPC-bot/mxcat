@@ -1464,6 +1464,16 @@ impl RuntimeEngine {
         self.inner.connection_closed_count.load(Ordering::SeqCst)
     }
 
+    /// Test hook: backend live-session generation currently bound in auth.
+    #[doc(hidden)]
+    pub fn own_session_generation(&self) -> Option<u64> {
+        self.inner
+            .auth
+            .lock()
+            .expect("auth mutex poisoned")
+            .own_session_generation
+    }
+
     /// Test hook: number of callers registered as waiters on an in-flight
     /// automatic refresh owner.
     #[doc(hidden)]

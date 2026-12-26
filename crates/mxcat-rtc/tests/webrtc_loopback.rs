@@ -1414,6 +1414,7 @@ async fn ordinary_matrix_turn_warning_continues_but_relay_only_fails_closed() {
 
 struct RefreshTurnProvider {
     stage: AtomicUsize,
+    initial_capture: SocketAddr,
     capture: SocketAddr,
 }
 
@@ -1421,7 +1422,7 @@ impl TurnCredentialProvider for RefreshTurnProvider {
     fn credentials(&self) -> Result<TurnCredentials, TurnProviderError> {
         match self.stage.load(Ordering::SeqCst) {
             0 => Ok(TurnCredentials::new(
-                ["turn:127.0.0.1:9?transport=udp"],
+                [format!("turn:{}?transport=udp", self.initial_capture)],
                 "initial-turn-user",
                 "initial-turn-secret",
                 Duration::from_secs(600),
@@ -1451,6 +1452,20 @@ fn stun_allocate_challenge(request: &[u8]) -> Vec<u8> {
     stun_attr(&mut attrs, 0x0009, &[0, 0, 4, 1]);
     stun_attr(&mut attrs, 0x0014, b"mxcat-test");
     stun_attr(&mut attrs, 0x0015, b"mxcat-refresh-nonce");
+    let mut response = Vec::with_capacity(20 + attrs.len());
+    response.extend_from_slice(&0x0113u16.to_be_bytes());
+    response.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+    response.extend_from_slice(&0x2112A442u32.to_be_bytes());
+    response.extend_from_slice(&request[8..20]);
+    response.extend_from_slice(&attrs);
+    response
+}
+
+fn stun_allocate_forbidden(request: &[u8]) -> Vec<u8> {
+    assert!(request.len() >= 20, "truncated STUN request");
+    let mut attrs = Vec::new();
+    // ERROR-CODE: 403 Forbidden.
+    stun_attr(&mut attrs, 0x0009, &[0, 0, 4, 3]);
     let mut response = Vec::with_capacity(20 + attrs.len());
     response.extend_from_slice(&0x0113u16.to_be_bytes());
     response.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
@@ -1654,12 +1669,19 @@ fn turn_test_crypto_matches_rfc_vectors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turn_refresh_applies_new_credentials_and_server_list_to_driver() {
+    let initial_capture = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("initial capture socket");
+    let initial_capture_addr = initial_capture
+        .local_addr()
+        .expect("initial capture address");
     let capture = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("capture socket");
     let capture_addr = capture.local_addr().expect("capture address");
     let provider = Arc::new(RefreshTurnProvider {
         stage: AtomicUsize::new(0),
+        initial_capture: initial_capture_addr,
         capture: capture_addr,
     });
     let policy =
@@ -1672,24 +1694,66 @@ async fn turn_refresh_applies_new_credentials_and_server_list_to_driver() {
     .await
     .expect("connector");
     let _offer = session.create_offer().await.expect("offer");
+    let mut buf = [0u8; 2048];
+    let saw_initial_username = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (len, from) = initial_capture
+                .recv_from(&mut buf)
+                .await
+                .expect("initial capture recv");
+            let datagram = &buf[..len];
+            if stun_attr_value(datagram, 0x0006).is_some() {
+                let valid = stun_message_integrity_valid(
+                    datagram,
+                    "initial-turn-user",
+                    "initial-turn-secret",
+                );
+                let refusal = stun_allocate_forbidden(datagram);
+                initial_capture
+                    .send_to(&refusal, from)
+                    .await
+                    .expect("send initial refusal");
+                return valid;
+            }
+            let challenge = stun_allocate_challenge(datagram);
+            initial_capture
+                .send_to(&challenge, from)
+                .await
+                .expect("send initial challenge");
+        }
+    })
+    .await
+    .expect("timed out waiting for initial TURN Allocate");
+    assert!(
+        saw_initial_username,
+        "initial Allocate HMAC must use initial credentials"
+    );
+    let (initial_candidates, initial_complete) = collect_candidates(&session).await;
+    assert!(initial_complete);
+    assert!(
+        !initial_candidates.is_empty(),
+        "initial gathering must forward local candidates"
+    );
+
     provider.stage.store(1, Ordering::SeqCst);
     session
         .refresh_turn_credentials()
         .await
         .expect("refresh applies immediately");
 
-    let mut buf = [0u8; 2048];
     let saw_refreshed_username = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let (len, from) = capture.recv_from(&mut buf).await.expect("capture recv");
             let datagram = &buf[..len];
-            if stun_attr_value(datagram, 0x0006).is_some() {
-                return stun_attr_value(datagram, 0x0006) == Some(&b"refresh-turn-user-2"[..])
-                    && stun_message_integrity_valid(
-                        datagram,
-                        "refresh-turn-user-2",
-                        "refresh-turn-secret-2",
-                    );
+            if stun_attr_value(datagram, 0x0006) == Some(&b"refresh-turn-user-2"[..]) {
+                let valid = stun_message_integrity_valid(
+                    datagram,
+                    "refresh-turn-user-2",
+                    "refresh-turn-secret-2",
+                );
+                let refusal = stun_allocate_forbidden(datagram);
+                capture.send_to(&refusal, from).await.expect("send refusal");
+                return valid;
             }
             let challenge = stun_allocate_challenge(datagram);
             capture
@@ -1703,6 +1767,11 @@ async fn turn_refresh_applies_new_credentials_and_server_list_to_driver() {
     assert!(
         saw_refreshed_username,
         "refreshed credentials were not applied to the active driver/gatherer"
+    );
+    let (_restarted_candidates, restarted_complete) = collect_candidates(&session).await;
+    assert!(
+        restarted_complete,
+        "restarted gathering must emit a second IceGatheringComplete"
     );
     session.close().await.expect("close");
 }
@@ -1902,6 +1971,7 @@ async fn uppercase_turn_transport_uri_reaches_real_stack_after_canonicalization(
 async fn turn_refresh_empty_server_list_fails_closed_on_real_stack() {
     let provider = Arc::new(RefreshTurnProvider {
         stage: AtomicUsize::new(0),
+        initial_capture: "127.0.0.1:9".parse().unwrap(),
         capture: "127.0.0.1:9".parse().unwrap(),
     });
     let policy =

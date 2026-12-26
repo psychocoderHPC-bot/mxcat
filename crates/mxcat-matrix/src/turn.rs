@@ -181,11 +181,7 @@ fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
         let end = stripped.find(']').ok_or(TurnError::InvalidUri)?;
         let host = &stripped[..end];
         let after = &stripped[end + 1..];
-        if host.is_empty()
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
-        {
+        if host.is_empty() || host.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(TurnError::InvalidUri);
         }
         let port = if after.is_empty() {
@@ -195,28 +191,21 @@ fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
         };
         (host.to_owned(), port)
     } else {
-        if authority.contains(':') {
+        let (host, port) = if authority.contains(':') {
             let (host, port) = authority.rsplit_once(':').ok_or(TurnError::InvalidUri)?;
             // Multiple colons require IPv6 brackets.
             if host.contains(':') {
                 return Err(TurnError::InvalidUri);
             }
-            (host.to_owned(), Some(port))
+            (host, Some(port))
         } else {
-            (authority.to_owned(), None)
+            (authority, None)
+        };
+        if !is_valid_hostname(host) {
+            return Err(TurnError::InvalidUri);
         }
+        (host.to_owned(), port)
     };
-    if host.is_empty()
-        || host.len() > 253
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-            && !host
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
-    {
-        return Err(TurnError::InvalidUri);
-    }
     let port = match port_text {
         Some(text) => {
             if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
@@ -231,6 +220,14 @@ fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
         None => default_port,
     };
     Ok((host, port))
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 /// TURN errors. Messages never include passwords or full credentials.
@@ -584,6 +581,14 @@ mod tests {
         assert_eq!(ipv6.host(), "2001:db8::1");
         assert_eq!(ipv6.port(), 3478);
         assert_eq!(ipv6.transport(), TurnTransport::Tcp);
+        assert_eq!(
+            TurnUri::parse("turn:[example.com]:3478"),
+            Err(TurnError::InvalidUri)
+        );
+        assert_eq!(
+            TurnUri::parse("turn:[:::]:3478"),
+            Err(TurnError::InvalidUri)
+        );
         let mixed_case = TurnUri::parse("TURN:turn.example.org:3478?TRANSPORT=TCP").unwrap();
         assert_eq!(mixed_case.scheme(), TurnScheme::Turn);
         assert_eq!(mixed_case.transport(), TurnTransport::Tcp);

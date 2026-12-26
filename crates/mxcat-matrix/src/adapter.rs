@@ -650,6 +650,36 @@ impl EnrollmentManager {
         Ok(())
     }
 
+    fn validate_or_invalidate_live_binding(
+        &mut self,
+        directory: &DeviceDirectory,
+        request_id: &RequestId,
+        request: &PendingRequest,
+        authorizing_device: &DeviceId,
+        authorizing_key: &DeviceKey,
+        now_ms: u64,
+    ) -> Result<(), EnrollmentError> {
+        if let Err(error) = self.validate_live_binding(
+            directory,
+            request,
+            authorizing_device,
+            authorizing_key,
+            now_ms,
+        ) {
+            if matches!(
+                error,
+                EnrollmentError::ApproverKeyChanged
+                    | EnrollmentError::RequesterKeyChanged
+                    | EnrollmentError::StaleBootGeneration
+            ) {
+                self.pending.remove(request_id);
+                self.close_request(request_id, ClosedState::Cancelled);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Approves a pending request after explicit human acceptance.
     pub fn approve(
         &mut self,
@@ -680,24 +710,14 @@ impl EnrollmentManager {
             self.close_request(request_id, ClosedState::Expired);
             return Err(EnrollmentError::Expired);
         }
-        if let Err(error) = self.validate_live_binding(
+        self.validate_or_invalidate_live_binding(
             directory,
+            request_id,
             &request,
             authorizing_device,
             authorizing_key,
             now_ms,
-        ) {
-            if matches!(
-                error,
-                EnrollmentError::ApproverKeyChanged
-                    | EnrollmentError::RequesterKeyChanged
-                    | EnrollmentError::StaleBootGeneration
-            ) {
-                self.pending.remove(request_id);
-                self.close_request(request_id, ClosedState::Cancelled);
-            }
-            return Err(error);
-        }
+        )?;
         // Directory applies the non-delegable peer grant only after all fresh
         // key, authority, boot generation and request bindings pass.
         directory.apply_delegated_grant(
@@ -761,8 +781,9 @@ impl EnrollmentManager {
             self.close_request(request_id, ClosedState::Expired);
             return Err(EnrollmentError::Expired);
         }
-        self.validate_live_binding(
+        self.validate_or_invalidate_live_binding(
             directory,
+            request_id,
             &request,
             authorizing_device,
             authorizing_key,
@@ -1279,6 +1300,57 @@ mod tests {
         // Modifying a granted notice doesn't change the persisted grant.
         first_confirm.request_id = third.request_id;
         assert_eq!(first_confirm.requester_notice.kind, "approved");
+    }
+
+    #[test]
+    fn deny_invalidates_binding_on_key_reset_and_preserves_not_named_approver() {
+        let (mut directory, mut manager, admin, new_pc, admin_key, _new_key) = setup();
+        let other = DeviceId::parse("OTHER").unwrap();
+        let other_key = DeviceKey::parse("other-key").unwrap();
+        directory.update_device(other.clone(), None, Some(other_key.clone()), false, false);
+        directory.mark_verified(&other, &other_key, true).unwrap();
+        directory.trust_device(&other, &other_key, 2).unwrap();
+        let created = manager
+            .request_access(&directory, &new_pc, &admin, 1_000)
+            .unwrap();
+        assert_eq!(
+            manager.deny(
+                &directory,
+                &created.request_id,
+                &other,
+                &other_key,
+                true,
+                2_000
+            ),
+            Err(EnrollmentError::NotNamedApprover)
+        );
+        assert_eq!(manager.pending_count(), 1);
+
+        let replaced_key = DeviceKey::parse("replaced-key").unwrap();
+        directory.update_device(new_pc.clone(), None, Some(replaced_key), true, false);
+        assert_eq!(
+            manager.deny(
+                &directory,
+                &created.request_id,
+                &admin,
+                &admin_key,
+                true,
+                2_000
+            ),
+            Err(EnrollmentError::RequesterKeyChanged)
+        );
+        assert_eq!(manager.pending_count(), 0);
+        assert_eq!(
+            manager.approve(
+                &mut directory,
+                &created.request_id,
+                &admin,
+                &admin_key,
+                true,
+                2_000
+            ),
+            Err(EnrollmentError::Cancelled)
+        );
     }
 
     #[test]

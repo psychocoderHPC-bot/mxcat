@@ -536,6 +536,71 @@ fn login_cli_rejects_overlong_passphrase_before_sending_login() {
 }
 
 #[test]
+fn login_cli_rejects_non_utf8_passphrase_before_sending_login() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) = spawn_fake_login_server(&rt, &env, "default", LoginMode::Success);
+    for input in [vec![0xff, 0xfe, b'\n'], {
+        let mut invalid = vec![0xff; 1024];
+        invalid.push(b'\n');
+        invalid
+    }] {
+        let mut session = PtySession::spawn(
+            &env,
+            &["--json", "login", "--user", "@you:example.org"],
+            &[],
+        );
+        assert!(
+            session.wait_echo(false, Duration::from_secs(5)),
+            "passphrase prompt did not disable echo: {}",
+            session.output_text()
+        );
+        session.write_input_bytes(&input);
+        let status = session
+            .wait_exit(Duration::from_secs(10))
+            .expect("child did not exit")
+            .expect("exit code");
+        let pending = session.read_pending_input(Duration::from_millis(100));
+        assert!(
+            pending.is_empty(),
+            "invalid login passphrase left queued tty bytes: {pending:?}"
+        );
+        let result = session.finish(Duration::from_secs(5));
+        assert_eq!(
+            status,
+            2,
+            "non-UTF-8 login passphrase must fail closed for {} bytes: {}",
+            input.len(),
+            result.output
+        );
+        assert!(
+            result.output.contains("INVALID_REQUEST"),
+            "non-UTF-8 login passphrase output: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("not valid UTF-8") && !result.output.contains("maximum length"),
+            "non-UTF-8 login passphrase must preserve the specific input error: {}",
+            result.output
+        );
+        assert!(
+            !result.output.contains('\u{fffd}'),
+            "non-UTF-8 login passphrase was rendered lossily: {}",
+            result.output
+        );
+        let guard = state.lock().unwrap();
+        assert_eq!(
+            guard.login_calls, 0,
+            "non-UTF-8 passphrase must not reach Login"
+        );
+        assert!(!guard.login_passphrase_seen);
+        assert_eq!(guard.polls, 0);
+    }
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
 fn login_cli_denial_and_expiry_exit_cleanly_without_secrets() {
     let env = TestEnv::new();
     let rt = build_rt();

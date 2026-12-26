@@ -72,24 +72,30 @@ pub fn profile_paths_with_env(env: &PathEnv, profile: &str) -> Result<ProfilePat
 }
 
 /// Map a runtime store error to a stable IPC/CLI error with recovery text.
+///
+/// Specific recovery actions already attached by [`IpcError::from_store`]
+/// (locked, unlock failed, poisoned approval state, revoked credentials) are
+/// preserved; a generic recovery is filled in only when none is present.
 pub fn store_error_to_ipc(error: &StoreError) -> IpcError {
     let mut ipc = IpcError::from_store(error);
-    ipc.recovery = Some(
-        match error {
-            StoreError::EnvironmentUnavailable(_) => {
-                "Set HOME to an absolute directory and XDG_RUNTIME_DIR to a private 0700 directory owned by your user, then retry."
+    if ipc.recovery.is_none() {
+        ipc.recovery = Some(
+            match error {
+                StoreError::EnvironmentUnavailable(_) => {
+                    "Set HOME to an absolute directory and XDG_RUNTIME_DIR to a private 0700 directory owned by your user, then retry."
+                }
+                StoreError::Symlink
+                | StoreError::UnsafePermissions
+                | StoreError::UnsafeOwner
+                | StoreError::NotDirectory
+                | StoreError::NotRegularFile => {
+                    "Fix ownership and permissions on the mxcat profile directory: directories 0700, files 0600, no symlinks, then retry."
+                }
+                _ => "Run `mxcat doctor`, fix the profile storage, and retry.",
             }
-            StoreError::Symlink
-            | StoreError::UnsafePermissions
-            | StoreError::UnsafeOwner
-            | StoreError::NotDirectory
-            | StoreError::NotRegularFile => {
-                "Fix ownership and permissions on the mxcat profile directory: directories 0700, files 0600, no symlinks, then retry."
-            }
-            _ => "Run `mxcat doctor`, fix the profile storage, and retry.",
-        }
-        .to_owned(),
-    );
+            .to_owned(),
+        );
+    }
     ipc
 }
 
@@ -398,6 +404,37 @@ impl Drop for TtyTermiosGuard {
     }
 }
 
+/// Bounded byte buffer for secret terminal input that zeroizes on drop.
+struct ZeroizingBytes(Vec<u8>);
+
+impl ZeroizingBytes {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn push(&mut self, byte: u8) {
+        self.0.push(byte);
+    }
+
+    fn zeroize(&mut self) {
+        self.0.fill(0);
+    }
+
+    fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
 /// Check whether a controlling terminal is available for interactive SAS
 /// confirmation without touching stdin or stdout.
 #[must_use]
@@ -649,13 +686,16 @@ pub fn prompt_passphrase_blocking(
     let mut quiet = original;
     quiet.local_flags.remove(LocalFlags::ECHO);
     tcsetattr(tty.as_fd(), SetArg::TCSANOW, &quiet)?;
-    let mut bytes = Vec::new();
+    let mut bytes = ZeroizingBytes::new();
     let mut buffer = [0u8; 1];
     let mut overlong = false;
     let overlong_error = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "passphrase exceeds the maximum length",
+            format!(
+                "passphrase exceeds the maximum length of {} bytes",
+                MAX_PASSPHRASE_BYTES
+            ),
         )
     };
     let read_result: io::Result<()> = loop {
@@ -694,7 +734,7 @@ pub fn prompt_passphrase_blocking(
                 }
                 if bytes.len() >= MAX_PASSPHRASE_BYTES {
                     overlong = true;
-                    bytes.fill(0);
+                    bytes.zeroize();
                     continue;
                 }
                 bytes.push(byte);
@@ -706,16 +746,21 @@ pub fn prompt_passphrase_blocking(
     drop(guard);
     let _ = tty.write_all(b"\n");
     let _ = tty.flush();
-    if let Err(error) = read_result {
-        bytes.fill(0);
-        return Err(error);
+    read_result?;
+    let raw = bytes.take();
+    if raw.is_empty() {
+        return Ok(None);
     }
-    let value = String::from_utf8_lossy(&bytes).into_owned();
-    bytes.fill(0);
-    if value.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(SecretText::new(value)))
+    match String::from_utf8(raw) {
+        Ok(value) => Ok(Some(SecretText::new(value))),
+        Err(error) => {
+            let mut invalid = error.into_bytes();
+            invalid.fill(0);
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "passphrase input is not valid UTF-8",
+            ))
+        }
     }
 }
 
@@ -871,6 +916,58 @@ mod tests {
         assert!(
             !status.success(),
             "child should have been killed: {status:?}"
+        );
+    }
+
+    #[test]
+    fn store_error_to_ipc_preserves_specific_recovery_actions() {
+        for error in [
+            StoreError::Locked,
+            StoreError::UnlockFailed,
+            StoreError::ApprovalStatePoisoned("persist failed".into()),
+            StoreError::CredentialsRevoked("delete failed".into()),
+        ] {
+            let expected = IpcError::from_store(&error)
+                .recovery
+                .expect("specific store error recovery");
+            let ipc = store_error_to_ipc(&error);
+            assert_eq!(
+                ipc.code,
+                IpcError::from_store(&error).code,
+                "code for {error:?}"
+            );
+            assert_eq!(
+                ipc.recovery.as_deref(),
+                Some(expected.as_str()),
+                "specific recovery overwritten for {error:?}"
+            );
+            assert!(
+                !ipc.recovery.as_deref().unwrap().contains("mxcat doctor"),
+                "specific recovery replaced with generic doctor for {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn store_error_to_ipc_fills_generic_recovery_only_when_missing() {
+        let ipc = store_error_to_ipc(&StoreError::Corrupt);
+        assert_eq!(
+            ipc.recovery.as_deref(),
+            Some("Run `mxcat doctor`, fix the profile storage, and retry.")
+        );
+        let environment = store_error_to_ipc(&StoreError::EnvironmentUnavailable("missing".into()));
+        assert!(
+            environment
+                .recovery
+                .as_deref()
+                .is_some_and(|recovery| recovery.contains("XDG_RUNTIME_DIR"))
+        );
+        let permissions = store_error_to_ipc(&StoreError::UnsafePermissions);
+        assert!(
+            permissions
+                .recovery
+                .as_deref()
+                .is_some_and(|recovery| recovery.contains("0700"))
         );
     }
 }

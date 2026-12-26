@@ -551,12 +551,22 @@ impl RateState {
         now_secs.max(self.last_seen_secs)
     }
 
+    fn cooldown_expired(&self, now_secs: u64) -> bool {
+        matches!(self.cooldown_until_secs, Some(until) if now_secs >= until)
+    }
+
+    fn effective_session_attempts(&self, now_secs: u64) -> u32 {
+        if self.cooldown_expired(now_secs) {
+            0
+        } else {
+            self.session_attempts
+        }
+    }
+
     fn advance(&mut self, now_secs: u64) -> u64 {
         let now = self.effective_now(now_secs);
         self.last_seen_secs = now;
-        if let Some(until) = self.cooldown_until_secs
-            && now >= until
-        {
+        if self.cooldown_expired(now) {
             self.cooldown_until_secs = None;
             self.session_attempts = 0;
         }
@@ -566,6 +576,10 @@ impl RateState {
     }
 
     /// Check whether an attempt is currently allowed.
+    ///
+    /// An elapsed cooldown resets the per-session attempt count logically for
+    /// this check, matching the state updates applied by `advance`, without
+    /// mutating the state.
     ///
     /// # Errors
     ///
@@ -577,7 +591,7 @@ impl RateState {
         {
             return Err(RateDenied::Cooldown);
         }
-        if self.session_attempts >= RATE_SESSION_MAX_ATTEMPTS {
+        if self.effective_session_attempts(now) >= RATE_SESSION_MAX_ATTEMPTS {
             return Err(RateDenied::SessionLimit);
         }
         if self.peer_factor_failures.active_failures(now) >= RATE_PEER_FACTOR_MAX_FAILURES {
