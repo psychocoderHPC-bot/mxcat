@@ -108,36 +108,69 @@ pub struct ShutdownReport {
     pub remaining_tasks: usize,
 }
 
-/// Spawn Unix SIGINT/SIGTERM forwarding into a cancellation token. The task
-/// exits when cancelled or after delivering the first signal.
+/// Spawn Unix SIGINT/SIGTERM forwarding into a cancellation token.
+///
+/// The first signal cancels the token to request graceful shutdown. The
+/// listener stays alive for the runtime lifetime and continues draining
+/// signals, so Tokio does not swallow later deliveries after the first one.
+/// Any signal arriving after cancellation already started force-exits the
+/// process immediately with status `128 + signal` (130 for SIGINT, 143 for
+/// SIGTERM). The task is detached rather than tracked so a live signal
+/// listener cannot hold [`Shutdown::shutdown`] open.
 pub fn spawn_signal_handler(shutdown: &Shutdown) {
     let cancel = shutdown.token();
-    shutdown.spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut interrupt = match signal(SignalKind::interrupt()) {
-                Ok(signal) => signal,
-                Err(_) => return,
-            };
-            let mut terminate = match signal(SignalKind::terminate()) {
-                Ok(signal) => signal,
-                Err(_) => return,
-            };
-            tokio::select! {
-                _ = cancel.cancelled() => {}
-                _ = interrupt.recv() => cancel.cancel(),
-                _ = terminate.recv() => cancel.cancel(),
-            }
+    #[cfg(unix)]
+    {
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt()).ok();
+        let mut terminate = signal(SignalKind::terminate()).ok();
+        if interrupt.is_none() && terminate.is_none() {
+            return;
         }
-        #[cfg(not(unix))]
-        {
-            tokio::select! {
-                _ = cancel.cancelled() => {}
-                _ = tokio::signal::ctrl_c() => cancel.cancel(),
+        tokio::spawn(async move {
+            loop {
+                let signum = tokio::select! {
+                    result = recv_signal(&mut interrupt, SIGINT) => match result {
+                        Some(signum) => signum,
+                        None => break,
+                    },
+                    result = recv_signal(&mut terminate, SIGTERM) => match result {
+                        Some(signum) => signum,
+                        None => break,
+                    },
+                };
+                if cancel.is_cancelled() {
+                    std::process::exit(128 + signum);
+                }
+                cancel.cancel();
             }
-        }
-    });
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::spawn(async move {
+            loop {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    break;
+                }
+                if cancel.is_cancelled() {
+                    std::process::exit(130);
+                }
+                cancel.cancel();
+            }
+        });
+    }
+}
+
+#[cfg(unix)]
+async fn recv_signal(stream: &mut Option<tokio::signal::unix::Signal>, signum: i32) -> Option<i32> {
+    match stream {
+        Some(stream) => stream.recv().await.map(|()| signum),
+        None => std::future::pending::<Option<i32>>().await,
+    }
 }
 
 /// Idle timer with a notification-driven reset. Uses Tokio's clock so tests

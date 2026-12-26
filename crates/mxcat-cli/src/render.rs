@@ -74,12 +74,21 @@ impl CommandOutcome {
     }
 }
 
+/// Whether `ch` is a bidi or zero-width format control that can spoof
+/// human-readable terminal output.
+pub(crate) fn is_bidi_format_control(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x061c | 0x200b..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069 | 0xfeff
+    )
+}
+
 /// Escape control characters so a dynamic value stays on one visible line.
 #[must_use]
 pub fn escape_control(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
-        if ch.is_control() {
+        if ch.is_control() || is_bidi_format_control(ch) {
             let code = ch as u32;
             if code <= 0x7f {
                 escaped.push_str(&format!("\\x{code:02x}"));

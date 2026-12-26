@@ -225,6 +225,11 @@ fn peer_name_file_supports_lists_and_rejects_bad_lines() {
     assert!(parse_peer_names(b"").is_err());
     assert!(parse_peer_names(b"a.mxcat.test\n\n").is_err());
     assert!(parse_peer_names(b"*.mxcat.test\n").is_err());
+    assert!(parse_peer_names(b"connector.mxcat.test..\n").is_err());
+    assert_eq!(
+        parse_peer_names(b"connector.mxcat.test.\n").unwrap(),
+        vec!["connector.mxcat.test".to_owned()]
+    );
     assert!(parse_peer_names(b"ip 127.0.0.1\n").is_err());
     assert!(parse_peer_names(b"a.mxcat.test\na.mxcat.test\n").is_err());
     let max_names = (0..32)
@@ -242,6 +247,49 @@ fn peer_name_file_supports_lists_and_rejects_bad_lines() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(parse_peer_names(too_many.as_bytes()).is_err());
+}
+
+#[test]
+fn leaf_san_rejects_multiple_trailing_dots_and_accepts_single_root_dot() {
+    use rustls_pki_types::CertificateDer;
+    use rustls_pki_types::pem::PemObject;
+
+    let ca = TestCa::new();
+    let temp = TempDir::new("san-dots");
+    let allowed = vec!["connector.mxcat.test".to_owned()];
+
+    let bad_dir = temp.path().join("multiple-dots");
+    ca.write_identity(
+        &bad_dir,
+        "connector.mxcat.test..",
+        &[ExtendedKeyUsagePurpose::ClientAuth],
+        &["listener.mxcat.test"],
+        Validity::Valid,
+    );
+    let bad_der = CertificateDer::from_pem_file(bad_dir.join("cert.pem")).unwrap();
+    assert!(matches!(
+        verify_peer_certificate(&bad_der, CertUsage::Client, &allowed),
+        Err(LocalError::Identity(IdentityError::InvalidCertificate(
+            "cert.pem"
+        )))
+    ));
+    assert_eq!(
+        Identity::load(&bad_dir).unwrap_err(),
+        IdentityError::InvalidCertificate("cert.pem")
+    );
+
+    let good_dir = temp.path().join("single-dot");
+    ca.write_identity(
+        &good_dir,
+        "connector.mxcat.test.",
+        &[ExtendedKeyUsagePurpose::ClientAuth],
+        &["listener.mxcat.test"],
+        Validity::Valid,
+    );
+    let good_der = CertificateDer::from_pem_file(good_dir.join("cert.pem")).unwrap();
+    let peer = verify_peer_certificate(&good_der, CertUsage::Client, &allowed).unwrap();
+    assert_eq!(peer.name, "connector.mxcat.test");
+    Identity::load(&good_dir).unwrap();
 }
 
 #[test]

@@ -174,7 +174,7 @@ pub fn inspect_certificate(der: &[u8]) -> Result<CertificateInfo, IdentityError>
 }
 
 fn validate_dns_name(value: &str) -> Result<String, IdentityError> {
-    let value = value.trim_end_matches('.');
+    let value = value.strip_suffix('.').unwrap_or(value);
     if value.is_empty() || value.len() > 253 || !value.is_ascii() {
         return Err(IdentityError::InvalidPeerNames);
     }
@@ -679,6 +679,8 @@ mod tests {
             "bad-.test",
             "127.0.0.1",
             "a..b",
+            "a.mxcat.test..",
+            ".",
             "a b",
         ] {
             assert!(validate_dns_name(bad).is_err(), "{bad:?}");

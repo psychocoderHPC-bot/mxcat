@@ -1976,6 +1976,89 @@ fn human_output_escapes_control_characters_in_device_and_approval_fields() {
 }
 
 #[test]
+fn human_output_escapes_bidi_and_zero_width_format_controls() {
+    let format_controls = [
+        '\u{061c}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202a}',
+        '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}',
+        '\u{2069}', '\u{feff}',
+    ];
+    let evil: String = format_controls.iter().collect();
+    let assert_escaped = |human: &str, context: &str| {
+        assert!(
+            !human.chars().any(|ch| format_controls.contains(&ch)),
+            "raw format control leaked in {context}: {human:?}"
+        );
+        for &ch in &format_controls {
+            let escaped = format!("\\u{{{:x}}}", ch as u32);
+            assert!(
+                human.contains(&escaped),
+                "missing {escaped} in {context}: {human:?}"
+            );
+        }
+    };
+
+    let device_outcome = render_ipc_result(IpcResult::Devices {
+        devices: vec![DeviceInfo {
+            device_id: evil.clone(),
+            label: Some(evil.clone()),
+            verified: true,
+            approved: false,
+            fingerprint: Some(evil.clone()),
+        }],
+    });
+    let Some(OutputEvent::Result(event)) = device_outcome.event else {
+        panic!("expected devices result event");
+    };
+    let human = Output::new(false, true, true, true).result_text(&event);
+    assert_eq!(human.lines().count(), 1, "{human:?}");
+    assert_escaped(&human, "devices");
+    let parsed: Value = serde_json::from_str(&event.to_json_line()).expect("devices json");
+    assert_eq!(parsed["message"], event.message.as_str());
+
+    let approvals_outcome = render_ipc_result(IpcResult::Approvals {
+        requests: vec![ApprovalRequestInfo {
+            request: evil.clone(),
+            account: Some(evil.clone()),
+            device_label: Some(evil.clone()),
+            device: evil.clone(),
+            fingerprint: Some(evil.clone()),
+            expires_in_ms: Some(5000),
+            confirmation_phrase: Some(evil.clone()),
+        }],
+    });
+    let Some(OutputEvent::Result(event)) = approvals_outcome.event else {
+        panic!("expected approvals result event");
+    };
+    let human = Output::new(false, true, true, true).result_text(&event);
+    assert_eq!(human.lines().count(), 1, "{human:?}");
+    assert_escaped(&human, "approvals");
+    let parsed: Value = serde_json::from_str(&event.to_json_line()).expect("approvals json");
+    assert_eq!(parsed["message"], event.message.as_str());
+
+    let line = approval_pending_message(
+        &evil,
+        Some(&evil),
+        Some(&evil),
+        &evil,
+        Some(&evil),
+        Some(1000),
+    );
+    assert_escaped(&line, "approval_pending_message");
+
+    // escape_human_lines applies to raw message and recovery fields too.
+    let error = ErrorEvent::new("BIDI_TEST", evil.clone()).with_recovery(evil.clone());
+    let human = Output::new(false, true, true, true).error_text(&error);
+    assert_escaped(&human, "error");
+    let parsed: Value = serde_json::from_str(error.to_json_line().trim()).expect("error json");
+    assert_eq!(parsed["message"], evil.as_str());
+    let result = ResultEvent::new("action", evil.clone());
+    let human = Output::new(false, true, true, true).result_text(&result);
+    assert_escaped(&human, "result");
+    let parsed: Value = serde_json::from_str(&result.to_json_line()).expect("result json");
+    assert_eq!(parsed["message"], evil.as_str());
+}
+
+#[test]
 fn login_result_escapes_control_characters_and_emits_valid_json() {
     let evil = "bad\nline\x1b[31mred\tend\r\u{9b}end";
     let outcome = render_ipc_result(IpcResult::LoginStarted {
