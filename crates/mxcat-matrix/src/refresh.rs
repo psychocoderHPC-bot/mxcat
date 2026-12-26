@@ -96,11 +96,12 @@ pub fn refresh_deadline(
     let expires_at_ms = match explicit_expires_at_ms {
         Some(expires_at_ms) => expires_at_ms,
         None => {
-            let from_saved = saved_at_ms.saturating_add(lifetime);
-            if now_ms >= from_saved {
+            let anchor = saved_at_ms.min(now_ms);
+            let from_anchor = anchor.saturating_add(lifetime);
+            if now_ms >= from_anchor {
                 now_ms.saturating_add(lifetime)
             } else {
-                from_saved
+                from_anchor
             }
         }
     };
@@ -215,6 +216,12 @@ mod tests {
         let stale = refresh_deadline(5, None, 50_000, policy);
         assert_eq!(stale.expires_at_ms, 51_000);
         assert_eq!(stale.refresh_at_ms, 50_800);
+
+        // A future saved timestamp is clamped to now instead of extending
+        // the modeled lifetime beyond one bounded window.
+        let future = refresh_deadline(100_000, None, 10_000, policy);
+        assert_eq!(future.expires_at_ms, 11_000);
+        assert_eq!(future.refresh_at_ms, 10_800);
     }
 
     #[test]

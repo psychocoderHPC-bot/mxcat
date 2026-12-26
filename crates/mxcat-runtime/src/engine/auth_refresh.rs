@@ -260,6 +260,7 @@ enum PersistOutcome {
     Installed(StoredCredentials),
     Locked,
     Superseded(Option<StoredCredentials>),
+    BackendChanged,
     Failed(crate::store::StoreError),
 }
 
@@ -814,6 +815,21 @@ impl EngineInner {
                     PersistOutcome::Installed(credentials) => Ok(credentials),
                     PersistOutcome::Locked => Err(self.locked_refresh_error()),
                     PersistOutcome::Superseded(current) => superseded_result(current),
+                    PersistOutcome::BackendChanged => {
+                        self.fail_refresh_closed(
+                            store,
+                            observed,
+                            AuthRefreshStatus::FailedClosed {
+                                at_ms: completed_at,
+                                reason: "backend session changed during refresh".to_owned(),
+                            },
+                            "refresh_session_changed",
+                            EngineError::LoginRequired(
+                                "session changed during refresh; login required".into(),
+                            ),
+                        )
+                        .await
+                    }
                     PersistOutcome::Failed(error) => {
                         self.fail_refresh_closed(
                             store,
@@ -876,6 +892,21 @@ impl EngineInner {
                     PersistOutcome::Installed(_) => Err(EngineError::Backend(message)),
                     PersistOutcome::Locked => Err(self.locked_refresh_error()),
                     PersistOutcome::Superseded(current) => superseded_result(current),
+                    PersistOutcome::BackendChanged => {
+                        self.fail_refresh_closed(
+                            store,
+                            observed,
+                            AuthRefreshStatus::FailedClosed {
+                                at_ms: completed_at,
+                                reason: "backend session changed during refresh".to_owned(),
+                            },
+                            "refresh_session_changed",
+                            EngineError::LoginRequired(
+                                "session changed during refresh; login required".into(),
+                            ),
+                        )
+                        .await
+                    }
                     PersistOutcome::Failed(error) => {
                         self.fail_refresh_closed(
                             store,
@@ -957,7 +988,12 @@ impl EngineInner {
             return PersistOutcome::Superseded(current);
         }
         if backend_changed {
-            return PersistOutcome::Superseded(auth.credentials.clone());
+            // The backend session changed after the rotated credentials were
+            // minted for the prior generation. Installing them against the
+            // newer session would bind the wrong live generation, and
+            // returning the prior credentials would claim success after the
+            // single-use tokens were already consumed. Fail closed instead.
+            return PersistOutcome::BackendChanged;
         }
         let identity = backend_session
             .as_ref()

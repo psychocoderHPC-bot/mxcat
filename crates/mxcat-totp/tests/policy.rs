@@ -177,6 +177,22 @@ fn rotation_metadata_rejects_zero_generation_on_deserialize() {
 }
 
 #[test]
+fn rate_check_treats_elapsed_cooldown_as_session_attempt_reset() {
+    let mut state = RateState::new();
+    state.last_seen_secs = 1_000;
+    state.session_attempts = RATE_SESSION_MAX_ATTEMPTS;
+    let until = 1_000 + RATE_COOLDOWN_SECS;
+    state.cooldown_until_secs = Some(until);
+    assert_eq!(state.check(until - 1), Err(RateDenied::Cooldown));
+    assert_eq!(state.check(until), Ok(()));
+    let attempt = state
+        .record_failure(until)
+        .expect("expired cooldown resets session attempts");
+    assert_eq!(attempt.session_attempts_remaining, 2);
+    assert_eq!(attempt.cooldown_until_secs, None);
+}
+
+#[test]
 fn rate_expired_cooldown_resets_stale_session_attempts_before_failure() {
     let mut state = RateState::new();
     state.last_seen_secs = 1_000;

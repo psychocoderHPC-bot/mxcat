@@ -782,18 +782,13 @@ pub fn listen_request_to_spec(request: &ListenRequest) -> Result<ListenSpec, Eng
         }
     };
     let ice = ice_policy_from_wire(&request.ice)?;
-    let spec = ListenSpec::new(name, target)
-        .map_err(EngineError::Core)?
-        .with_mode(mode)
-        .map_err(EngineError::Core)?
-        .with_heartbeat(CoreDurationMs::from_millis(request.heartbeat_ms))
-        .map_err(EngineError::Core)?
-        .with_timeout(CoreDurationMs::from_millis(request.timeout_ms))
-        .map_err(EngineError::Core)?
-        .with_handshake_timeout(CoreDurationMs::from_millis(request.handshake_timeout_ms))
-        .map_err(EngineError::Core)?
-        .with_ice(ice)
-        .map_err(EngineError::Core)?;
+    let mut spec = ListenSpec::new(name, target).map_err(EngineError::Core)?;
+    spec.mode = mode;
+    spec.heartbeat = CoreDurationMs::from_millis(request.heartbeat_ms);
+    spec.timeout = CoreDurationMs::from_millis(request.timeout_ms);
+    spec.handshake_timeout = CoreDurationMs::from_millis(request.handshake_timeout_ms);
+    spec.ice = ice;
+    spec.validate().map_err(EngineError::Core)?;
     Ok(spec)
 }
 
@@ -986,5 +981,22 @@ mod tests {
         assert!(listen_request_to_spec(&handshake).is_err());
 
         assert!(listen_request_to_spec(&minimal_listen_request()).is_ok());
+    }
+
+    #[test]
+    fn matrix_listen_timing_is_validated_after_all_durations_are_set() {
+        let mut long = minimal_listen_request();
+        long.heartbeat_ms = 60_000;
+        long.timeout_ms = 180_000;
+        let spec = listen_request_to_spec(&long).expect("60s heartbeat needs 180s timeout");
+        assert_eq!(spec.heartbeat.as_millis(), 60_000);
+        assert_eq!(spec.timeout.as_millis(), 180_000);
+
+        let mut small = minimal_listen_request();
+        small.heartbeat_ms = 5_000;
+        small.timeout_ms = 15_000;
+        let spec = listen_request_to_spec(&small).expect("small valid heartbeat and timeout");
+        assert_eq!(spec.heartbeat.as_millis(), 5_000);
+        assert_eq!(spec.timeout.as_millis(), 15_000);
     }
 }
