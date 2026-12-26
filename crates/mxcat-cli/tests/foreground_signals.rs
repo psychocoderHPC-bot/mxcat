@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use common::*;
 use mxcat_runtime::{
-    IpcRequest, IpcResponse, IpcResult, ResponseFrame, encode_frame, read_frame_bytes,
+    IpcRequest, IpcResponse, IpcResult, ResponseFrame, StopSelectorWire, encode_frame,
+    read_frame_bytes,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
@@ -19,6 +20,7 @@ use tokio::task::JoinHandle;
 #[derive(Clone, Copy)]
 enum FgMode {
     HoldRequest,
+    HoldListenUntilRelease,
     StoreLockedHoldUnlock,
     StoreLockedHoldAttach,
     AttachNotFound,
@@ -27,6 +29,10 @@ enum FgMode {
 #[derive(Default)]
 struct FgServerState {
     request_seen: bool,
+    request_name: Option<String>,
+    release_response: bool,
+    stop_seen: bool,
+    stop_job: Option<String>,
     unlock_seen: bool,
     attach_seen: bool,
     disconnects: usize,
@@ -49,6 +55,31 @@ async fn hold_connection_until_disconnect(
             Err(_) => {
                 state.lock().unwrap().disconnects += 1;
                 return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn wait_for_release_or_disconnect(
+    stream: &mut tokio::net::UnixStream,
+    state: &Arc<Mutex<FgServerState>>,
+) -> bool {
+    loop {
+        if state.lock().unwrap().release_response {
+            return true;
+        }
+        let mut probe = [0u8; 1];
+        match stream.try_read(&mut probe) {
+            Ok(0) => {
+                state.lock().unwrap().disconnects += 1;
+                return false;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => {
+                state.lock().unwrap().disconnects += 1;
+                return false;
             }
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -97,6 +128,42 @@ fn spawn_fake_foreground_server(
                         break;
                     };
                     let response = match frame.request {
+                        IpcRequest::Listen { job }
+                            if matches!(mode, FgMode::HoldListenUntilRelease) =>
+                        {
+                            {
+                                let mut guard = state.lock().unwrap();
+                                guard.request_seen = true;
+                                guard.request_name = Some(job.name.clone());
+                                guard.requests.push("listen");
+                            }
+                            if !wait_for_release_or_disconnect(&mut stream, &state).await {
+                                break;
+                            }
+                            IpcResponse::Ok {
+                                result: IpcResult::JobAccepted {
+                                    job: "l1".into(),
+                                    name: job.name,
+                                    role: "listener".into(),
+                                },
+                            }
+                        }
+                        IpcRequest::Stop { selector }
+                            if matches!(mode, FgMode::HoldListenUntilRelease) =>
+                        {
+                            let job = match selector {
+                                StopSelectorWire::Job { job } => job,
+                                StopSelectorWire::Name { name } => name,
+                            };
+                            {
+                                let mut guard = state.lock().unwrap();
+                                guard.stop_seen = true;
+                                guard.stop_job = Some(job.clone());
+                            }
+                            IpcResponse::Ok {
+                                result: IpcResult::Stopped { job },
+                            }
+                        }
                         IpcRequest::Connect { .. }
                         | IpcRequest::ConnectTotp { .. }
                         | IpcRequest::Listen { .. }
@@ -110,6 +177,11 @@ fn spawn_fake_foreground_server(
                                 hold_connection_until_disconnect(&mut stream, &state).await;
                                 break;
                             }
+                            FgMode::HoldListenUntilRelease => IpcResponse::Error {
+                                error: mxcat_runtime::IpcError::invalid_request(
+                                    "unexpected job request in listen release mode",
+                                ),
+                            },
                             FgMode::StoreLockedHoldUnlock | FgMode::StoreLockedHoldAttach => {
                                 {
                                     let mut guard = state.lock().unwrap();
@@ -166,7 +238,9 @@ fn spawn_fake_foreground_server(
                                     },
                                 }
                             }
-                            FgMode::HoldRequest | FgMode::AttachNotFound => IpcResponse::Error {
+                            FgMode::HoldRequest
+                            | FgMode::HoldListenUntilRelease
+                            | FgMode::AttachNotFound => IpcResponse::Error {
                                 error: mxcat_runtime::IpcError::invalid_request(
                                     "unexpected Unlock in this test mode",
                                 ),
@@ -184,11 +258,11 @@ fn spawn_fake_foreground_server(
                                     error: mxcat_runtime::IpcError::not_found("job not found"),
                                 }
                             }
-                            FgMode::HoldRequest | FgMode::StoreLockedHoldUnlock => {
-                                IpcResponse::Ok {
-                                    result: IpcResult::Attached { job },
-                                }
-                            }
+                            FgMode::HoldRequest
+                            | FgMode::HoldListenUntilRelease
+                            | FgMode::StoreLockedHoldUnlock => IpcResponse::Ok {
+                                result: IpcResult::Attached { job },
+                            },
                         },
                         other => IpcResponse::Error {
                             error: mxcat_runtime::IpcError::invalid_request(format!(
@@ -252,6 +326,114 @@ fn foreground_held_request_signal_emits_interrupted_json() {
             state.lock().unwrap().disconnects >= 1
         }),
         "held foreground request connection was not closed on signal"
+    );
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn listen_held_request_signal_cleans_up_accepted_job() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_foreground_server(&rt, &env, "default", FgMode::HoldListenUntilRelease);
+    let session = ChildSession::spawn(
+        &env,
+        &[
+            "--json",
+            "listen",
+            "foo",
+            "-p",
+            "4096",
+            "--no-stun",
+            "--turn",
+            "off",
+        ],
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            state.lock().unwrap().request_seen
+        }),
+        "fake server did not receive Listen request"
+    );
+    assert_eq!(state.lock().unwrap().request_name.as_deref(), Some("foo"));
+    send_signal(session.child.id(), "INT");
+    std::thread::sleep(Duration::from_secs(1));
+    state.lock().unwrap().release_response = true;
+    let (status, stdout_rest, stderr) = session.finish(Duration::from_secs(8));
+    assert_eq!(status.code(), Some(130), "stderr: {stderr}");
+    assert!(stdout_rest.trim().is_empty(), "extra stdout: {stdout_rest}");
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(130));
+    let message = errors[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("l1") && message.contains("stopped"),
+        "message: {message}"
+    );
+    assert!(
+        !message.contains("no job was started"),
+        "must not claim no job started after request delivery: {message}"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            state.lock().unwrap().stop_seen
+        }),
+        "fake server did not receive Stop cleanup for accepted listener"
+    );
+    assert_eq!(state.lock().unwrap().stop_job.as_deref(), Some("l1"));
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn listen_held_request_signal_reports_uncertain_outcome_without_no_job_claim() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_foreground_server(&rt, &env, "default", FgMode::HoldRequest);
+    let session = ChildSession::spawn(
+        &env,
+        &[
+            "--json",
+            "listen",
+            "foo",
+            "-p",
+            "4096",
+            "--no-stun",
+            "--turn",
+            "off",
+        ],
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            state.lock().unwrap().request_seen
+        }),
+        "fake server did not receive Listen request"
+    );
+    send_signal(session.child.id(), "INT");
+    let (status, stdout_rest, stderr) = session.finish(Duration::from_secs(8));
+    assert_eq!(status.code(), Some(130), "stderr: {stderr}");
+    assert!(stdout_rest.trim().is_empty(), "extra stdout: {stdout_rest}");
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(130));
+    let message = errors[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("did not confirm") && message.contains("may still be active"),
+        "message: {message}"
+    );
+    assert!(
+        !message.contains("no job was started"),
+        "must not claim no job started while response is unknown: {message}"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            state.lock().unwrap().disconnects >= 1
+        }),
+        "held listen request connection was not closed on exit"
     );
     server.abort();
     let _ = std::fs::remove_file(socket);
