@@ -143,8 +143,33 @@ for dir in "$out1" "$out2"; do
             exit 1
             ;;
     esac
-    if [[ ! -f "$dir/metadata.txt" || ! -f "$dir/raw.log" || ! -f "$dir/summary.txt" ]]; then
+    if [[ ! -f "$dir/metadata.txt" || ! -f "$dir/raw.log" || ! -f "$dir/summary.txt" || ! -f "$dir/run.txt" ]]; then
         printf 'bench-loopback selftest: missing artifacts under %s\n' "$dir" >&2
+        exit 1
+    fi
+    if ! grep -qx 'BENCH_METRIC cycles=1' "$dir/raw.log"; then
+        printf 'bench-loopback selftest: raw log content missing under %s\n' "$dir" >&2
+        cat "$dir/raw.log" >&2
+        exit 1
+    fi
+    for expected in \
+        '# bench-loopback run' \
+        "metadata: $dir/metadata.txt" \
+        "raw log: $dir/raw.log" \
+        'started: 2026-01-01T00:00:00Z' \
+        'finished=2026-01-01T00:00:00Z' \
+        'exit_status=0'; do
+        if ! grep -Fqx -- "$expected" "$dir/run.txt"; then
+            printf 'bench-loopback selftest: run.txt missing %s under %s\n' \
+                "$expected" "$dir" >&2
+            cat "$dir/run.txt" >&2
+            exit 1
+        fi
+    done
+    if [[ "$(grep -c '^exit_status=' "$dir/run.txt")" != "1" ]]; then
+        printf 'bench-loopback selftest: run.txt has duplicate or missing exit_status under %s\n' \
+            "$dir" >&2
+        cat "$dir/run.txt" >&2
         exit 1
     fi
     mode="$(stat -c '%a' "$dir" 2>/dev/null || printf unknown)"

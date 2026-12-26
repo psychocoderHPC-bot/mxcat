@@ -523,6 +523,8 @@ mod backend {
     #[cfg(test)]
     struct FakeDataChannel {
         events: Mutex<VecDeque<DataChannelEvent>>,
+        pending_when_empty: bool,
+        close_count: std::sync::atomic::AtomicUsize,
     }
 
     #[cfg(test)]
@@ -530,6 +532,15 @@ mod backend {
         fn new(events: Vec<DataChannelEvent>) -> Self {
             Self {
                 events: Mutex::new(events.into()),
+                pending_when_empty: false,
+                close_count: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn new_open(events: Vec<DataChannelEvent>) -> Self {
+            Self {
+                pending_when_empty: true,
+                ..Self::new(events)
             }
         }
 
@@ -538,14 +549,24 @@ mod backend {
         }
 
         async fn poll(&self) -> Option<DataChannelEvent> {
-            self.events
+            let event = self
+                .events
                 .lock()
                 .expect("fake data channel mutex poisoned")
-                .pop_front()
+                .pop_front();
+            if event.is_none() && self.pending_when_empty {
+                std::future::pending::<()>().await;
+            }
+            event
         }
 
         async fn close(&self) -> Result<(), String> {
+            self.close_count.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+
+        fn close_count(&self) -> usize {
+            self.close_count.load(Ordering::SeqCst)
         }
     }
 
@@ -936,13 +957,6 @@ mod backend {
             }
         }
 
-        fn abort_all(&self) {
-            let handles = std::mem::take(&mut *self.handles.lock().expect("task mutex poisoned"));
-            for handle in handles {
-                handle.abort();
-            }
-        }
-
         async fn abort_and_await(&self) {
             let handles = std::mem::take(&mut *self.handles.lock().expect("task mutex poisoned"));
             for handle in &handles {
@@ -998,7 +1012,8 @@ mod backend {
     impl Drop for ChannelHandle {
         fn drop(&mut self) {
             self.inner.begin_shutdown(None);
-            self.tasks.abort_all();
+            // Let the writer and event pump observe cancellation so the event
+            // pump can finish its close_backend cleanup before exiting.
         }
     }
 
@@ -1553,6 +1568,33 @@ mod backend {
                 .expect("frame");
             assert_eq!(&frame[..], &[4, b'o', b'k']);
             assert_eq!(channel.inbound_queued_bytes(), 0);
+        }
+
+        #[tokio::test]
+        async fn dropping_open_channel_closes_backend() {
+            let fake = Arc::new(FakeDataChannel::new_open(vec![DataChannelEvent::OnOpen]));
+            let channel = Channel::from_fake(
+                ChannelKind::Stream { id: 4 },
+                Arc::clone(&fake),
+                ChannelConfig::default(),
+            )
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !channel.is_open() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("channel did not open");
+            assert_eq!(fake.close_count(), 0);
+            drop(channel);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while fake.close_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("dropping channel did not close backend");
         }
     }
 }

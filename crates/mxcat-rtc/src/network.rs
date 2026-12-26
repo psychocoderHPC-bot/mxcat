@@ -151,9 +151,11 @@ fn bounded_lookahead_last_at(
     }
 
     // `/`, `?`, `#` and `"` are invalid delimiters inside a malformed
-    // authority before `@`; scan the current token only.
+    // authority before `@`; scan the current token only. A run of quote
+    // delimiters can separate split credential fragments, so skip all
+    // consecutive quotes instead of only the first one.
     let mut end = authority_end;
-    if delimiter == b'"' {
+    while end < bytes.len() && bytes[end] == b'"' {
         end += 1;
     }
     let mut saw_at = false;
@@ -185,9 +187,16 @@ fn redact_uri_userinfo_text(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut index = 0;
+    let mut token_start = 0;
     while index < bytes.len() {
         let ch = text[index..].chars().next().expect("valid char boundary");
-        if !ch.is_ascii_alphabetic() || (index > 0 && is_uri_token_byte(bytes[index - 1])) {
+        let preceded_by_token = index > 0 && is_uri_token_byte(bytes[index - 1]);
+        if !preceded_by_token {
+            token_start = index;
+        }
+        if !ch.is_ascii_alphabetic()
+            || (preceded_by_token && bytes[token_start].is_ascii_alphabetic())
+        {
             out.push(ch);
             index += ch.len_utf8();
             continue;
@@ -200,8 +209,8 @@ fn redact_uri_userinfo_text(text: &str) -> String {
             scheme_end += 1;
         }
         if scheme_end >= bytes.len() || bytes[scheme_end] != b':' {
-            out.push(ch);
-            index += ch.len_utf8();
+            out.push_str(&text[index..scheme_end]);
+            index = scheme_end;
             continue;
         }
         let mut authority_start = scheme_end + 1;

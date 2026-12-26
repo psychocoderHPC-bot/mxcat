@@ -934,6 +934,51 @@ mod backend {
         }
     }
 
+    struct RemoteDescriptionGuard {
+        inner: Arc<RtcSessionInner>,
+        expected_fingerprint: DtlsFingerprint,
+        mutating: bool,
+        committed: bool,
+    }
+
+    impl RemoteDescriptionGuard {
+        fn reserve(
+            inner: &Arc<RtcSessionInner>,
+            expected_fingerprint: &DtlsFingerprint,
+        ) -> Result<Self, RtcError> {
+            inner.begin_remote_description(expected_fingerprint)?;
+            Ok(Self {
+                inner: Arc::clone(inner),
+                expected_fingerprint: expected_fingerprint.clone(),
+                mutating: false,
+                committed: false,
+            })
+        }
+
+        fn enter_mutating(&mut self) {
+            self.mutating = true;
+        }
+
+        fn commit(mut self) {
+            self.committed = true;
+        }
+    }
+
+    impl Drop for RemoteDescriptionGuard {
+        fn drop(&mut self) {
+            if self.committed {
+                return;
+            }
+            if self.mutating {
+                self.inner
+                    .fail_closed_remote_description_drop(&self.expected_fingerprint);
+            } else {
+                self.inner
+                    .abort_remote_description(&self.expected_fingerprint);
+            }
+        }
+    }
+
     const MAX_TRACKED_STREAM_IDS: usize = 4096;
 
     struct RemoteDescriptionState {
@@ -1871,6 +1916,42 @@ mod backend {
             self.abort_remote_description(expected_fingerprint);
             error
         }
+
+        fn fail_closed_remote_description_drop(
+            self: &Arc<Self>,
+            expected_fingerprint: &DtlsFingerprint,
+        ) {
+            tracing::error!(
+                "remote description future dropped after stack mutation; failing closed"
+            );
+            self.closed.store(true, Ordering::Release);
+            self.cancel.cancel();
+            {
+                let mut remote_state = self
+                    .remote
+                    .lock()
+                    .expect("remote description mutex poisoned");
+                if remote_state.expected_fingerprint.as_ref() == Some(expected_fingerprint) {
+                    remote_state.expected_fingerprint = None;
+                }
+                remote_state.early_candidates.clear();
+            }
+            {
+                let _state_guard = self.state_guard.lock().expect("state mutex poisoned");
+                if !matches!(
+                    *self.state_tx.borrow(),
+                    RtcConnectionState::Failed | RtcConnectionState::Closed
+                ) {
+                    self.state_tx.send_replace(RtcConnectionState::Failed);
+                }
+            }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let inner = Arc::clone(self);
+                handle.spawn(async move {
+                    let _ = inner.shutdown_with_state(RtcConnectionState::Failed).await;
+                });
+            }
+        }
     }
 
     impl Drop for RtcSessionInner {
@@ -2380,16 +2461,19 @@ mod backend {
             // remote description and start DTLS verification. Otherwise the first
             // connection callback can race the post-install store and report
             // "no expected remote DTLS fingerprint installed".
-            self.inner.begin_remote_description(expected_fingerprint)?;
+            let mut guard = RemoteDescriptionGuard::reserve(&self.inner, expected_fingerprint)?;
+            guard.enter_mutating();
             if let Err(err) = pc.set_remote_description(description).await {
                 // The stack can fail after partially applying the description
                 // and starting media/candidate processing, so the session must
                 // fail closed instead of releasing the reservation for retry.
                 let err = RtcError::InvalidSdp(err.to_string());
-                return Err(self
+                let err = self
                     .inner
                     .fail_remote_description_setup(expected_fingerprint, err)
-                    .await);
+                    .await;
+                guard.commit();
+                return Err(err);
             }
             // Prepare the listener answer and local description before marking
             // the remote description installed. A failure here leaves the
@@ -2424,10 +2508,12 @@ mod backend {
             let signal = match prepared {
                 Ok(signal) => signal,
                 Err(err) => {
-                    return Err(self
+                    let err = self
                         .inner
                         .fail_remote_description_setup(expected_fingerprint, err)
-                        .await);
+                        .await;
+                    guard.commit();
+                    return Err(err);
                 }
             };
             // Mark the remote description installed and drain queued early
@@ -2460,9 +2546,11 @@ mod backend {
                         .inner
                         .shutdown_with_state(RtcConnectionState::Failed)
                         .await;
+                    guard.commit();
                     return Err(RtcError::InvalidRemoteCandidate(err.to_string()));
                 }
             }
+            guard.commit();
             Ok(signal)
         }
 
@@ -3820,6 +3908,71 @@ mod backend {
                 Err(RtcError::UnsolicitedReoffer)
             ));
             let _ = session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn remote_description_guard_clears_pre_mutation_drop_and_fails_closed_post_mutation()
+        {
+            let connector = host_only_session(721, SessionRole::Connector).await;
+            let listener = host_only_session(721, SessionRole::Listener).await;
+            let offer = connector.create_offer().await.expect("offer");
+            let expected = offer.fingerprint.clone();
+
+            let timed_out = tokio::time::timeout(Duration::from_millis(10), async {
+                let _guard = RemoteDescriptionGuard::reserve(&listener.inner, &expected)
+                    .expect("reserve remote description");
+                std::future::pending::<()>().await;
+            })
+            .await;
+            assert!(
+                timed_out.is_err(),
+                "pending pre-mutation future must time out"
+            );
+            {
+                let remote_state = listener
+                    .inner
+                    .remote
+                    .lock()
+                    .expect("remote description mutex poisoned");
+                assert!(
+                    remote_state.expected_fingerprint.is_none(),
+                    "dropping before stack mutation must release the reservation"
+                );
+                assert!(!remote_state.installed);
+            }
+            assert!(!listener.inner.closed.load(Ordering::Acquire));
+            assert_ne!(listener.connection_state(), RtcConnectionState::Failed);
+
+            let timed_out = tokio::time::timeout(Duration::from_millis(10), async {
+                let mut guard = RemoteDescriptionGuard::reserve(&listener.inner, &expected)
+                    .expect("retry reservation after pre-mutation drop");
+                guard.enter_mutating();
+                std::future::pending::<()>().await;
+            })
+            .await;
+            assert!(
+                timed_out.is_err(),
+                "pending post-mutation future must time out"
+            );
+            wait_failed_closed(&listener).await;
+            assert_eq!(listener.connection_state(), RtcConnectionState::Failed);
+            assert!(listener.inner.closed.load(Ordering::Acquire));
+            {
+                let remote_state = listener
+                    .inner
+                    .remote
+                    .lock()
+                    .expect("remote description mutex poisoned");
+                assert!(remote_state.expected_fingerprint.is_none());
+                assert!(remote_state.early_candidates.is_empty());
+                assert!(!remote_state.installed);
+            }
+            assert!(matches!(
+                listener.inner.begin_remote_description(&expected),
+                Err(RtcError::Closed)
+            ));
+            let _ = listener.close().await;
+            let _ = connector.close().await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

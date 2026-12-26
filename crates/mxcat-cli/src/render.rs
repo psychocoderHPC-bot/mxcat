@@ -7,6 +7,7 @@
 //! the current IPC limitation instead of inventing prompt values, and doctor
 //! failures surface as a storage/daemon exit status after the check list.
 
+use mxcat_core::ExitStatus;
 use mxcat_runtime::{IpcError, IpcResult, SasEmojiInfo};
 
 use crate::cli::SignalingConfig;
@@ -118,7 +119,10 @@ pub fn approval_pending_message(
 #[must_use]
 pub fn error_event_from_ipc(error: &IpcError) -> ErrorEvent {
     let mut event = ErrorEvent::new(&error.code, escape_control(&error.message));
-    event.exit_status = error.exit_code();
+    event.exit_status = error
+        .exit_status_enum()
+        .filter(|status| *status != ExitStatus::Success)
+        .map_or(event.exit_status, |status| i32::from(status.code()));
     event.recovery = escape_control(
         &error
             .recovery

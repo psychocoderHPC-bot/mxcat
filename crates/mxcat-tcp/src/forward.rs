@@ -29,7 +29,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::budget::{DaemonQueueBudget, DirectionQueueBudget, SessionQueueBudget};
+use crate::budget::{
+    DaemonQueueBudget, DirectionQueueBudget, DirectionReservation, SessionQueueBudget,
+};
 use crate::session::SessionExpiry;
 use crate::stream_state::{
     EndpointRole, FlowWindow, HalfCloseState, QueueBudget, QueueLimitError, QueueScope,
@@ -797,6 +799,60 @@ fn fail_stream<T>(
     Err(error)
 }
 
+async fn reserve_chunk_slot(
+    shared: &Shared,
+    outbound: &OutboundSender,
+    len: usize,
+) -> Result<Option<DirectionReservation>, ForwardError> {
+    loop {
+        let session_notified = shared.session_budget.released_notify().notified();
+        let daemon_notified = shared.session_budget.daemon_released_notify().notified();
+        tokio::pin!(session_notified);
+        tokio::pin!(daemon_notified);
+        session_notified.as_mut().enable();
+        daemon_notified.as_mut().enable();
+
+        {
+            let mut state = shared.state.lock().await;
+            if shared.stop.is_cancelled() || state.half_close.is_closed() {
+                return Ok(None);
+            }
+            match state.outbound_budget.try_reserve(len) {
+                Ok(reservation) => {
+                    if let Err(error) = state.flow.consume_send_credit(len) {
+                        drop(reservation);
+                        return fail_stream(shared, outbound, CloseCode::Protocol, error.into());
+                    }
+                    if let Err(error) = state.half_close.enqueue_local_data(len) {
+                        drop(reservation);
+                        if error == StreamStateError::StreamClosed {
+                            return Ok(None);
+                        }
+                        return fail_stream(shared, outbound, CloseCode::Protocol, error.into());
+                    }
+                    return Ok(Some(reservation));
+                }
+                Err(error) if error.scope() == QueueScope::Stream => {
+                    return fail_stream(shared, outbound, CloseCode::Limit, error.into());
+                }
+                Err(_) => {}
+            }
+        }
+
+        tokio::select! {
+            biased;
+            () = shared.stop.cancelled() => return Ok(None),
+            _ = shared.transport_closed.closed() => {
+                shared.stop.cancel();
+                return Err(ForwardError::TransportClosed);
+            }
+            _ = &mut session_notified => {}
+            _ = &mut daemon_notified => {}
+        }
+        shared.check_expiry()?;
+    }
+}
+
 async fn send_ordered_frame(
     shared: &Shared,
     outbound: &OutboundSender,
@@ -911,11 +967,12 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
                 Ok(0) => {
                     let events = {
                         let mut state = shared.state.lock().await;
-                        if shared.stop.is_cancelled() {
+                        if shared.stop.is_cancelled() || state.half_close.is_closed() {
                             return shared.stop_result();
                         }
                         match state.half_close.on_local_eof() {
                             Ok(events) => events,
+                            Err(StreamStateError::StreamClosed) => return shared.stop_result(),
                             Err(error) => {
                                 return fail_stream(
                                     shared,
@@ -977,11 +1034,12 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
                 Ok(0) => {
                     let events = {
                         let mut state = shared.state.lock().await;
-                        if shared.stop.is_cancelled() {
+                        if shared.stop.is_cancelled() || state.half_close.is_closed() {
                             return shared.stop_result();
                         }
                         match state.half_close.on_local_eof() {
                             Ok(events) => events,
+                            Err(StreamStateError::StreamClosed) => return shared.stop_result(),
                             Err(error) => {
                                 return fail_stream(
                                     shared,
@@ -1011,26 +1069,8 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
         for chunk in chunks {
             shared.check_expiry()?;
             let len = chunk.len();
-            let reservation = {
-                let mut state = shared.state.lock().await;
-                if shared.stop.is_cancelled() {
-                    return shared.stop_result();
-                }
-                let reservation = match state.outbound_budget.try_reserve(len) {
-                    Ok(reservation) => reservation,
-                    Err(error) => {
-                        return fail_stream(shared, outbound, CloseCode::Limit, error.into());
-                    }
-                };
-                if let Err(error) = state.flow.consume_send_credit(len) {
-                    drop(reservation);
-                    return fail_stream(shared, outbound, CloseCode::Protocol, error.into());
-                }
-                if let Err(error) = state.half_close.enqueue_local_data(len) {
-                    drop(reservation);
-                    return fail_stream(shared, outbound, CloseCode::Protocol, error.into());
-                }
-                reservation
+            let Some(reservation) = reserve_chunk_slot(shared, outbound, len).await? else {
+                return shared.stop_result();
             };
 
             let frame = Frame::Data(chunk.to_vec());
@@ -1042,10 +1082,7 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
 
             let events = {
                 let mut state = shared.state.lock().await;
-                if shared.stop.is_cancelled() {
-                    return shared.stop_result();
-                }
-                if state.half_close.is_closed() {
+                if shared.stop.is_cancelled() || state.half_close.is_closed() {
                     return shared.stop_result();
                 }
                 match state.half_close.on_local_data_sent(len) {
@@ -1094,15 +1131,15 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
         if remote_fin_pending && current.is_none() && pending.is_empty() {
             let events = {
                 let mut state = shared.state.lock().await;
-                if shared.stop.is_cancelled() {
+                if shared.stop.is_cancelled() || state.half_close.is_closed() {
                     return shared.stop_result();
                 }
-                state.half_close.on_remote_fin()
-            };
-            let events = match events {
-                Ok(events) => events,
-                Err(error) => {
-                    return fail_stream(shared, outbound, CloseCode::Protocol, error.into());
+                match state.half_close.on_remote_fin() {
+                    Ok(events) => events,
+                    Err(StreamStateError::StreamClosed) => return shared.stop_result(),
+                    Err(error) => {
+                        return fail_stream(shared, outbound, CloseCode::Protocol, error.into());
+                    }
                 }
             };
             let send_ack = events.contains(&StreamEvent::SendFinAck);
@@ -1241,8 +1278,8 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                     {
                         let mut state = shared.state.lock().await;
                         let _ = state.half_close.on_session_loss();
+                        shared.stop.cancel();
                     }
-                    shared.stop.cancel();
                     return Err(ForwardError::TransportClosed);
                 };
                 if let Err(error) = frame.validate(limits) {
@@ -1267,13 +1304,15 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                         let len = payload.len();
                         let accepted = {
                             let mut state = shared.state.lock().await;
-                            if shared.stop.is_cancelled() {
+                            if shared.stop.is_cancelled() || state.half_close.is_closed() {
                                 return shared.stop_result();
                             }
-                            if let Err(error) = state.half_close.on_remote_data(len) {
-                                Err(ForwardError::from(error))
-                            } else {
-                                state.flow.accept_data(len).map_err(ForwardError::from)
+                            match state.half_close.on_remote_data(len) {
+                                Ok(()) => state.flow.accept_data(len).map_err(ForwardError::from),
+                                Err(StreamStateError::StreamClosed) => {
+                                    return shared.stop_result();
+                                }
+                                Err(error) => Err(ForwardError::from(error)),
                             }
                         };
                         if let Err(error) = accepted {
@@ -1305,25 +1344,31 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                     Frame::FinAck => {
                         let events = {
                             let mut state = shared.state.lock().await;
-                            if shared.stop.is_cancelled() {
+                            if shared.stop.is_cancelled() || state.half_close.is_closed() {
                                 return shared.stop_result();
                             }
-                            state.half_close.on_fin_ack()
-                        };
-                        let events = match events {
-                            Ok(events) => events,
-                            Err(error) => {
-                                return fail_stream(
-                                    shared,
-                                    outbound,
-                                    CloseCode::Protocol,
-                                    error.into(),
-                                );
+                            match state.half_close.on_fin_ack() {
+                                Ok(events) => {
+                                    if events.contains(&StreamEvent::Close) {
+                                        shared.graceful.store(true, Ordering::SeqCst);
+                                        shared.stop.cancel();
+                                    }
+                                    events
+                                }
+                                Err(StreamStateError::StreamClosed) => {
+                                    return shared.stop_result();
+                                }
+                                Err(error) => {
+                                    return fail_stream(
+                                        shared,
+                                        outbound,
+                                        CloseCode::Protocol,
+                                        error.into(),
+                                    );
+                                }
                             }
                         };
                         if events.contains(&StreamEvent::Close) {
-                            shared.graceful.store(true, Ordering::SeqCst);
-                            shared.stop.cancel();
                             return Ok(());
                         }
                     }
@@ -1331,8 +1376,8 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                         {
                             let mut state = shared.state.lock().await;
                             let _ = state.half_close.on_reset();
+                            shared.stop.cancel();
                         }
-                        shared.stop.cancel();
                         return Err(ForwardError::Reset(code));
                     }
                     Frame::Open { .. } | Frame::OpenOk { .. } | Frame::OpenErr(_) => {
@@ -1354,16 +1399,19 @@ mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn queued_data_observing_concurrent_reset_does_not_queue_protocol_reset() {
-        let config = StreamConfig {
-            initial_receive_window: 16,
-            max_data_payload: 16,
-            ..StreamConfig::default()
-        };
+    struct ForwardHarness {
+        shared: Shared,
+        control: Arc<OutboundControl>,
+        outbound: OutboundSender,
+        data_rx: mpsc::Receiver<DataRequest>,
+        _transport_closed_rx: mpsc::Receiver<Frame>,
+        _session_reservation: crate::budget::SessionBudgetGuard,
+    }
+
+    fn forward_harness(config: StreamConfig) -> ForwardHarness {
         let daemon = DaemonQueueBudget::new(&config).expect("daemon budget");
         let session_budget = SessionQueueBudget::new(&config, daemon).expect("session budget");
-        let _session_reservation = session_budget
+        let session_reservation = session_budget
             .reserve(config.initial_receive_window as usize)
             .expect("session reserve");
         let outbound_budget =
@@ -1374,7 +1422,7 @@ mod tests {
             .try_reserve(config.initial_receive_window as usize)
             .expect("inbound reserve");
         let cancel = CancellationToken::new();
-        let (transport_closed, _transport_closed_rx) = mpsc::channel::<Frame>(1);
+        let (transport_closed, transport_closed_rx) = mpsc::channel::<Frame>(1);
         let shared = Shared {
             state: Mutex::new(SharedState {
                 flow: FlowWindow::new(config.initial_receive_window),
@@ -1391,11 +1439,35 @@ mod tests {
             transport_closed,
         };
         let control = Arc::new(OutboundControl::new());
-        let (data_tx, mut data_rx) = mpsc::channel::<DataRequest>(1);
+        let (data_tx, data_rx) = mpsc::channel::<DataRequest>(1);
         let outbound = OutboundSender {
             control: Arc::clone(&control),
             data: data_tx,
         };
+        ForwardHarness {
+            shared,
+            control,
+            outbound,
+            data_rx,
+            _transport_closed_rx: transport_closed_rx,
+            _session_reservation: session_reservation,
+        }
+    }
+
+    async fn run_queued_data_concurrent_reset_case(extra_yield: bool) {
+        let config = StreamConfig {
+            initial_receive_window: 16,
+            max_data_payload: 16,
+            ..StreamConfig::default()
+        };
+        let ForwardHarness {
+            shared,
+            control,
+            outbound,
+            mut data_rx,
+            _transport_closed_rx,
+            _session_reservation,
+        } = forward_harness(config);
         let (mut client, mut tcp_read) = tokio::io::duplex(64);
         client.write_all(b"x").await.expect("write request");
         let max_chunk = max_chunk_len(config.max_data_payload).expect("chunk size");
@@ -1405,11 +1477,17 @@ mod tests {
             let mut state = shared.state.lock().await;
             request.ack.send(()).expect("ack queued DATA");
             tokio::task::yield_now().await;
+            if extra_yield {
+                tokio::task::yield_now().await;
+            }
             let _ = state.half_close.on_reset();
             drop(state);
             // Let the uplink observe the terminal half-close state before
             // stop cancellation, matching the production reset ordering.
             tokio::task::yield_now().await;
+            if extra_yield {
+                tokio::task::yield_now().await;
+            }
             shared.stop.cancel();
         };
         let (result, ()) = tokio::join!(
@@ -1421,5 +1499,88 @@ mod tests {
             !control.has_reset(),
             "concurrent peer RESET must not trigger a protocol RESET"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_data_observing_concurrent_reset_does_not_queue_protocol_reset() {
+        run_queued_data_concurrent_reset_case(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_teardown_stress_does_not_queue_spurious_reset() {
+        for iteration in 0..64 {
+            run_queued_data_concurrent_reset_case(iteration % 2 == 0).await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn terminal_half_close_on_enqueue_path_does_not_queue_reset() {
+        let config = StreamConfig {
+            initial_receive_window: 16,
+            max_data_payload: 16,
+            ..StreamConfig::default()
+        };
+        let ForwardHarness {
+            shared,
+            control,
+            outbound,
+            _transport_closed_rx,
+            _session_reservation,
+            ..
+        } = forward_harness(config);
+        {
+            let mut state = shared.state.lock().await;
+            let _ = state.half_close.on_reset();
+        }
+        let (mut client, mut tcp_read) = tokio::io::duplex(64);
+        client.write_all(b"x").await.expect("write request");
+        let max_chunk = max_chunk_len(config.max_data_payload).expect("chunk size");
+        let result = tcp_to_transport(&shared, &mut tcp_read, &outbound, config, max_chunk).await;
+        assert!(result.is_ok(), "unexpected uplink result: {result:?}");
+        assert!(
+            !control.has_reset(),
+            "terminal half-close must not trigger a protocol RESET"
+        );
+    }
+
+    async fn run_terminal_eof_case(consume_send_credit: bool) {
+        let config = StreamConfig {
+            initial_receive_window: 16,
+            max_data_payload: 16,
+            ..StreamConfig::default()
+        };
+        let ForwardHarness {
+            shared,
+            control,
+            outbound,
+            _transport_closed_rx,
+            _session_reservation,
+            ..
+        } = forward_harness(config);
+        {
+            let mut state = shared.state.lock().await;
+            let _ = state.half_close.on_reset();
+            if consume_send_credit {
+                state
+                    .flow
+                    .consume_send_credit(config.initial_receive_window as usize)
+                    .expect("consume send credit");
+            }
+        }
+        let (mut client, mut tcp_read) = tokio::io::duplex(64);
+        client.shutdown().await.expect("shutdown client write half");
+        let max_chunk = max_chunk_len(config.max_data_payload).expect("chunk size");
+        let result = tcp_to_transport(&shared, &mut tcp_read, &outbound, config, max_chunk).await;
+        assert!(result.is_ok(), "unexpected uplink result: {result:?}");
+        assert!(
+            !control.has_reset(),
+            "terminal half-close must not trigger a protocol RESET on EOF"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn terminal_half_close_on_eof_paths_does_not_queue_reset() {
+        run_terminal_eof_case(false).await;
+        run_terminal_eof_case(true).await;
     }
 }

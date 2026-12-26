@@ -189,7 +189,6 @@ set +e
 status="${PIPESTATUS[0]}"
 set -e
 
-printf 'exit_status=%s\n' "$status" >"$out/run.txt"
 grep -E '^BENCH_(METRIC|NOTE) ' "$out/raw.log" >"$out/summary.txt" || true
 {
     printf 'finished=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"

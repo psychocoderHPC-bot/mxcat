@@ -246,14 +246,38 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Install pinned gitleaks
         run: |
           curl -fsSL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
             https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
-      - name: Scan checked-out repository for secrets
-        run: '"$RUNNER_TEMP/gitleaks" dir --no-banner --redact --exit-code 1 .'
+      - name: Scan commit history for secrets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          range=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            if git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              range="${PR_BASE_SHA}..HEAD"
+            fi
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] \
+              && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            if git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              range="${PUSH_BEFORE_SHA}..HEAD"
+            fi
+          fi
+          if [ -n "$range" ]; then
+            "$RUNNER_TEMP/gitleaks" git --no-banner --redact --exit-code 1 \
+              --log-opts="$range" .
+          else
+            "$RUNNER_TEMP/gitleaks" git --no-banner --redact --exit-code 1 \
+              --log-opts="HEAD" .
+          fi
 
   android-arm64:
     name: Android arm64 compile probe
@@ -403,7 +427,9 @@ jobs:
             --feature-set "default-features (local-signaling off)" \
             --out "$RUNNER_TEMP/local-signaling-off.json"
       - name: Test local signaling crates with feature off
-        run: cargo test -p mxcat-core -p mxcat-protocol -p mxcat-local -p mxcat-rtc --locked --offline
+        run: |
+          cargo test -p mxcat-core -p mxcat-protocol -p mxcat-local -p mxcat-rtc --locked --offline
+          cargo test -p mxcat-runtime --locked --offline --test local_signaling_off
       - name: Record local signaling summary
         if: always()
         run: |
@@ -447,7 +473,7 @@ jobs:
         run: |
           cargo build -p mxcat-cli --features local-signaling --locked --offline --bin mxcat
           cargo test -p mxcat-cli --features local-signaling --locked --offline
-          cargo test -p mxcat-runtime --features local-signaling,webrtc-backend --locked --offline --test local_signaling --test local_signaling_off
+          cargo test -p mxcat-runtime --features local-signaling,webrtc-backend --locked --offline --test local_signaling
       - name: Run direct loopback test matrix
         if: steps.feature.outputs.present == 'true'
         run: |
@@ -767,8 +793,15 @@ jobs:
       - name: Run 2FA feature-on matrix
         if: steps.feature.outputs.present == 'true'
         run: |
-          args=(--suite all --crate-tests-passed --runtime-cli-tests-passed --require-cli
+          args=(--suite all --crate-tests-passed
             --out "$RUNNER_TEMP/2fa-artifacts/matrix-on.json")
+          if [ "${{ steps.feature.outputs.cli }}" = "true" ]; then
+            args+=(--require-cli)
+          fi
+          if [ "${{ steps.feature.outputs.cli }}" = "true" ] \
+              && [ "${{ steps.feature.outputs.runtime }}" = "true" ]; then
+            args+=(--runtime-cli-tests-passed)
+          fi
           bin="$RUNNER_TEMP/2fa-bin/mxcat-all"
           if [ -x "$bin" ]; then
             args+=(--bin "$bin" \
