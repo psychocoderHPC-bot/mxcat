@@ -297,10 +297,13 @@ impl TotpService {
     pub(crate) fn authorizer_for(
         &self,
         _service: &ServiceName,
-        _existing: Option<TotpAuthorizer>,
+        mut existing: Option<TotpAuthorizer>,
         _approved_peers: impl IntoIterator<Item = (mxcat_core::DeviceId, String)>,
         _now_mono_ms: u64,
     ) -> Result<TotpAuthorizer, TotpRuntimeError> {
+        if let Some(authorizer) = existing.as_mut() {
+            authorizer.invalidate_all();
+        }
         Err(TotpRuntimeError::Unsupported)
     }
 }

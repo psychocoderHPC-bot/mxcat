@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mxcat_core::model::{PeerApproval, PeerVerification};
 use mxcat_core::{
-    AuthorizationMethod, ChallengeId, DeviceId, FactorGeneration, Generation, PolicyGeneration,
-    ServiceName, SessionId, TotpAdmissionRecheck, TotpAuthorizer, TotpBinding, TotpCode,
-    TotpConnectionId, TotpFactorName, TotpInstallationId, TotpRecheckOutcome, TotpResponse,
-    TotpResponseOutcome, TotpVerifier, VerifiedPeer, VerifiedSessionContext,
+    AuthorizationMethod, AuthorizedSession, ChallengeId, DeviceId, FactorGeneration, Generation,
+    PolicyGeneration, ServiceName, SessionId, TotpAdmissionRecheck, TotpAuthorizer, TotpBinding,
+    TotpCode, TotpConnectionId, TotpFactorName, TotpInstallationId, TotpRecheckOutcome,
+    TotpResponse, TotpResponseOutcome, TotpVerifier, VerifiedPeer, VerifiedSessionContext,
 };
 use mxcat_totp::TotpSeed;
 use totp_rs::{Algorithm, Builder, Secret};
@@ -3638,4 +3638,149 @@ fn guard_rejects_incomplete_vault_envelopes_and_wrapped_key_backup() {
     );
     fs::remove_file(&backup_path).expect("remove wrapped-key backup");
     check("other").expect("baseline after removing wrapped-key backup");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mint_authorizer_capability(
+    service: &TotpService,
+    authorizer: &mut TotpAuthorizer,
+    service_name: &ServiceName,
+    peer: &VerifiedPeer,
+    seed: [u8; 20],
+    now_unix: u64,
+    session_seed: u8,
+    challenge_seed: u8,
+) -> (SessionId, AuthorizedSession) {
+    let session = SessionId::from_bytes([session_seed; 16]);
+    let context = VerifiedSessionContext::new(
+        session.clone(),
+        Generation::new(1).expect("generation"),
+        peer.clone(),
+        true,
+        AuthorizationMethod::TotpV1,
+    )
+    .expect("context");
+    let challenge = ChallengeId::from_bytes([challenge_seed; 16]);
+    authorizer
+        .begin(
+            context,
+            service_name.clone(),
+            TotpConnectionId::from_bytes([challenge_seed.wrapping_add(1); 16]),
+            challenge.clone(),
+            mxcat_core::lease::MonotonicMs::from_millis(0),
+        )
+        .expect("begin");
+    let mut verifier = TestVerifier { service, now_unix };
+    let mut recheck = AlwaysValidRecheck;
+    let response = TotpResponse::new(
+        session.clone(),
+        challenge,
+        TotpCode::parse(&code_for(seed, now_unix)).expect("code"),
+    )
+    .expect("response");
+    let outcome = authorizer.respond(
+        &response,
+        mxcat_core::lease::MonotonicMs::from_millis(10),
+        &mut verifier,
+        &mut recheck,
+    );
+    let TotpResponseOutcome::Approved { capability, .. } = outcome else {
+        panic!("expected approved mint, got {outcome:?}");
+    };
+    (session, capability)
+}
+
+#[test]
+fn authorizer_for_rebind_invalidates_issued_capabilities() {
+    let env = TestEnv::new("authorizer-rebind");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let seed = confirm_new_profile(&service, "work", now, 8);
+    let service_name = ServiceName::new("opencode").expect("service");
+    let _ = service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("bind");
+    let peer = verified_peer("PEER1");
+    let peers = vec![(peer.device_id().clone(), peer.key_fingerprint().to_owned())];
+    let mut authorizer = service
+        .authorizer_for(&service_name, None, peers.clone(), 0)
+        .expect("authorizer");
+    let (session, capability) = mint_authorizer_capability(
+        &service,
+        &mut authorizer,
+        &service_name,
+        &peer,
+        seed,
+        now + 30,
+        1,
+        3,
+    );
+    assert!(capability.is_live());
+    assert!(authorizer.issued_session(&session).is_some());
+    // Unchanged policy and binding still reuse the existing authorizer and
+    // keep issued capabilities live.
+    let authorizer = service
+        .authorizer_for(&service_name, Some(authorizer), peers.clone(), 0)
+        .expect("reused authorizer");
+    assert!(capability.is_live());
+    assert!(authorizer.issued_session(&session).is_some());
+    // Rebind advances the policy generation and changes the binding.
+    let reauth = SecretText::new(TEST_PASSPHRASE);
+    let (binding, generation) = service
+        .bind_factor(&service_name, "work", Some(&reauth), 0)
+        .expect("rebind");
+    assert_eq!(generation, 2);
+    assert_eq!(binding.policy_generation().get(), 2);
+    let rebuilt = service
+        .authorizer_for(&service_name, Some(authorizer), peers, 0)
+        .expect("rebuilt authorizer");
+    assert!(
+        !capability.is_live(),
+        "old issued capability must be invalidated when the binding changes"
+    );
+    assert_eq!(rebuilt.live_session_count(), 0);
+    assert!(rebuilt.issued_session(&session).is_none());
+    assert_eq!(rebuilt.policy_generation().get(), 2);
+}
+
+#[test]
+fn authorizer_for_early_error_invalidates_existing_capabilities() {
+    let env = TestEnv::new("authorizer-early-error");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let seed = confirm_new_profile(&service, "work", now, 8);
+    let service_name = ServiceName::new("opencode").expect("service");
+    let _ = service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("bind");
+    let peer = verified_peer("PEER1");
+    let peers = vec![(peer.device_id().clone(), peer.key_fingerprint().to_owned())];
+    let mut authorizer = service
+        .authorizer_for(&service_name, None, peers.clone(), 0)
+        .expect("authorizer");
+    let (_session, capability) = mint_authorizer_capability(
+        &service,
+        &mut authorizer,
+        &service_name,
+        &peer,
+        seed,
+        now + 30,
+        5,
+        9,
+    );
+    assert!(capability.is_live());
+    let reauth = SecretText::new(TEST_PASSPHRASE);
+    service
+        .unbind_service(&service_name, Some(&reauth), true, 0)
+        .expect("unbind");
+    assert_eq!(
+        service
+            .authorizer_for(&service_name, Some(authorizer), peers, 0)
+            .unwrap_err(),
+        TotpRuntimeError::SecretMissing
+    );
+    assert!(
+        !capability.is_live(),
+        "early authorizer setup errors must invalidate existing capabilities"
+    );
 }

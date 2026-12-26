@@ -2633,11 +2633,11 @@ impl TotpService {
     pub(crate) fn authorizer_for(
         &self,
         service: &ServiceName,
-        existing: Option<TotpAuthorizer>,
+        mut existing: Option<TotpAuthorizer>,
         approved_peers: impl IntoIterator<Item = (DeviceId, String)>,
         now_mono_ms: u64,
     ) -> Result<TotpAuthorizer, TotpRuntimeError> {
-        let binding = self.transact(now_mono_ms, |_inner, data, _gen, _key| {
+        let binding = match self.transact(now_mono_ms, |_inner, data, _gen, _key| {
             let record = data
                 .binding_for_service(service.as_str())
                 .ok_or(TotpRuntimeError::SecretMissing)?
@@ -2649,19 +2649,32 @@ impl TotpService {
                 return Err(TotpRuntimeError::SecretMissing);
             }
             Ok((core_binding(data, &record)?, false))
-        })?;
+        }) {
+            Ok(binding) => binding,
+            Err(error) => {
+                if let Some(authorizer) = existing.as_mut() {
+                    authorizer.invalidate_all();
+                }
+                return Err(error);
+            }
+        };
         let peers: Vec<(DeviceId, String)> = approved_peers.into_iter().collect();
-        let policy = TotpListenerPolicy::new(binding)
-            .map_err(|_| TotpRuntimeError::Incompatible)?
-            .with_approved_peers(peers);
-        if let Some(mut authorizer) = existing
-            && authorizer.policy_binding() == policy.binding()
-        {
-            if authorizer.policy() == &policy {
+        let policy = match TotpListenerPolicy::new(binding) {
+            Ok(policy) => policy.with_approved_peers(peers),
+            Err(_) => {
+                if let Some(authorizer) = existing.as_mut() {
+                    authorizer.invalidate_all();
+                }
+                return Err(TotpRuntimeError::Incompatible);
+            }
+        };
+        if let Some(mut authorizer) = existing {
+            if authorizer.policy_binding() == policy.binding() && authorizer.policy() == &policy {
                 return Ok(authorizer);
             }
-            // Approval bindings changed: fail closed by dropping every pending
-            // attempt and invalidating issued capabilities before rebuilding.
+            // Binding or approval policy changed: fail closed by dropping every
+            // pending attempt and invalidating issued capabilities before
+            // rebuilding.
             authorizer.invalidate_all();
         }
         TotpAuthorizer::new(policy).map_err(|_| TotpRuntimeError::Incompatible)

@@ -21,7 +21,7 @@ use crate::cli::Shell;
 use crate::config::{
     CONFIG_INVALID, CONFIG_NOT_FOUND, ENV_FORBIDDEN, ENV_INVALID, INVALID_SETTINGS,
 };
-use crate::render::escape_control;
+use crate::render::{escape_control, is_bidi_format_control};
 
 /// Version of the newline-delimited JSON event schema.
 pub const JSON_SCHEMA_VERSION: u8 = 1;
@@ -355,7 +355,7 @@ fn escape_human_lines(value: &str) -> String {
     for ch in value.chars() {
         if ch == '\n' {
             escaped.push(ch);
-        } else if ch.is_control() {
+        } else if ch.is_control() || is_bidi_format_control(ch) {
             let code = ch as u32;
             if code <= 0x7f {
                 escaped.push_str(&format!("\\x{code:02x}"));

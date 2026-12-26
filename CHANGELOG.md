@@ -42,6 +42,7 @@ All notable changes to mxcat are recorded in this file. Release status: pre-rele
 
 ### Fixed
 
+- Foreground daemon signal handling keeps the SIGINT/SIGTERM listener alive for the runtime lifetime instead of dropping Tokio signal streams after the first delivery; the first signal still cancels the graceful shutdown token, a second signal during a blocked shutdown force-exits promptly with 130/143, and the untracked listener cannot hold `Shutdown::shutdown` open.
 - Runtime RTC session drivers apply `SessionCmd::RemoteCandidates` at every connector and listener stage, including wait-connected and control-handshake waits, and buffer listener candidates that arrive before the driver starts; a loopback regression test gates on remote candidate delivery.
 - RTC raw data-channel frames are capped at 16 KiB including the one-byte DATA opcode; the runtime negotiates and sets a 16383-byte RTC DATA payload ceiling, with boundary tests for the 16 KiB encoded frame and strict raw-limit channel round trip.
 - Listen/connect verification handles owner-cross-signed targets such as an existing Element session while trust, approval, and access checks still require full verification; unverified non-cross-signed targets remain rejected.
