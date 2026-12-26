@@ -197,8 +197,27 @@ STUB
 cat >"$stub_bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -n "${CARGO_STUB_LOG:-}" ]]; then
+  printf '%s\n' "$*" >>"$CARGO_STUB_LOG"
+fi
 case "${1:-}" in
   metadata)
+    manifest_path=""
+    has_features=0
+    prev=""
+    for arg in "$@"; do
+      case "$arg" in
+        --features|--features=*) has_features=1 ;;
+      esac
+      if [[ "$prev" == "--manifest-path" ]]; then
+        manifest_path="$arg"
+      fi
+      prev="$arg"
+    done
+    if [[ "$has_features" == 1 && "$manifest_path" != */crates/mxcat-cli/Cargo.toml ]]; then
+      printf 'cargo stub: metadata --features requires package manifest path: %s\n' "$*" >&2
+      exit 1
+    fi
     cat "$CARGO_STUB_METADATA"
     ;;
   tree)
@@ -328,6 +347,64 @@ license_entries="$(tar -tzf "$licenses_tar")"
 grep -q 'texts/GPL-2\.0-only\.txt' <<<"$license_entries"
 if grep -q 'Classpath-exception-2\.0' <<<"$license_entries"; then
   printf 'package-release selftest: WITH exception produced a license text file\n' >&2
+  exit 1
+fi
+
+package_feature_run() {
+  local label="$1"
+  local expected_notice="$2"
+  shift 2
+  local out_dir="$work/out-$label"
+  local cargo_log="$work/$label.cargo.log"
+  PATH="$stub_bin:$PATH" \
+  CARGO_STUB_METADATA="$work/metadata.json" \
+  CARGO_STUB_TREE="$work/tree.txt" \
+  CARGO_STUB_LOG="$cargo_log" \
+    bash "$release_script" --allow-untagged --allow-dirty --source-ref HEAD \
+    --target x86_64-unknown-linux-musl --binary "$work/fake-elf" \
+    --output-dir "$out_dir" "$@" \
+    >"$work/$label.stdout" 2>"$work/$label.stderr"
+
+  notices="$out_dir/THIRD-PARTY-NOTICES-x86_64-unknown-linux-musl.md"
+  grep -Fq -- "$expected_notice" "$notices"
+  local checksums="$out_dir/SHA256SUMS-x86_64-unknown-linux-musl"
+  for artifact in \
+    mxcat-0.1.0.tar.gz \
+    mxcat-0.1.0-x86_64-unknown-linux-musl.tar.gz \
+    mxcat-0.1.0-licenses-x86_64-unknown-linux-musl.tar.gz \
+    mxcat.1 \
+    THIRD-PARTY-NOTICES-x86_64-unknown-linux-musl.md; do
+    if ! grep -Fq -- "$artifact" "$checksums"; then
+      printf 'package-release selftest: %s checksums lack %s\n' "$label" "$artifact" >&2
+      cat "$checksums" >&2
+      exit 1
+    fi
+  done
+  (cd "$out_dir" && sha256sum -c SHA256SUMS-x86_64-unknown-linux-musl >/dev/null)
+}
+
+package_feature_run "features-local-signaling" "features local-signaling" \
+  --features local-signaling
+if ! grep -F -- 'metadata' "$work/features-local-signaling.cargo.log" | grep -Fq -- '--features local-signaling'; then
+  printf 'package-release selftest: metadata invocation lacked --features local-signaling\n' >&2
+  cat "$work/features-local-signaling.cargo.log" >&2
+  exit 1
+fi
+if ! grep -F -- 'metadata' "$work/features-local-signaling.cargo.log" | grep -Fq -- '--manifest-path'; then
+  printf 'package-release selftest: metadata invocation lacked --manifest-path\n' >&2
+  cat "$work/features-local-signaling.cargo.log" >&2
+  exit 1
+fi
+if ! grep -F -- 'tree' "$work/features-local-signaling.cargo.log" | grep -Fq -- '--features local-signaling'; then
+  printf 'package-release selftest: tree invocation lacked --features local-signaling\n' >&2
+  cat "$work/features-local-signaling.cargo.log" >&2
+  exit 1
+fi
+
+package_feature_run "all-features" "all features" --all-features
+if ! grep -F -- 'metadata' "$work/all-features.cargo.log" | grep -Fq -- '--all-features'; then
+  printf 'package-release selftest: metadata invocation lacked --all-features\n' >&2
+  cat "$work/all-features.cargo.log" >&2
   exit 1
 fi
 

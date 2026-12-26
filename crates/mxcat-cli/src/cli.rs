@@ -2104,7 +2104,7 @@ fn validate_homeserver_url(raw: &str) -> Result<String, CliError> {
     let invalid = |detail: &str| {
         CliError::new(
             INVALID_ARGUMENT,
-            format!("invalid homeserver URL {raw:?}: {detail}"),
+            format!("invalid homeserver URL: {detail}"),
         )
     };
     if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -2159,10 +2159,7 @@ fn validate_login_homeserver(user: &str, raw: &str) -> Result<String, CliError> 
         )
     })?;
     resolve_explicit_homeserver(&server, &homeserver).map_err(|error| {
-        CliError::new(
-            INVALID_ARGUMENT,
-            format!("invalid homeserver URL {homeserver:?}: {error}"),
-        )
+        CliError::new(INVALID_ARGUMENT, format!("invalid homeserver URL: {error}"))
     })?;
     Ok(homeserver)
 }
@@ -2219,7 +2216,7 @@ fn parse_port_with(raw: &str, allow_zero: bool) -> Result<u16, CliError> {
     let invalid = || {
         CliError::new(
             INVALID_ENDPOINT,
-            format!("port {raw:?} must be a decimal integer in {range}"),
+            format!("port must be a decimal integer in {range}"),
         )
     };
     if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -2403,7 +2400,7 @@ fn parse_host_and_port(
     if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(CliError::new(
             INVALID_ENDPOINT,
-            format!("{context} {raw:?} must not contain whitespace or control characters"),
+            format!("{context} must not contain whitespace or control characters"),
         ));
     }
     if raw.bytes().any(|byte| {
@@ -2415,7 +2412,7 @@ fn parse_host_and_port(
         return Err(CliError::new(
             INVALID_ENDPOINT,
             format!(
-                "{context} {raw:?} must not contain URLs, credentials, paths, CIDR prefixes, zone IDs or wildcards"
+                "{context} must not contain URLs, credentials, paths, CIDR prefixes, zone IDs or wildcards"
             ),
         ));
     }
@@ -2424,7 +2421,7 @@ fn parse_host_and_port(
         let Some(close) = after_open.find(']') else {
             return Err(CliError::new(
                 INVALID_ENDPOINT,
-                format!("{context} {raw:?} has an unterminated bracketed IPv6 address"),
+                format!("{context} has an unterminated bracketed IPv6 address"),
             ));
         };
         let inside = &after_open[..close];
@@ -2432,13 +2429,13 @@ fn parse_host_and_port(
         if inside.is_empty() || inside.contains('[') || inside.contains(']') {
             return Err(CliError::new(
                 INVALID_ENDPOINT,
-                format!("{context} {raw:?} has an invalid bracketed IPv6 address"),
+                format!("{context} has an invalid bracketed IPv6 address"),
             ));
         }
         let v6: Ipv6Addr = inside.parse().map_err(|_| {
             CliError::new(
                 INVALID_ENDPOINT,
-                format!("{context} {raw:?} does not contain a valid IPv6 address in brackets"),
+                format!("{context} does not contain a valid IPv6 address in brackets"),
             )
         })?;
         let host = ParsedHost::Ip(normalize_ip(IpAddr::V6(v6)));
@@ -2446,7 +2443,7 @@ fn parse_host_and_port(
             if require_port {
                 return Err(CliError::new(
                     INVALID_ENDPOINT,
-                    format!("{context} {raw:?} requires an explicit :PORT"),
+                    format!("{context} requires an explicit :PORT"),
                 ));
             }
             return Ok((host, None));
@@ -2454,9 +2451,7 @@ fn parse_host_and_port(
         let Some(port_part) = after.strip_prefix(':') else {
             return Err(CliError::new(
                 INVALID_ENDPOINT,
-                format!(
-                    "{context} {raw:?} has unexpected characters after the bracketed IPv6 address"
-                ),
+                format!("{context} has unexpected characters after the bracketed IPv6 address"),
             ));
         };
         if port_part.is_empty()
@@ -2466,7 +2461,7 @@ fn parse_host_and_port(
         {
             return Err(CliError::new(
                 INVALID_ENDPOINT,
-                format!("{context} {raw:?} has an invalid port after the bracketed IPv6 address"),
+                format!("{context} has an invalid port after the bracketed IPv6 address"),
             ));
         }
         let port = parse_port_with(port_part, allow_zero_port)?;
@@ -2476,7 +2471,7 @@ fn parse_host_and_port(
     if raw.contains('[') || raw.contains(']') {
         return Err(CliError::new(
             INVALID_ENDPOINT,
-            format!("{context} {raw:?} has misplaced brackets"),
+            format!("{context} has misplaced brackets"),
         ));
     }
 
@@ -2484,9 +2479,7 @@ fn parse_host_and_port(
     if colon_count > 1 {
         return Err(CliError::new(
             INVALID_ENDPOINT,
-            format!(
-                "{context} {raw:?} has unbracketed IPv6 or extra separators; use [IPv6]:PORT for IPv6"
-            ),
+            format!("{context} has unbracketed IPv6 or extra separators; use [IPv6]:PORT for IPv6"),
         ));
     }
 
@@ -2495,7 +2488,7 @@ fn parse_host_and_port(
             if host.is_empty() {
                 return Err(CliError::new(
                     INVALID_ENDPOINT,
-                    format!("{context} {raw:?} is missing a host"),
+                    format!("{context} is missing a host"),
                 ));
             }
             (host, Some(port))
@@ -2504,7 +2497,7 @@ fn parse_host_and_port(
             if require_port {
                 return Err(CliError::new(
                     INVALID_ENDPOINT,
-                    format!("{context} {raw:?} requires an explicit :PORT"),
+                    format!("{context} requires an explicit :PORT"),
                 ));
             }
             (raw, None)
@@ -2516,7 +2509,7 @@ fn parse_host_and_port(
             if port.is_empty() {
                 return Err(CliError::new(
                     INVALID_ENDPOINT,
-                    format!("{context} {raw:?} is missing a port after ':'"),
+                    format!("{context} is missing a port after ':'"),
                 ));
             }
             Some(parse_port_with(port, allow_zero_port)?)
@@ -2855,12 +2848,8 @@ fn build_source_prefix_v6(addr: Ipv6Addr, prefix_len: u8) -> Result<SourcePrefix
 }
 
 pub(crate) fn parse_stun_uri(raw: &str) -> Result<StunEndpoint, CliError> {
-    let invalid = |detail: &str| {
-        CliError::new(
-            INVALID_ENDPOINT,
-            format!("invalid STUN URI {raw:?}: {detail}"),
-        )
-    };
+    let invalid =
+        |detail: &str| CliError::new(INVALID_ENDPOINT, format!("invalid STUN URI: {detail}"));
     if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(invalid("URI must be non-empty without whitespace"));
     }

@@ -229,6 +229,66 @@ fn help_version_and_completions_are_offline() {
 }
 
 #[test]
+fn malformed_url_errors_do_not_echo_embedded_credentials() {
+    let env = TestEnv::new();
+    let secret = "SYNTHETIC_SECRET";
+    let userinfo = "user:SYNTHETIC_SECRET@";
+    let homeserver = "https://user:SYNTHETIC_SECRET@example.org";
+    let stun = "stun:user:SYNTHETIC_SECRET@stun.example.org:3478";
+
+    for (args, code, prefix) in [
+        (
+            vec![
+                "login",
+                "-u",
+                "@you:example.org",
+                "--homeserver",
+                homeserver,
+            ],
+            "INVALID_ARGUMENT",
+            "invalid homeserver URL",
+        ),
+        (
+            vec!["listen", "foo", "-p", "4096", "--stun", stun],
+            "INVALID_ENDPOINT",
+            "invalid STUN URI",
+        ),
+    ] {
+        let human = env.run(&args);
+        assert_eq!(human.status.code(), Some(2), "args: {args:?}");
+        let (stdout, stderr) = output_text(&human);
+        assert!(stdout.is_empty(), "stdout for {args:?}: {stdout}");
+        assert!(stderr.contains(prefix), "stderr for {args:?}: {stderr}");
+        assert!(
+            !stderr.contains(secret),
+            "human error leaked secret for {args:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains(userinfo),
+            "human error leaked userinfo for {args:?}: {stderr}"
+        );
+
+        let mut json_args = vec!["--json"];
+        json_args.extend(args.iter().copied());
+        let json = env.run(&json_args);
+        let event = assert_error_json(&json, code, 2);
+        let message = event["message"].as_str().expect("message");
+        let (_, json_stderr) = output_text(&json);
+        assert!(message.contains(prefix), "message: {message}");
+        for output in [message, json_stderr.as_str()] {
+            assert!(
+                !output.contains(secret),
+                "JSON error leaked secret for {args:?}: {output}"
+            );
+            assert!(
+                !output.contains(userinfo),
+                "JSON error leaked userinfo for {args:?}: {output}"
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_input_and_old_two_positional_exit_2() {
     let env = TestEnv::new();
 
