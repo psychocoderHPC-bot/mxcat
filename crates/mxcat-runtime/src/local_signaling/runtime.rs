@@ -45,33 +45,51 @@ use crate::engine::EngineError;
 use crate::engine::control::{ControlMessage, validate_binding};
 use crate::engine::proto;
 use crate::engine::rtc::{
-    RTC_MAX_DATA_PAYLOAD_BYTES, RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport,
-    SharedRtcBackend, StreamByteStats, WebrtcBackend,
+    RTC_MAX_DATA_PAYLOAD_BYTES, RtcChannel, RtcPeer, RtcRole, RtcSessionRequest,
+    RtcStreamTransport, SharedRtcBackend, StreamByteStats, WebrtcBackend,
 };
 use crate::ipc::{DiscoveryOffer as IpcDiscoveryOffer, IpcError, IpcResult, ObservedCandidateInfo};
 
+trait StatusSink: Send + Sync {
+    fn publish_local_status(&self, status: LocalJobStatus);
+}
+
+struct EventStatusSink {
+    events: JobEventSender,
+}
+
+impl StatusSink for EventStatusSink {
+    fn publish_local_status(&self, status: LocalJobStatus) {
+        self.events.local_status(status);
+    }
+}
+
 #[derive(Clone)]
 struct StatusReporter {
-    events: JobEventSender,
+    sink: Arc<dyn StatusSink>,
     state: Arc<Mutex<LocalJobStatus>>,
 }
 
 impl StatusReporter {
     fn new(events: JobEventSender, mode: SignalingMode) -> Self {
         let state = Arc::new(Mutex::new(LocalJobStatus::new(mode)));
-        Self { events, state }
+        Self {
+            sink: Arc::new(EventStatusSink { events }),
+            state,
+        }
     }
 
     fn update<F>(&self, change: F)
     where
         F: FnOnce(&mut LocalJobStatus),
     {
-        let snapshot = {
-            let mut guard = self.state.lock().expect("local status mutex poisoned");
-            change(&mut guard);
-            guard.clone()
-        };
-        self.events.local_status(snapshot);
+        // Keep the status mutex held across publication so concurrent updates
+        // publish snapshots in the same order they mutate the shared state.
+        // Releasing the lock before publishing lets an older snapshot overwrite
+        // a newer one in the daemon registry.
+        let mut guard = self.state.lock().expect("local status mutex poisoned");
+        change(&mut guard);
+        self.sink.publish_local_status(guard.clone());
     }
 
     fn set_error(&self, error: &EngineError) {
@@ -887,6 +905,75 @@ fn first_envelope_fingerprint(
 
 const DISCOVERY_ONLY_MAX_PENDING_HANDSHAKES: usize = 16;
 const DISCOVERY_ONLY_MAX_ACTIVE_CONNECTIONS: usize = 32;
+const DISCOVERY_ACCEPT_INITIAL_BACKOFF: Duration = Duration::from_millis(25);
+const DISCOVERY_ACCEPT_MAX_BACKOFF: Duration = Duration::from_secs(1);
+
+fn should_retry_accept(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        return code == nix::errno::Errno::EMFILE as i32
+            || code == nix::errno::Errno::ENFILE as i32
+            || code == nix::errno::Errno::ENOBUFS as i32
+            || code == nix::errno::Errno::ENOMEM as i32;
+    }
+    false
+}
+
+async fn accept_with_backoff<F, Fut>(
+    mut accept: F,
+    cancel: &CancellationToken,
+    backoff: &mut Duration,
+    status: &StatusReporter,
+) -> Result<Option<(tokio::net::TcpStream, SocketAddr)>, EngineError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<(tokio::net::TcpStream, SocketAddr)>>,
+{
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let accepted = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(None),
+            result = accept() => result,
+        };
+        match accepted {
+            Ok(connection) => {
+                *backoff = DISCOVERY_ACCEPT_INITIAL_BACKOFF;
+                return Ok(Some(connection));
+            }
+            Err(error) if should_retry_accept(&error) => {
+                tracing::debug!(
+                    error = %error,
+                    "transient discovery-only listener accept error; retrying"
+                );
+                let delay = *backoff;
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Ok(None),
+                    () = tokio::time::sleep(delay) => {}
+                }
+                *backoff = (*backoff * 2).min(DISCOVERY_ACCEPT_MAX_BACKOFF);
+            }
+            Err(error) => {
+                let mapped = map_listen_io_kind(error.kind());
+                status.set_error(&mapped);
+                return Err(mapped);
+            }
+        }
+    }
+}
 
 async fn run_discover_only_listener(
     base: crate::ipc::ListenRequest,
@@ -940,34 +1027,39 @@ async fn run_discover_only_listener(
         DISCOVERY_ONLY_MAX_ACTIVE_CONNECTIONS,
     ));
     let mut scope = SessionTaskScope::new(CancellationToken::new());
-    loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => break,
-            accepted = tcp.accept() => {
-                let Ok((stream, _peer)) = accepted else { break; };
-                let Ok(active_permit) = active_connections.clone().try_acquire_owned() else {
-                    status.update(|state| {
-                        state.denied = state.denied.saturating_add(1);
-                    });
-                    drop(stream);
-                    continue;
-                };
-                let Ok(pending_permit) = pending_handshakes.clone().try_acquire_owned() else {
-                    status.update(|state| {
-                        state.denied = state.denied.saturating_add(1);
-                    });
-                    drop(active_permit);
-                    drop(stream);
-                    continue;
-                };
-                let acceptor = acceptor.clone();
-                let names = allowed_names.clone();
-                let service = service.clone();
-                let instance = instance.clone();
-                let child_cancel = scope.child_token();
-                let task_status = status.clone();
-                scope.spawn(async move {
+    let mut accept_backoff = DISCOVERY_ACCEPT_INITIAL_BACKOFF;
+    let loop_result: Result<(), EngineError> = loop {
+        let accepted =
+            match accept_with_backoff(|| tcp.accept(), &cancel, &mut accept_backoff, &status).await
+            {
+                Ok(Some(accepted)) => accepted,
+                Ok(None) => break Ok(()),
+                Err(error) => break Err(error),
+            };
+        let (stream, _peer) = accepted;
+        {
+            let Ok(active_permit) = active_connections.clone().try_acquire_owned() else {
+                status.update(|state| {
+                    state.denied = state.denied.saturating_add(1);
+                });
+                drop(stream);
+                continue;
+            };
+            let Ok(pending_permit) = pending_handshakes.clone().try_acquire_owned() else {
+                status.update(|state| {
+                    state.denied = state.denied.saturating_add(1);
+                });
+                drop(active_permit);
+                drop(stream);
+                continue;
+            };
+            let acceptor = acceptor.clone();
+            let names = allowed_names.clone();
+            let service = service.clone();
+            let instance = instance.clone();
+            let child_cancel = scope.child_token();
+            let task_status = status.clone();
+            scope.spawn(async move {
                     let _active_permit = active_permit;
                     let handshake = tokio::select! {
                         biased;
@@ -1072,12 +1164,11 @@ async fn run_discover_only_listener(
                     }
                     let _ = tokio::time::timeout(Duration::from_secs(1), channel.shutdown()).await;
                 });
-            }
         }
-    }
+    };
     drop(tcp);
     scope.shutdown().await;
-    Ok(())
+    loop_result
 }
 
 fn session_config() -> SessionConfig {
@@ -1984,6 +2075,65 @@ impl Drop for ConnectorStatusGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn cleanup_connector_session(
+    peer: Option<&Arc<dyn RtcPeer>>,
+    control: Option<&Arc<dyn RtcChannel>>,
+    sig: &mut Option<Session>,
+    authorizer: Option<&mut LocalAuthorizer>,
+    capability: Option<&AuthorizedSession>,
+    tcp_session: Option<&ConnectorSession>,
+    cancel: &CancellationToken,
+    core_session: &core::SessionId,
+    generation: Generation,
+    shutdown_grace: Duration,
+) {
+    let cleanup_start = tokio::time::Instant::now();
+    let cleanup_deadline = cleanup_start + shutdown_grace;
+    if let Some(tcp_session) = tcp_session {
+        let tcp_deadline = (cleanup_start + Duration::from_millis(500)).min(cleanup_deadline);
+        let _ = tokio::time::timeout_at(tcp_deadline, tcp_session.shutdown()).await;
+    }
+    if let Some(control) = control
+        && !cancel.is_cancelled()
+    {
+        let send_deadline = (cleanup_start + Duration::from_millis(750)).min(cleanup_deadline);
+        let _ = tokio::time::timeout_at(
+            send_deadline,
+            send_control(
+                control,
+                &ControlMessage::close(core_session, generation).unwrap_or(ControlMessage::Close {
+                    v: 1,
+                    session: core_session.to_string(),
+                    instance: proto::generation_instance(generation).to_string(),
+                }),
+            ),
+        )
+        .await;
+    }
+    let close_control = async {
+        if let Some(control) = control {
+            let _ = control.close().await;
+        }
+    };
+    let close_peer = async {
+        if let Some(peer) = peer {
+            let _ = peer.close().await;
+        }
+    };
+    let _ = tokio::join!(
+        tokio::time::timeout_at(cleanup_deadline, close_control),
+        tokio::time::timeout_at(cleanup_deadline, close_peer),
+        tokio::time::timeout_at(cleanup_deadline, close_signal(sig)),
+    );
+    if let Some(authorizer) = authorizer {
+        authorizer.invalidate_session(core_session);
+    }
+    if let Some(capability) = capability {
+        capability.invalidate();
+    }
+}
+
 async fn run_connector_session(
     session: Session,
     env: ConnectorSessionEnv,
@@ -2007,21 +2157,73 @@ async fn run_connector_session_inner(
     let generation = derive_generation(session.instance_id())?;
     let rtc_generation = mxcat_rtc::Generation::new(generation.get());
     let deadline = tokio::time::Instant::now() + Duration::from_millis(env.handshake_timeout_ms);
-    let peer = create_local_rtc_peer(
-        RtcRole::Connector,
-        &core_session,
-        generation,
-        env.network_policy.clone(),
-    )
-    .await?;
     let mut sig = Some(session);
-    let result: Result<(), EngineError> = async {
-    let offer = peer.create_offer().await?;
+    let peer = match cancellable(
+        &cancel,
+        create_local_rtc_peer(
+            RtcRole::Connector,
+            &core_session,
+            generation,
+            env.network_policy.clone(),
+        ),
+    )
+    .await
     {
-        let session = sig
-            .as_mut()
-            .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
-        send_rtc_description(session, EnvelopeKind::RtcOffer, &offer).await?;
+        Ok(Some(peer)) => peer,
+        Ok(None) => {
+            cleanup_connector_session(
+                None,
+                None,
+                &mut sig,
+                None,
+                None,
+                None,
+                &cancel,
+                &core_session,
+                generation,
+                LOCAL_SESSION_SHUTDOWN_GRACE,
+            )
+            .await;
+            return Ok(());
+        }
+        Err(error) => {
+            cleanup_connector_session(
+                None,
+                None,
+                &mut sig,
+                None,
+                None,
+                None,
+                &cancel,
+                &core_session,
+                generation,
+                LOCAL_SESSION_SHUTDOWN_GRACE,
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    let mut control: Option<Arc<dyn RtcChannel>> = None;
+    let mut authorizer: Option<LocalAuthorizer> = None;
+    let mut capability: Option<AuthorizedSession> = None;
+    let mut tcp_session: Option<Arc<ConnectorSession>> = None;
+    // Every exit from the work future below, including early Ok returns after
+    // capability creation, converges on the single bounded cleanup path.
+    let result: Result<(), EngineError> = async {
+    let Some(offer) = cancellable(&cancel, peer.create_offer()).await? else {
+        return Ok(());
+    };
+    {
+        let Some(()) = cancellable(&cancel, async {
+            let session = sig
+                .as_mut()
+                .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+            send_rtc_description(session, EnvelopeKind::RtcOffer, &offer).await
+        })
+        .await?
+        else {
+            return Ok(());
+        };
     }
     let mut sdp = EnvelopeSdp::new(env.handshake_timeout_ms);
     let mut gathering_complete = false;
@@ -2032,24 +2234,32 @@ async fn run_connector_session_inner(
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                let _ = peer.close().await;
-                close_signal(&mut sig).await;
                 return Ok(());
             }
             () = tokio::time::sleep_until(deadline) => {
-                let _ = peer.close().await;
-                close_signal(&mut sig).await;
                 return Err(EngineError::Negotiation("timed out waiting for local RTC answer".into()));
             }
             event = peer.next_signaling_event(), if !gathering_complete => {
                 let event = event?;
-                send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await?;
+                let Some(()) = cancellable(
+                    &cancel,
+                    send_peer_event(
+                        event,
+                        &mut sig,
+                        &env.events,
+                        generation.get(),
+                        &mut gathering_complete,
+                    ),
+                )
+                .await?
+                else {
+                    return Ok(());
+                };
             }
             received = session.recv() => {
                 let envelope = match received {
                     Ok(envelope) => envelope,
                     Err(error) => {
-                        let _ = peer.close().await;
                         return Err(map_local_error(error, "connect"));
                     }
                 };
@@ -2066,17 +2276,25 @@ async fn run_connector_session_inner(
                             sdp_type: mxcat_rtc::SdpType::Answer,
                             sdp: sdp_text,
                         };
-                        peer.accept_remote_description(&remote, &expected_fingerprint).await?;
+                        let Some(_) = cancellable(
+                            &cancel,
+                            peer.accept_remote_description(&remote, &expected_fingerprint),
+                        )
+                        .await?
+                        else {
+                            return Ok(());
+                        };
                         break;
                     }
                     EnvelopeKind::Ice => {
                         let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
-                        apply_remote_candidates(&peer, candidates).await?;
+                        let Some(()) = cancellable(&cancel, apply_remote_candidates(&peer, candidates)).await?
+                            else {
+                                return Ok(());
+                            };
                     }
                     EnvelopeKind::IceDone => {}
                     EnvelopeKind::Cancel | EnvelopeKind::Close => {
-                        let _ = peer.close().await;
-                        close_signal(&mut sig).await;
                         return Ok(());
                     }
                     _ => {
@@ -2098,37 +2316,46 @@ async fn run_connector_session_inner(
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
-                    let _ = peer.close().await;
-                    close_signal(&mut sig).await;
                     return Ok(());
                 }
                 () = tokio::time::sleep_until(deadline) => {
-                    let _ = peer.close().await;
-                    close_signal(&mut sig).await;
                     return Err(EngineError::Negotiation("local handshake timed out".into()));
                 }
                 result = &mut wait => break result,
                 event = peer.next_signaling_event(), if !gathering_complete => {
                     let event = event?;
-                    send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await?;
+                    let Some(()) = cancellable(
+                        &cancel,
+                        send_peer_event(
+                            event,
+                            &mut sig,
+                            &env.events,
+                            generation.get(),
+                            &mut gathering_complete,
+                        ),
+                    )
+                    .await?
+                    else {
+                        return Ok(());
+                    };
                 }
                 received = session.recv() => {
                     let envelope = match received {
                         Ok(envelope) => envelope,
                         Err(error) => {
-                            let _ = peer.close().await;
                             return Err(map_local_error(error, "connect"));
                         }
                     };
                     match envelope.kind {
                         EnvelopeKind::Ice => {
                             let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
-                            apply_remote_candidates(&peer, candidates).await?;
+                            let Some(()) = cancellable(&cancel, apply_remote_candidates(&peer, candidates)).await?
+                            else {
+                                return Ok(());
+                            };
                         }
                         EnvelopeKind::IceDone => {}
                         EnvelopeKind::Cancel | EnvelopeKind::Close => {
-                            let _ = peer.close().await;
-                            close_signal(&mut sig).await;
                             return Ok(());
                         }
                         _ => {}
@@ -2143,17 +2370,23 @@ async fn run_connector_session_inner(
             "local remote DTLS fingerprint is not verified".into(),
         ));
     }
-    let path = apply_selected_path(&peer, &env.status, env.ice_interface.as_deref()).await?;
-    let mut authorizer = local_authorizer(&env.policy, LocalRole::Connector)?;
-    let capability = authorize_local_session(
-        &mut authorizer,
+    let Some(path) =
+        cancellable(&cancel, apply_selected_path(&peer, &env.status, env.ice_interface.as_deref()))
+            .await?
+    else {
+        return Ok(());
+    };
+    authorizer = Some(local_authorizer(&env.policy, LocalRole::Connector)?);
+    let authorized = authorize_local_session(
+        authorizer.as_mut().expect("local authorizer initialized"),
         sig.as_ref().expect("session present"),
         &env.expected,
         &core_session,
         generation,
         LocalRole::Connector,
     )?;
-    let control = {
+    capability = Some(authorized.clone());
+    let control_channel = {
         let fut = peer.control_channel();
         tokio::pin!(fut);
         loop {
@@ -2163,37 +2396,46 @@ async fn run_connector_session_inner(
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
-                    let _ = peer.close().await;
-                    close_signal(&mut sig).await;
                     return Ok(());
                 }
                 () = tokio::time::sleep_until(deadline) => {
-                    let _ = peer.close().await;
-                    close_signal(&mut sig).await;
                     return Err(EngineError::Negotiation("local control channel timed out".into()));
                 }
                 result = &mut fut => break result?,
                 event = peer.next_signaling_event(), if !gathering_complete => {
                     let event = event?;
-                    send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await?;
+                    let Some(()) = cancellable(
+                        &cancel,
+                        send_peer_event(
+                            event,
+                            &mut sig,
+                            &env.events,
+                            generation.get(),
+                            &mut gathering_complete,
+                        ),
+                    )
+                    .await?
+                    else {
+                        return Ok(());
+                    };
                 }
                 received = session.recv() => {
                     let envelope = match received {
                         Ok(envelope) => envelope,
                         Err(error) => {
-                            let _ = peer.close().await;
                             return Err(map_local_error(error, "connect"));
                         }
                     };
                     match envelope.kind {
                         EnvelopeKind::Ice => {
                             let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
-                            apply_remote_candidates(&peer, candidates).await?;
+                            let Some(()) = cancellable(&cancel, apply_remote_candidates(&peer, candidates)).await?
+                            else {
+                                return Ok(());
+                            };
                         }
                         EnvelopeKind::IceDone | EnvelopeKind::Cancel => {}
                         EnvelopeKind::Close => {
-                            let _ = peer.close().await;
-                            close_signal(&mut sig).await;
                             return Ok(());
                         }
                         _ => {}
@@ -2202,6 +2444,8 @@ async fn run_connector_session_inner(
             }
         }
     };
+    control = Some(control_channel.clone());
+    let control = control_channel;
     let hello = ControlMessage::hello(
         &core_session,
         generation,
@@ -2210,7 +2454,9 @@ async fn run_connector_session_inner(
         core::INITIAL_RECEIVE_CREDIT_BYTES,
     )
     .map_err(|error| EngineError::Protocol(error.to_string()))?;
-    send_control(&control, &hello).await?;
+    let Some(()) = cancellable(&cancel, send_control(&control, &hello)).await? else {
+        return Ok(());
+    };
     loop {
         let session = sig
             .as_mut()
@@ -2218,38 +2464,45 @@ async fn run_connector_session_inner(
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                let _ = control.close().await;
-                let _ = peer.close().await;
-                close_signal(&mut sig).await;
                 return Ok(());
             }
             () = tokio::time::sleep_until(deadline) => {
-                let _ = peer.close().await;
-                close_signal(&mut sig).await;
                 return Err(EngineError::Negotiation("timed out waiting for local READY".into()));
             }
             event = peer.next_signaling_event(), if !gathering_complete => {
                 let event = event?;
-                send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await?;
+                let Some(()) = cancellable(
+                    &cancel,
+                    send_peer_event(
+                        event,
+                        &mut sig,
+                        &env.events,
+                        generation.get(),
+                        &mut gathering_complete,
+                    ),
+                )
+                .await?
+                else {
+                    return Ok(());
+                };
             }
             received = session.recv() => {
                 let envelope = match received {
                     Ok(envelope) => envelope,
                     Err(error) => {
-                        let _ = peer.close().await;
                         return Err(map_local_error(error, "connect"));
                     }
                 };
                 match envelope.kind {
                     EnvelopeKind::Ice => {
                         let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
-                        apply_remote_candidates(&peer, candidates).await?;
+                        let Some(()) = cancellable(&cancel, apply_remote_candidates(&peer, candidates)).await?
+                            else {
+                                return Ok(());
+                            };
                     }
                     EnvelopeKind::IceDone | EnvelopeKind::Cancel => {}
                     EnvelopeKind::Close => {
-                        let _ = control.close().await;
-                        let _ = peer.close().await;
-                        close_signal(&mut sig).await;
                         return Ok(());
                     }
                     _ => {}
@@ -2259,8 +2512,6 @@ async fn run_connector_session_inner(
                 let bytes = match received {
                     Ok(Some(bytes)) => bytes,
                     Ok(None) => {
-                        let _ = peer.close().await;
-                        close_signal(&mut sig).await;
                         return Err(EngineError::Negotiation("local control channel closed before READY".into()));
                     }
                     Err(error) => return Err(EngineError::Negotiation(error.to_string())),
@@ -2274,12 +2525,15 @@ async fn run_connector_session_inner(
                     ControlMessage::Ready { .. } => break,
                     ControlMessage::Ping { nonce, .. } => {
                         if let Ok(reply) = ControlMessage::heartbeat(true, &core_session, generation, &nonce) {
-                            let _ = send_control(&control, &reply).await;
+                            match cancellable(&cancel, send_control(&control, &reply)).await {
+                                Ok(Some(())) | Err(_) => {}
+                                Ok(None) => {
+                                    return Ok(());
+                                }
+                            }
                         }
                     }
                     ControlMessage::Close { .. } => {
-                        let _ = peer.close().await;
-                        close_signal(&mut sig).await;
                         return Ok(());
                     }
                     _ => {
@@ -2291,7 +2545,9 @@ async fn run_connector_session_inner(
             }
         }
     }
-    peer.admit_streams().await?;
+    let Some(()) = cancellable(&cancel, peer.admit_streams()).await? else {
+        return Ok(());
+    };
     let effective = prepare_bind(
         &env.connect_bind,
         &env.allowed_sources,
@@ -2329,10 +2585,12 @@ async fn run_connector_session_inner(
     let options = ConnectorOptions::new(session_config())
         .with_expiry_guard(Arc::clone(&expiry) as Arc<dyn SessionExpiry>)
         .with_daemon_budget(Arc::clone(&env.daemon_budget));
-    let tcp_session = Arc::new(
-        ConnectorSession::new(transport, listener, capability.clone(), generation, options)
+    let tcp_session_value = Arc::new(
+        ConnectorSession::new(transport, listener, authorized.clone(), generation, options)
             .map_err(|error| EngineError::Negotiation(error.to_string()))?,
     );
+    tcp_session = Some(Arc::clone(&tcp_session_value));
+    let tcp_session = tcp_session_value;
     let local_addr = tcp_session.local_addr();
     guard.mark_active();
     env.status.update(|state| {
@@ -2360,8 +2618,21 @@ async fn run_connector_session_inner(
                     Ok(event) => event,
                     Err(error) => break Err(error),
                 };
-                if let Err(error) = send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await {
-                    break Err(error);
+                match cancellable(
+                    &cancel,
+                    send_peer_event(
+                        event,
+                        &mut sig,
+                        &env.events,
+                        generation.get(),
+                        &mut gathering_complete,
+                    ),
+                )
+                .await
+                {
+                    Ok(Some(())) => {}
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(error),
                 }
             }
             received = session.recv() => {
@@ -2372,8 +2643,10 @@ async fn run_connector_session_inner(
                 match envelope.kind {
                     EnvelopeKind::Ice => {
                         let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
-                        if let Err(error) = apply_remote_candidates(&peer, candidates).await {
-                            break Err(error);
+                        match cancellable(&cancel, apply_remote_candidates(&peer, candidates)).await {
+                            Ok(Some(())) => {}
+                            Ok(None) => break Ok(()),
+                            Err(error) => break Err(error),
                         }
                     }
                     EnvelopeKind::IceDone | EnvelopeKind::Cancel => {}
@@ -2410,7 +2683,11 @@ async fn run_connector_session_inner(
                             // Answering a peer PING never advances our lease;
                             // only a matching outstanding PONG does.
                             if let Ok(reply) = ControlMessage::heartbeat(true, &core_session, generation, &nonce) {
-                                let _ = send_control(&control, &reply).await;
+                                match cancellable(&cancel, send_control(&control, &reply)).await {
+                                    Ok(Some(())) => {}
+                                    Ok(None) => break Ok(()),
+                                    Err(_) => {}
+                                }
                             }
                         }
                         ControlMessage::Close { .. } => break Ok(()),
@@ -2426,10 +2703,14 @@ async fn run_connector_session_inner(
                     Ok(nonce) => nonce,
                     Err(error) => break Err(error),
                 };
-                if let Ok(message) = ControlMessage::heartbeat(false, &core_session, generation, &nonce)
-                    && send_control(&control, &message).await.is_err()
-                {
-                    break Err(EngineError::Negotiation("local control send failed".into()));
+                if let Ok(message) = ControlMessage::heartbeat(false, &core_session, generation, &nonce) {
+                    match cancellable(&cancel, send_control(&control, &message)).await {
+                        Ok(Some(())) => {}
+                        Ok(None) => break Ok(()),
+                        Err(_) => {
+                            break Err(EngineError::Negotiation("local control send failed".into()));
+                        }
+                    }
                 }
             }
             _ = stats_interval.tick() => {
@@ -2448,26 +2729,33 @@ async fn run_connector_session_inner(
             }
         }
     };
-    tcp_session.shutdown().await;
-    let _ = send_control(
-        &control,
-        &ControlMessage::close(&core_session, generation).unwrap_or(ControlMessage::Close {
-            v: 1,
-            session: core_session.to_string(),
-            instance: proto::generation_instance(generation).to_string(),
-        }),
-    )
-    .await;
-    let _ = control.close().await;
-    let _ = peer.close().await;
-    close_signal(&mut sig).await;
-    authorizer.invalidate_session(&core_session);
-    capability.invalidate();
     loop_result
     }.await;
-    let _ = peer.close().await;
-    close_signal(&mut sig).await;
+    cleanup_connector_session(
+        Some(&peer),
+        control.as_ref(),
+        &mut sig,
+        authorizer.as_mut(),
+        capability.as_ref(),
+        tcp_session.as_deref(),
+        &cancel,
+        &core_session,
+        generation,
+        LOCAL_SESSION_SHUTDOWN_GRACE,
+    )
+    .await;
     result
+}
+
+#[cfg(target_os = "linux")]
+fn map_mdns_discovery_result(
+    result: Result<mxcat_local::mdns::MdnsMatch, mxcat_local::mdns::MdnsError>,
+) -> Result<Option<mxcat_local::mdns::MdnsMatch>, EngineError> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(mxcat_local::mdns::MdnsError::Cancelled) => Ok(None),
+        Err(error) => Err(map_mdns_error(error)),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2476,7 +2764,7 @@ async fn mdns_discover_one(
     service: &core::ServiceName,
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
-) -> Result<mxcat_local::mdns::MdnsMatch, EngineError> {
+) -> Result<Option<mxcat_local::mdns::MdnsMatch>, EngineError> {
     use mxcat_local::mdns::{
         MdnsDiscoveryConfig, MdnsIpv4Subnet, discover_mdns_scoped_cancellable,
     };
@@ -2510,9 +2798,12 @@ async fn mdns_discover_one(
         },
         None => MdnsIpv4Subnet::for_interface(interface.as_str()).map_err(map_mdns_error)?,
     };
-    let found = discover_mdns_scoped_cancellable(&config, Some(effective_subnet), cancel)
-        .await
-        .map_err(map_mdns_error)?;
+    let Some(found) = map_mdns_discovery_result(
+        discover_mdns_scoped_cancellable(&config, Some(effective_subnet), cancel).await,
+    )?
+    else {
+        return Ok(None);
+    };
     match found.endpoint.ip() {
         IpAddr::V4(address) if effective_subnet.contains(address) => {}
         _ => {
@@ -2521,21 +2812,37 @@ async fn mdns_discover_one(
             ));
         }
     }
-    Ok(found)
+    Ok(Some(found))
 }
 
-async fn connect_with_busy_wait(
-    client: &DirectClient,
-    peer: SocketAddr,
-    service: &ProtoService,
+async fn cancellable<F, T>(cancel: &CancellationToken, future: F) -> Result<Option<T>, EngineError>
+where
+    F: std::future::Future<Output = Result<T, EngineError>>,
+{
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Ok(None),
+        result = future => result.map(Some),
+    }
+}
+
+async fn retry_connect_with_busy_wait<F, Fut, T>(
     startup_deadline: tokio::time::Instant,
     wait_ms: u64,
-    expected_peer: Option<&mxcat_local::VerifiedPeer>,
-) -> Result<Session, EngineError> {
+    cancel: &CancellationToken,
+    mut connect: F,
+) -> Result<Option<T>, EngineError>
+where
+    F: FnMut(tokio::time::Instant) -> Fut,
+    Fut: std::future::Future<Output = Result<T, LocalError>>,
+{
     // The busy wait budget starts when the listener is first observed busy.
     // Startup endpoint appearance and busy waiting are independent windows.
     let mut busy_deadline: Option<tokio::time::Instant> = None;
     loop {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         let now = tokio::time::Instant::now();
         let attempt_deadline = busy_deadline.unwrap_or(startup_deadline);
         if now >= attempt_deadline {
@@ -2546,16 +2853,13 @@ async fn connect_with_busy_wait(
                 "local endpoint did not appear before the startup deadline",
             )));
         }
-        let connect_result = match expected_peer {
-            Some(expected) => {
-                client
-                    .connect_pinned(peer, service, attempt_deadline, expected)
-                    .await
-            }
-            None => client.connect(peer, service, attempt_deadline).await,
+        let connect_result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(None),
+            result = connect(attempt_deadline) => result,
         };
         match connect_result {
-            Ok(session) => return Ok(session),
+            Ok(session) => return Ok(Some(session)),
             Err(LocalError::Busy { retry_after_ms }) => {
                 let deadline = *busy_deadline.get_or_insert_with(|| {
                     tokio::time::Instant::now() + Duration::from_millis(wait_ms)
@@ -2570,7 +2874,11 @@ async fn connect_with_busy_wait(
                 if delay.is_zero() {
                     return Err(EngineError::Busy("local busy wait budget elapsed".into()));
                 }
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Ok(None),
+                    () = tokio::time::sleep(delay) => {}
+                }
             }
             Err(LocalError::Timeout("startup")) if busy_deadline.is_some() => {
                 return Err(EngineError::Busy("local busy wait budget elapsed".into()));
@@ -2578,6 +2886,33 @@ async fn connect_with_busy_wait(
             Err(error) => return Err(map_local_error(error, "connect")),
         }
     }
+}
+
+async fn connect_with_busy_wait(
+    client: &DirectClient,
+    peer: SocketAddr,
+    service: &ProtoService,
+    startup_deadline: tokio::time::Instant,
+    wait_ms: u64,
+    expected_peer: Option<&mxcat_local::VerifiedPeer>,
+    cancel: &CancellationToken,
+) -> Result<Option<Session>, EngineError> {
+    retry_connect_with_busy_wait(
+        startup_deadline,
+        wait_ms,
+        cancel,
+        |attempt_deadline| async move {
+            match expected_peer {
+                Some(expected) => {
+                    client
+                        .connect_pinned(peer, service, attempt_deadline, expected)
+                        .await
+                }
+                None => client.connect(peer, service, attempt_deadline).await,
+            }
+        },
+    )
+    .await
 }
 
 fn check_mdns_generation(
@@ -2617,6 +2952,9 @@ async fn run_connector_job(
     events: JobEventSender,
     daemon_budget: Arc<DaemonQueueBudget>,
 ) -> Result<(), EngineError> {
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
     require_webrtc_backend()?;
     let (_local_policy, network_policy) = build_rtc_policy(&resolved)?;
     let base_spec = proto::connect_request_to_spec(&base)?;
@@ -2670,15 +3008,20 @@ async fn run_connector_job(
                 .as_ref()
                 .ok_or_else(|| EngineError::InvalidRequest("direct peer endpoint missing".into()))?
                 .socket_addr();
-            connect_with_busy_wait(
+            let Some(session) = connect_with_busy_wait(
                 &client,
                 peer,
                 &proto_service,
                 startup_deadline,
                 base.wait_ms,
                 None,
+                &cancel,
             )
             .await?
+            else {
+                return Ok(());
+            };
+            session
         }
         SignalingMode::Mdns => {
             #[cfg(target_os = "linux")]
@@ -2688,24 +3031,34 @@ async fn run_connector_job(
                 // has an independent deadline so a listener appearing near the
                 // end of the discovery window can still be reached.
                 let discovery_deadline = startup_deadline;
-                let found =
+                let Some(found) =
                     mdns_discover_one(&resolved, &core_service, discovery_deadline, &cancel)
-                        .await?;
+                        .await?
+                else {
+                    return Ok(());
+                };
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
                 status.update(|state| {
                     state.signaling_endpoint = Some(found.endpoint.to_string());
                     state.signaling_port = Some(found.endpoint.port());
                 });
                 let handshake_deadline = tokio::time::Instant::now()
                     + Duration::from_millis(core::LOCAL_TLS_HANDSHAKE_TIMEOUT.as_millis());
-                let session = connect_with_busy_wait(
+                let Some(session) = connect_with_busy_wait(
                     &client,
                     found.endpoint,
                     &proto_service,
                     handshake_deadline,
                     base.wait_ms,
                     Some(&found.peer),
+                    &cancel,
                 )
-                .await?;
+                .await?
+                else {
+                    return Ok(());
+                };
                 if let Err(error) = check_mdns_identity(
                     session.instance_id(),
                     &found.offer.instance,
@@ -2730,6 +3083,10 @@ async fn run_connector_job(
             ));
         }
     };
+    if cancel.is_cancelled() {
+        let _ = session.close().await;
+        return Ok(());
+    }
     let _instance = session.instance_id().clone();
     let timing = session.timing();
     let peer_name = session.peer().name.clone();
@@ -2841,9 +3198,14 @@ pub(crate) async fn handle_discover(
             #[cfg(target_os = "linux")]
             {
                 let cancel = CancellationToken::new();
-                let found = mdns_discover_one(&resolved, &service, deadline, &cancel)
+                let Some(found) = mdns_discover_one(&resolved, &service, deadline, &cancel)
                     .await
-                    .map_err(|error| error.to_ipc_error())?;
+                    .map_err(|error| error.to_ipc_error())?
+                else {
+                    return Err(
+                        map_mdns_error(mxcat_local::mdns::MdnsError::Cancelled).to_ipc_error()
+                    );
+                };
                 (
                     found.offer,
                     found.peer.name,
@@ -3374,5 +3736,467 @@ mod tests {
         assert!(!should_retry_bind(std::io::ErrorKind::TimedOut, 2));
         assert!(!should_retry_bind(std::io::ErrorKind::AddrInUse, 0));
         assert!(!should_retry_bind(std::io::ErrorKind::PermissionDenied, 0));
+    }
+
+    struct RecordingStatusSink {
+        published: Mutex<Vec<LocalJobStatus>>,
+    }
+
+    impl StatusSink for RecordingStatusSink {
+        fn publish_local_status(&self, status: LocalJobStatus) {
+            self.published.lock().expect("published mutex").push(status);
+        }
+    }
+
+    fn recording_reporter() -> (StatusReporter, Arc<RecordingStatusSink>) {
+        let sink = Arc::new(RecordingStatusSink {
+            published: Mutex::new(Vec::new()),
+        });
+        let reporter = StatusReporter {
+            sink: sink.clone(),
+            state: Arc::new(Mutex::new(LocalJobStatus::new(SignalingMode::Direct))),
+        };
+        (reporter, sink)
+    }
+
+    struct GatedStatusSink {
+        published: Mutex<Vec<u32>>,
+        entered: Mutex<std::sync::mpsc::Sender<()>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        gate_first: std::sync::atomic::AtomicBool,
+    }
+
+    impl StatusSink for GatedStatusSink {
+        fn publish_local_status(&self, status: LocalJobStatus) {
+            let first = {
+                let mut published = self.published.lock().expect("published mutex");
+                let first = published.is_empty();
+                published.push(status.accepted as u32);
+                first
+            };
+            if first
+                && self
+                    .gate_first
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = self.entered.lock().expect("entered mutex").send(());
+                let _ = self.release.lock().expect("release mutex").recv();
+            }
+        }
+    }
+
+    #[test]
+    fn status_update_publishes_snapshots_in_mutation_order() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let sink = Arc::new(GatedStatusSink {
+            published: Mutex::new(Vec::new()),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+            gate_first: std::sync::atomic::AtomicBool::new(true),
+        });
+        let reporter = StatusReporter {
+            sink: sink.clone(),
+            state: Arc::new(Mutex::new(LocalJobStatus::new(SignalingMode::Direct))),
+        };
+
+        let first_reporter = reporter.clone();
+        let first = std::thread::spawn(move || {
+            first_reporter.update(|state| state.accepted = 1);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first publication must start");
+
+        let second_reporter = reporter.clone();
+        let (second_done_tx, second_done_rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            second_reporter.update(|state| state.accepted = 2);
+            let _ = second_done_tx.send(());
+        });
+        assert!(
+            second_done_rx
+                .recv_timeout(Duration::from_millis(150))
+                .is_err(),
+            "a concurrent update must not publish while an older snapshot is publishing"
+        );
+
+        release_tx.send(()).expect("release first publication");
+        first.join().expect("first update join");
+        second.join().expect("second update join");
+        assert_eq!(*sink.published.lock().expect("published mutex"), vec![1, 2]);
+        assert_eq!(
+            reporter.state.lock().expect("status mutex").accepted,
+            2,
+            "final published snapshot must match final status state"
+        );
+    }
+
+    #[test]
+    fn accept_retry_policy_retries_only_transient_errors() {
+        for kind in [
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            assert!(should_retry_accept(&std::io::Error::new(kind, "transient")));
+        }
+        #[cfg(unix)]
+        assert!(should_retry_accept(&std::io::Error::from_raw_os_error(
+            nix::errno::Errno::EMFILE as i32
+        )));
+        assert!(!should_retry_accept(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "fatal"
+        )));
+    }
+
+    #[tokio::test]
+    async fn discovery_only_accept_retries_transient_error_and_serves_next_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (reporter, _) = recording_reporter();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let address = listener.local_addr().expect("test listener addr");
+        let _client = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect test client");
+        let (server_stream, peer) = listener.accept().await.expect("accept test client");
+        let server_stream = Mutex::new(Some(server_stream));
+        let attempts = AtomicUsize::new(0);
+        let cancel = CancellationToken::new();
+        let mut backoff = DISCOVERY_ACCEPT_INITIAL_BACKOFF;
+
+        let accepted = accept_with_backoff(
+            || {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                let result = if attempt == 0 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "transient accept failure",
+                    ))
+                } else {
+                    Ok((
+                        server_stream
+                            .lock()
+                            .expect("server stream mutex")
+                            .take()
+                            .expect("single accepted stream"),
+                        peer,
+                    ))
+                };
+                async move { result }
+            },
+            &cancel,
+            &mut backoff,
+            &reporter,
+        )
+        .await
+        .expect("transient accept error must not end listener");
+        let (stream, accepted_peer) = accepted.expect("next connection must be served");
+        assert_eq!(accepted_peer, peer);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            reporter
+                .state
+                .lock()
+                .expect("status mutex")
+                .last_error_code
+                .is_none()
+        );
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn discovery_only_accept_fatal_error_is_typed_and_recorded() {
+        let (reporter, sink) = recording_reporter();
+        let cancel = CancellationToken::new();
+        let mut backoff = DISCOVERY_ACCEPT_INITIAL_BACKOFF;
+        let error = accept_with_backoff(
+            || {
+                std::future::ready(Err::<(tokio::net::TcpStream, SocketAddr), std::io::Error>(
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+                ))
+            },
+            &cancel,
+            &mut backoff,
+            &reporter,
+        )
+        .await
+        .expect_err("fatal accept error must end listener");
+        assert_eq!(error.to_ipc_error().code, "LOCAL_SOCKET_FAILURE");
+        assert_eq!(
+            reporter
+                .state
+                .lock()
+                .expect("status mutex")
+                .last_error_code
+                .as_deref(),
+            Some("LOCAL_SOCKET_FAILURE")
+        );
+        assert_eq!(sink.published.lock().expect("published mutex").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn direct_connect_busy_wait_cancels_pending_attempt_promptly() {
+        let cancel = CancellationToken::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let token = cancel.clone();
+        let task = tokio::spawn(async move {
+            retry_connect_with_busy_wait(deadline, 30_000, &token, |_| {
+                std::future::pending::<Result<(), LocalError>>()
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_millis(200), task)
+            .await
+            .expect("cancellation must interrupt a pending connect attempt")
+            .expect("connect task join");
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn direct_connect_busy_wait_cancels_backoff_sleep_promptly() {
+        let cancel = CancellationToken::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let started = Mutex::new(Some(started_tx));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let token = cancel.clone();
+        let task = tokio::spawn(async move {
+            retry_connect_with_busy_wait(deadline, 60_000, &token, |_| {
+                if let Some(sender) = started.lock().expect("started mutex").take() {
+                    let _ = sender.send(());
+                }
+                std::future::ready(Err::<(), LocalError>(LocalError::Busy {
+                    retry_after_ms: 60_000,
+                }))
+            })
+            .await
+        });
+        started_rx.await.expect("busy connect attempt must start");
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_millis(200), task)
+            .await
+            .expect("cancellation must interrupt a busy-wait backoff sleep")
+            .expect("connect task join");
+        assert!(matches!(result, Ok(None)));
+    }
+
+    struct BlockingSendChannel;
+
+    impl crate::engine::rtc::RtcChannel for BlockingSendChannel {
+        fn label(&self) -> &str {
+            "mxcat.v1.control"
+        }
+
+        fn send<'a>(&'a self, _data: Vec<u8>) -> crate::engine::rtc::RtcFuture<'a, ()> {
+            Box::pin(std::future::pending::<Result<(), EngineError>>())
+        }
+
+        fn recv<'a>(&'a self) -> crate::engine::rtc::RtcFuture<'a, Option<Vec<u8>>> {
+            Box::pin(std::future::pending::<Result<Option<Vec<u8>>, EngineError>>())
+        }
+
+        fn close<'a>(&'a self) -> crate::engine::rtc::RtcFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_control_send_observes_cancellation_promptly() {
+        let (session, generation) = lease_test_binding();
+        let nonce = proto::random_hex_16().expect("nonce");
+        let message =
+            ControlMessage::heartbeat(false, &session, generation, &nonce).expect("heartbeat");
+        let channel: Arc<dyn crate::engine::rtc::RtcChannel> = Arc::new(BlockingSendChannel);
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let task = tokio::spawn(async move {
+            cancellable(&token, send_control(&channel, &message))
+                .await
+                .map(|result| result.is_some())
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_millis(200), task)
+            .await
+            .expect("cancellation must interrupt a blocked control send")
+            .expect("send task join");
+        assert!(matches!(result, Ok(false)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mdns_discovery_cancellation_is_a_clean_no_match() {
+        let cancelled: Result<mxcat_local::mdns::MdnsMatch, mxcat_local::mdns::MdnsError> =
+            Err(mxcat_local::mdns::MdnsError::Cancelled);
+        assert!(matches!(map_mdns_discovery_result(cancelled), Ok(None)));
+        let failed: Result<mxcat_local::mdns::MdnsMatch, mxcat_local::mdns::MdnsError> =
+            Err(mxcat_local::mdns::MdnsError::InvalidMetadata);
+        let error = map_mdns_discovery_result(failed).expect_err("invalid metadata must fail");
+        assert_eq!(error.to_ipc_error().code, "PROTOCOL_ERROR");
+    }
+
+    struct HungClosePeer {
+        close_started: std::sync::atomic::AtomicBool,
+    }
+
+    impl RtcPeer for HungClosePeer {
+        fn create_offer<'a>(
+            &'a self,
+        ) -> crate::engine::rtc::RtcFuture<'a, mxcat_rtc::LocalDescriptionSignal> {
+            Box::pin(async { Err(EngineError::Backend("unused in cleanup test".into())) })
+        }
+
+        fn accept_remote_description<'a>(
+            &'a self,
+            _remote: &'a mxcat_rtc::RemoteDescription,
+            _expected_fingerprint: &'a mxcat_rtc::DtlsFingerprint,
+        ) -> crate::engine::rtc::RtcFuture<'a, Option<mxcat_rtc::LocalDescriptionSignal>> {
+            Box::pin(async { Err(EngineError::Backend("unused in cleanup test".into())) })
+        }
+
+        fn add_remote_candidate<'a>(
+            &'a self,
+            _candidate: &'a mxcat_rtc::RemoteCandidate,
+        ) -> crate::engine::rtc::RtcFuture<'a, mxcat_rtc::CandidateOutcome> {
+            Box::pin(async { Err(EngineError::Backend("unused in cleanup test".into())) })
+        }
+
+        fn next_signaling_event<'a>(
+            &'a self,
+        ) -> crate::engine::rtc::RtcFuture<'a, mxcat_rtc::SignalingEvent> {
+            Box::pin(async { Err(EngineError::Backend("unused in cleanup test".into())) })
+        }
+
+        fn control_channel<'a>(&'a self) -> crate::engine::rtc::RtcFuture<'a, Arc<dyn RtcChannel>> {
+            Box::pin(async { Err(EngineError::Backend("unused in cleanup test".into())) })
+        }
+
+        fn wait_connected<'a>(&'a self) -> crate::engine::rtc::RtcFuture<'a, ()> {
+            Box::pin(async { Err(EngineError::Backend("unused in cleanup test".into())) })
+        }
+
+        fn fingerprint_verified(&self) -> bool {
+            false
+        }
+
+        fn admit_streams<'a>(&'a self) -> crate::engine::rtc::RtcFuture<'a, ()> {
+            Box::pin(async { Err(EngineError::Backend("unused in cleanup test".into())) })
+        }
+
+        fn create_stream_channel<'a>(
+            &'a self,
+            _id: u64,
+        ) -> crate::engine::rtc::RtcFuture<'a, Arc<dyn RtcChannel>> {
+            Box::pin(async { Err(EngineError::Backend("unused in cleanup test".into())) })
+        }
+
+        fn next_stream_channel<'a>(
+            &'a self,
+        ) -> crate::engine::rtc::RtcFuture<'a, Option<Arc<dyn RtcChannel>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn path_kind<'a>(&'a self) -> crate::engine::rtc::RtcFuture<'a, String> {
+            Box::pin(async { Err(EngineError::Backend("unused in cleanup test".into())) })
+        }
+
+        fn close<'a>(&'a self) -> crate::engine::rtc::RtcFuture<'a, ()> {
+            self.close_started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { std::future::pending::<Result<(), EngineError>>().await })
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_cleanup_bounds_hung_peer_close() {
+        let hung = Arc::new(HungClosePeer {
+            close_started: std::sync::atomic::AtomicBool::new(false),
+        });
+        let peer: Arc<dyn RtcPeer> = hung.clone();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut sig = None;
+        let (core_session, generation) = lease_test_binding();
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            cleanup_connector_session(
+                Some(&peer),
+                None,
+                &mut sig,
+                None,
+                None,
+                None,
+                &cancel,
+                &core_session,
+                generation,
+                Duration::from_millis(40),
+            ),
+        )
+        .await
+        .expect("cleanup must not hang on a stuck peer.close");
+        assert!(
+            hung.close_started.load(std::sync::atomic::Ordering::SeqCst),
+            "cleanup must attempt to close the peer"
+        );
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn connector_cleanup_invalidates_authorization_on_early_exit() {
+        let listener_name = LocalPeerName::new("listener.mxcat.test").expect("name");
+        let policy =
+            LocalListenerPolicy::new(ExpectedPeerNames::new([listener_name]).expect("expected"))
+                .expect("policy");
+        let mut authorizer = local_authorizer(&policy, LocalRole::Connector).expect("authorizer");
+        let listener = runtime_test_principal(LocalRole::Connector, "listener.mxcat.test", 0x14);
+        let context = runtime_test_context(0x34, listener);
+        let core_session = context.session_id().clone();
+        let generation = context.generation();
+        let core::Admission::Granted(capability) = authorizer.begin_local(context) else {
+            panic!("expected local authorization grant");
+        };
+        assert!(capability.is_live());
+
+        let hung = Arc::new(HungClosePeer {
+            close_started: std::sync::atomic::AtomicBool::new(false),
+        });
+        let peer: Arc<dyn RtcPeer> = hung.clone();
+        let cancel = CancellationToken::new();
+        let mut sig = None;
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            cleanup_connector_session(
+                Some(&peer),
+                None,
+                &mut sig,
+                Some(&mut authorizer),
+                Some(&capability),
+                None,
+                &cancel,
+                &core_session,
+                generation,
+                Duration::from_millis(40),
+            ),
+        )
+        .await
+        .expect("early-exit cleanup must be bounded for a stuck peer.close");
+        assert!(
+            hung.close_started.load(std::sync::atomic::Ordering::SeqCst),
+            "cleanup must attempt to close the peer"
+        );
+        assert!(!capability.is_live(), "capability must be invalidated");
+        assert!(
+            !authorizer.invalidate_session(&core_session),
+            "cleanup must remove the issued session from the authorizer"
+        );
     }
 }

@@ -257,6 +257,47 @@ fn local_message_has_no_matrix_recipient_or_timestamps_and_rejects_unknown_field
 }
 
 #[test]
+fn local_message_rejects_explicit_null_for_optional_fields() {
+    let discover = local_message(MessageKind::Discover);
+    let mut value = serde_json::to_value(&discover).expect("value");
+    value["port"] = serde_json::Value::Null;
+    assert!(matches!(
+        LocalMessage::from_json_str(&value.to_string()),
+        Err(ProtocolError::MalformedJson(_))
+    ));
+
+    let offer = local_offer();
+    let mut value = serde_json::to_value(&offer).expect("value");
+    value["attempt"] = serde_json::Value::Null;
+    assert!(matches!(
+        LocalMessage::from_json_str(&value.to_string()),
+        Err(ProtocolError::MalformedJson(_))
+    ));
+
+    let grant = local_grant();
+    let mut value = serde_json::to_value(&grant).expect("value");
+    value["retry_after_ms"] = serde_json::Value::Null;
+    assert!(matches!(
+        LocalMessage::from_json_str(&value.to_string()),
+        Err(ProtocolError::MalformedJson(_))
+    ));
+
+    // Absent optional fields remain valid and serialize without null keys.
+    let json = discover.to_json_string().expect("json");
+    assert!(!json.contains("null"));
+    assert_eq!(
+        LocalMessage::from_json_str(&json).expect("roundtrip"),
+        discover
+    );
+    let json = offer.to_json_string().expect("json");
+    assert!(!json.contains("null"));
+    assert_eq!(
+        LocalMessage::from_json_str(&json).expect("roundtrip"),
+        offer
+    );
+}
+
+#[test]
 fn local_grant_accepts_only_local_method_and_matrix_rejects_it() {
     assert_eq!(
         LocalAuthorizationMethod::parse("local-mtls-v1").expect("local method"),
