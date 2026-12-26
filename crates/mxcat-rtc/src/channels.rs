@@ -350,6 +350,11 @@ impl SessionLimits {
         if self.incoming_channel_queue_capacity == 0 {
             return Err(ConfigError::ZeroIncomingChannelQueueCapacity);
         }
+        if self.signaling_queue_capacity > SEMAPHORE_MAX_PERMITS
+            || self.incoming_channel_queue_capacity > SEMAPHORE_MAX_PERMITS
+        {
+            return Err(ConfigError::LimitTooLarge);
+        }
         if self.sctp_receive_buffer_bytes < 1500 {
             return Err(ConfigError::SctpReceiveBufferTooSmall);
         }

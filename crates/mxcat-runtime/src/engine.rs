@@ -793,7 +793,7 @@ pub(crate) async fn persist_refreshed_restore_on_failure(
     original: &StoredCredentials,
     mut refreshed: StoredCredentials,
     now_ms: u64,
-) -> Result<(), EngineError> {
+) -> Result<CredentialStateSnapshot, EngineError> {
     if refreshed.user_id != original.user_id
         || refreshed.device_id != original.device_id
         || !homeserver_urls_equal(&refreshed.homeserver, &original.homeserver)
@@ -825,7 +825,7 @@ pub(crate) async fn persist_refreshed_restore_on_failure(
     auth.bump_credentials_epoch();
     inner.revoke_refresh_owner();
     inner.reset_refresh_status_after_credentials_installed();
-    Ok(())
+    Ok(credential_snapshot_locked(&auth, auth.credentials.as_ref()))
 }
 
 pub(crate) fn homeserver_urls_equal(left: &str, right: &str) -> bool {
@@ -1817,6 +1817,7 @@ impl EngineHandler for RuntimeEngine {
                                 now,
                             )
                             .await
+                            .map(|_| ())
                         {
                             if let Some(store_ref) = store.as_deref() {
                                 let _ = self

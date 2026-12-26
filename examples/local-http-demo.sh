@@ -9,9 +9,9 @@
 
 set -euo pipefail
 
-port="${1:-4096}"
-if ! [[ "$port" =~ ^[0-9]+$ ]] || ((port < 1 || port > 65535)); then
-  printf 'error: port must be an integer from 1 to 65535\n' >&2
+port="${1-4096}"
+if ! [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#$port > 65535 )); then
+  printf 'error: port must be a decimal integer from 1 to 65535 (no leading zeros)\n' >&2
   exit 2
 fi
 

@@ -688,6 +688,107 @@ fn session_config_rejects_data_capacity_exactly_at_initial_window() {
     );
 }
 
+#[test]
+fn session_config_rejects_overflowing_deadlines() {
+    SessionConfig::default()
+        .validate()
+        .expect("default session config valid");
+
+    let mut overflowing = Duration::from_secs(1);
+    while Instant::now().checked_add(overflowing).is_some() {
+        match overflowing.checked_mul(2) {
+            Some(next) => overflowing = next,
+            None => {
+                overflowing = Duration::MAX;
+                break;
+            }
+        }
+    }
+    assert!(
+        Instant::now().checked_add(overflowing).is_none(),
+        "expected a duration that overflows Instant::checked_add"
+    );
+
+    for duration in [Duration::MAX, overflowing] {
+        let open = SessionConfig {
+            open_deadline: duration,
+            ..SessionConfig::default()
+        };
+        assert!(
+            matches!(open.validate(), Err(SessionError::InvalidConfig(_))),
+            "open_deadline {duration:?} must be rejected"
+        );
+
+        let monitor = SessionConfig {
+            monitor_interval: duration,
+            ..SessionConfig::default()
+        };
+        assert!(
+            matches!(monitor.validate(), Err(SessionError::InvalidConfig(_))),
+            "monitor_interval {duration:?} must be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_construction_rejects_overflowing_deadlines() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+
+    for (scope, duration) in [
+        ("open_deadline", Duration::MAX),
+        ("monitor_interval", Duration::MAX),
+    ] {
+        let mut config = fast_config();
+        if scope == "open_deadline" {
+            config.open_deadline = duration;
+        } else {
+            config.monitor_interval = duration;
+        }
+
+        let (_, listener_transport) = MemoryTransport::pair();
+        let listener_transport = Arc::new(listener_transport);
+        let (_, _, generation) = authorized_session(67, 1);
+        let (listener_auth, _, _) = authorized_session(68, 1);
+        let pin = pin_literal_target(target_addr, generation, Duration::from_secs(5));
+        let error = ListenerSession::new(
+            Arc::clone(&listener_transport) as Arc<dyn StreamTransport>,
+            listener_auth,
+            generation,
+            loopback_bind(42022),
+            pin,
+            "127.0.0.1".parse().expect("loopback IP"),
+            config.clone(),
+        )
+        .err()
+        .expect("listener must reject overflowing deadline");
+        assert!(
+            matches!(error, SessionError::InvalidConfig(_)),
+            "listener: {scope}: {error:?}"
+        );
+
+        let (connector_transport, _listener_transport) = MemoryTransport::pair();
+        let connector_transport = Arc::new(connector_transport);
+        let (connector_auth, _, generation) = authorized_session(69, 1);
+        let local_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind connector listener");
+        let error = ConnectorSession::new(
+            Arc::clone(&connector_transport) as Arc<dyn StreamTransport>,
+            ConnectorListener::from_tokio(local_listener, loopback_bind(42023)),
+            connector_auth,
+            generation,
+            ConnectorOptions::new(config),
+        )
+        .err()
+        .expect("connector must reject overflowing deadline");
+        assert!(
+            matches!(error, SessionError::InvalidConfig(_)),
+            "connector: {scope}: {error:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn session_config_rejects_stream_queue_limit_without_outbound_headroom() {
     let window = INITIAL_RECEIVE_WINDOW as usize;

@@ -1061,6 +1061,8 @@ pub struct CredentialManager<S: SecureStore> {
     store: S,
     state: Mutex<CredentialState>,
     refresh_lock: Mutex<()>,
+    #[cfg(test)]
+    post_current_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 fn validate_credentials(credentials: &Credentials) -> Result<(), CredentialError> {
@@ -1110,6 +1112,8 @@ impl<S: SecureStore> CredentialManager<S> {
                 persist_pending: false,
             }),
             refresh_lock: Mutex::new(()),
+            #[cfg(test)]
+            post_current_hook: Mutex::new(None),
         }
     }
 
@@ -1277,17 +1281,40 @@ impl<S: SecureStore> CredentialManager<S> {
     {
         let _guard = self.refresh_lock.lock().expect("refresh lock");
         let held = self.current()?;
+        #[cfg(test)]
+        {
+            let hook = self
+                .post_current_hook
+                .lock()
+                .expect("post-current hook lock")
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if !credentials_same_identity(&held.0, expected) {
             return Err(IdentityError::AccountMismatch.into());
         }
         if held.1 != expected_generation {
             // Another owner already refreshed the same identity; do not call
-            // the refresher again. Best-effort persist any rotated credentials
-            // whose earlier store write failed.
+            // the refresher again. Recheck the state under the lock because a
+            // concurrent logout, revocation or newer login may have landed
+            // since `current()` released it, then best-effort persist any
+            // rotated credentials whose earlier store write failed.
             let mut state = self.state.lock().expect("credential state lock");
             self.ensure_loaded_locked(&mut state)?;
+            if state.revoked || state.credentials.is_none() {
+                return Err(CredentialError::LoginRequired);
+            }
+            let current = state
+                .credentials
+                .clone()
+                .ok_or(CredentialError::LoginRequired)?;
+            if !credentials_same_identity(&current, &held.0) {
+                return Err(IdentityError::AccountMismatch.into());
+            }
             self.retry_pending_best_effort_locked(&mut state);
-            return Ok(held.0);
+            return Ok(current);
         }
         // If the previous owner rotated credentials but could not persist them,
         // retry persistence before consuming the new refresh token again.
@@ -3192,6 +3219,104 @@ mod tests {
                 IdentityError::InvalidHomeserverUrl
             ))
         ));
+    }
+
+    #[test]
+    fn stale_generation_mismatch_rechecks_logout_and_other_account_after_current() {
+        for logout in [true, false] {
+            let store = mem_store();
+            let manager = Arc::new(CredentialManager::new(store.clone()));
+            let user = UserId::parse("@alice:example.org").unwrap();
+            let device = DeviceId::parse("DEVICE1").unwrap();
+            manager
+                .confirm_and_persist(
+                    &user,
+                    &device,
+                    &sample_whoami(),
+                    sample_credentials("https://matrix.example.org", "old-token"),
+                )
+                .unwrap();
+            let (original, original_generation) = manager.current().unwrap();
+            // Advance generation while keeping Alice so the caller's expected
+            // generation is stale before entering the mismatch branch.
+            manager
+                .refresh_single_owner(&original, original_generation, |_old| {
+                    Ok(sample_credentials(
+                        "https://matrix.example.org",
+                        "rotated-token",
+                    ))
+                })
+                .unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            *manager.post_current_hook.lock().unwrap() = Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }));
+            let refresh_manager = Arc::clone(&manager);
+            let expected = original.clone();
+            let handle = std::thread::spawn(move || {
+                refresh_manager.refresh_single_owner(&expected, original_generation, |_| {
+                    panic!("stale-generation refresh must not call the refresher");
+                })
+            });
+            entered_rx
+                .recv()
+                .expect("refresh thread must reach the post-current barrier");
+            if logout {
+                manager.logout().unwrap();
+            } else {
+                let other_user = UserId::parse("@bob:example.org").unwrap();
+                let other_device = DeviceId::parse("DEVICE2").unwrap();
+                let other_whoami = WhoAmI {
+                    user_id: other_user.clone(),
+                    device_id: Some(other_device.clone()),
+                    is_guest: false,
+                };
+                manager
+                    .confirm_and_persist(
+                        &other_user,
+                        &other_device,
+                        &other_whoami,
+                        Credentials {
+                            user_id: other_user.clone(),
+                            device_id: other_device.clone(),
+                            homeserver: "https://matrix.example.org".into(),
+                            access_token: "other-account-token".into(),
+                            refresh_token: None,
+                            oauth_session_json: None,
+                            saved_at_ms: 2,
+                        },
+                    )
+                    .expect("concurrent login for another account");
+            }
+            release_tx.send(()).unwrap();
+            let result = handle.join().unwrap();
+            if logout {
+                assert!(
+                    matches!(result, Err(CredentialError::LoginRequired)),
+                    "stale-generation refresh must not return credentials after logout"
+                );
+                assert!(matches!(
+                    manager.current(),
+                    Err(CredentialError::LoginRequired)
+                ));
+                let reopened = CredentialManager::new(store);
+                assert!(reopened.load().unwrap().is_none());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(CredentialError::Identity(IdentityError::AccountMismatch))
+                ));
+                let (current, _) = manager.current().unwrap();
+                assert_eq!(current.user_id.as_str(), "@bob:example.org");
+                assert_eq!(current.device_id.as_str(), "DEVICE2");
+                assert_eq!(current.access_token, "other-account-token");
+                let reopened = CredentialManager::new(store);
+                let restored = reopened.load().unwrap().expect("new login stays persisted");
+                assert_eq!(restored.user_id.as_str(), "@bob:example.org");
+            }
+        }
     }
 
     #[test]

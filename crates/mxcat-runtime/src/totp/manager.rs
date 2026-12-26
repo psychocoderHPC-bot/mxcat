@@ -1652,12 +1652,16 @@ impl TotpService {
         let name = match &kind {
             PendingKind::NewProfile { name, .. } | PendingKind::Rotate { name, .. } => name.clone(),
         };
+        let seed = Zeroizing::new(random_bytes::<SEED_BYTES>()?);
+        let enrollment_id = random_hex_16()?;
+        let nonce = random_hex_16()?;
+        let pending_id = enrollment_id.clone();
         // Validate factor state and stage the pending seed in one exclusive
         // transaction under the inner lock so lock()/purge_connection() cannot
         // run between validation and insertion and leave a stale seed behind.
         // A rotation is bound to the factor generation observed when staged, so
         // a stale pending seed can never apply to a newer generation.
-        self.transact(now_mono_ms, |inner, data, _generation, _key| {
+        let outcome = self.transact(now_mono_ms, |inner, data, _generation, _key| {
             let staged_generation = match &kind {
                 PendingKind::Rotate { .. } => data
                     .factor(&name)
@@ -1671,9 +1675,6 @@ impl TotpService {
                 }
             };
             Self::pending_slot_available(inner, &name, now_mono_ms)?;
-            let seed = Zeroizing::new(random_bytes::<SEED_BYTES>()?);
-            let enrollment_id = random_hex_16()?;
-            let nonce = random_hex_16()?;
             Ok((
                 Self::insert_pending_entry(
                     inner,
@@ -1682,13 +1683,24 @@ impl TotpService {
                     now_mono_ms,
                     warning,
                     seed,
-                    enrollment_id,
+                    pending_id,
                     nonce,
                     staged_generation,
                 ),
                 false,
             ))
-        })
+        });
+        if outcome.is_err() {
+            // A failed transaction commit never exposes the staged seed, so
+            // discard the orphaned pending entry instead of leaving it
+            // confirmable in memory.
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.pending.remove(&enrollment_id);
+        }
+        outcome
     }
 
     /// Begin a new random profile enrollment. The seed stays in memory only.

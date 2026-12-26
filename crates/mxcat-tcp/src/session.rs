@@ -90,10 +90,22 @@ impl SessionConfig {
                 "open handshake deadline must be positive".to_owned(),
             ));
         }
+        if Instant::now().checked_add(self.open_deadline).is_none() {
+            return Err(SessionError::InvalidConfig(format!(
+                "open handshake deadline {:?} overflows the monotonic clock",
+                self.open_deadline
+            )));
+        }
         if self.monitor_interval.is_zero() {
             return Err(SessionError::InvalidConfig(
                 "monitor interval must be positive".to_owned(),
             ));
+        }
+        if Instant::now().checked_add(self.monitor_interval).is_none() {
+            return Err(SessionError::InvalidConfig(format!(
+                "monitor interval {:?} overflows the monotonic clock",
+                self.monitor_interval
+            )));
         }
         if self.stream.initial_receive_window == 0 {
             return Err(SessionError::InvalidConfig(
@@ -555,6 +567,14 @@ pub(crate) enum HandshakeError {
     Cancelled,
     Expired,
     Transport(TransportError),
+}
+
+pub(crate) fn checked_deadline(timeout: Duration) -> Result<Instant, SessionError> {
+    Instant::now().checked_add(timeout).ok_or_else(|| {
+        SessionError::InvalidConfig(format!(
+            "open handshake deadline {timeout:?} overflows the monotonic clock"
+        ))
+    })
 }
 
 fn remaining_before(deadline: Instant) -> Result<Duration, HandshakeError> {

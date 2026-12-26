@@ -15,8 +15,9 @@ use tokio_util::task::TaskTracker;
 
 use super::{
     HandshakeError, SessionConfig, SessionError, SessionExpiry, SessionStopReason,
-    SessionStreamState, StopController, StreamSlot, authorized_now, expiry_expired, recv_handshake,
-    send_control_best_effort, send_handshake, validate_live_session,
+    SessionStreamState, StopController, StreamSlot, authorized_now, checked_deadline,
+    expiry_expired, recv_handshake, send_control_best_effort, send_handshake,
+    validate_live_session,
 };
 use crate::budget::DaemonQueueBudget;
 use crate::endpoint::TcpError;
@@ -382,7 +383,7 @@ async fn run_connector_stream(
         return Err(SessionError::Unauthorized);
     }
     let expected_label = stream_label(id);
-    let deadline = Instant::now() + rt.config.open_deadline;
+    let deadline = checked_deadline(rt.config.open_deadline)?;
 
     let remaining = deadline
         .checked_duration_since(Instant::now())

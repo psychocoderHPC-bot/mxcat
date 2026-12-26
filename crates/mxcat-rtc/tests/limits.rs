@@ -254,6 +254,41 @@ fn semaphore_limit_bounds_are_validated() {
 }
 
 #[test]
+fn session_queue_capacities_are_bounded_by_semaphore_limit() {
+    let max = usize::MAX >> 3;
+    let accepted = SessionLimits {
+        signaling_queue_capacity: max,
+        incoming_channel_queue_capacity: max,
+        ..SessionLimits::default()
+    };
+    assert_eq!(accepted.validate(), Ok(()));
+
+    let over = SessionLimits {
+        signaling_queue_capacity: max + 1,
+        ..SessionLimits::default()
+    };
+    assert_eq!(over.validate(), Err(ConfigError::LimitTooLarge));
+
+    let over = SessionLimits {
+        incoming_channel_queue_capacity: max + 1,
+        ..SessionLimits::default()
+    };
+    assert_eq!(over.validate(), Err(ConfigError::LimitTooLarge));
+
+    let signaling_max = SessionLimits {
+        signaling_queue_capacity: usize::MAX,
+        ..SessionLimits::default()
+    };
+    assert_eq!(signaling_max.validate(), Err(ConfigError::LimitTooLarge));
+
+    let incoming_max = SessionLimits {
+        incoming_channel_queue_capacity: usize::MAX,
+        ..SessionLimits::default()
+    };
+    assert_eq!(incoming_max.validate(), Err(ConfigError::LimitTooLarge));
+}
+
+#[test]
 fn control_and_stream_labels_are_strict() {
     assert_eq!(CONTROL_LABEL, "mxcat.v1.control");
     assert_eq!(control_label(), "mxcat.v1.control");

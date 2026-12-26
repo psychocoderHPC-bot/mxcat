@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use mxcat_rtc::{
-    AdapterConfig, CandidateInit, CandidateKind, CandidateOutcome, ChannelError, CreditConfig,
-    DtlsFingerprint, Generation, IpFamily, IpSubnet, LOCAL_POLICY_VIOLATION, LocalCandidateEvent,
-    LocalPolicyViolation, LocalRtcPolicy, NetworkPolicy, PathKind, RemoteCandidate,
-    RemoteDescription, RtcConnectionState, RtcError, RtcSession, SIGNAL_VERSION, SdpType,
-    SessionLimits, SignalingEvent, StunOption, TurnCredentialProvider, TurnCredentials, TurnMode,
-    TurnProviderError,
+    AdapterConfig, CandidateInit, CandidateKind, CandidateOutcome, ChannelError, ConfigError,
+    CreditConfig, DtlsFingerprint, Generation, IpFamily, IpSubnet, LOCAL_POLICY_VIOLATION,
+    LocalCandidateEvent, LocalPolicyViolation, LocalRtcPolicy, NetworkPolicy, PathKind,
+    RemoteCandidate, RemoteDescription, RtcConnectionState, RtcError, RtcSession, SIGNAL_VERSION,
+    SdpType, SessionLimits, SignalingEvent, StunOption, TurnCredentialProvider, TurnCredentials,
+    TurnMode, TurnProviderError,
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -2567,6 +2567,32 @@ async fn local_strict_policy_unverified_path_tears_down_with_typed_error() {
         Err(RtcError::Closed)
     ));
     listener.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_session_queue_capacities_are_rejected_without_panicking() {
+    let generation = Generation::new(1000);
+    for limits in [
+        SessionLimits {
+            signaling_queue_capacity: usize::MAX,
+            ..SessionLimits::default()
+        },
+        SessionLimits {
+            incoming_channel_queue_capacity: usize::MAX,
+            ..SessionLimits::default()
+        },
+    ] {
+        let error = RtcSession::new_listener(
+            AdapterConfig::loopback_for_tests(generation, host_only_policy()).with_limits(limits),
+        )
+        .await
+        .err()
+        .expect("oversized session queue capacity must fail validation");
+        assert!(
+            matches!(error, RtcError::Config(ConfigError::LimitTooLarge)),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

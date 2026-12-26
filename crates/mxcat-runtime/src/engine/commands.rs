@@ -326,20 +326,6 @@ impl UnlockRelockGuard<'_> {
         self.own_live = session;
     }
 
-    fn refresh_own_snapshot(&mut self) -> Option<super::CredentialStateSnapshot> {
-        let Ok(auth) = self.inner.auth.lock() else {
-            self.snapshot = None;
-            return None;
-        };
-        let Ok(credentials) = self.store.load_credentials() else {
-            self.snapshot = None;
-            return None;
-        };
-        let snapshot = super::credential_snapshot_locked(&auth, credentials.as_ref());
-        self.snapshot = Some(snapshot.clone());
-        Some(snapshot)
-    }
-
     fn live_matches(recorded: Option<&InstalledSession>, current: &InstalledSession) -> bool {
         recorded.is_some_and(|session| session == current || session.matches(current))
     }
@@ -760,6 +746,7 @@ async fn login(
     let _ = inner.backend.cancel_login().await;
     let prior_session = capture_prior_login_session(inner);
     let now = inner.now_ms();
+    let login_id = proto::random_hex_16()?;
     let started = inner
         .backend
         .start_login(LoginStartRequest {
@@ -768,6 +755,7 @@ async fn login(
             passphrase: passphrase.cloned(),
             state_dir: Some(ctx.paths.profile_state_dir.clone()),
             device_name: Some(device_name),
+            flow_id: login_id.clone(),
             now_ms: now,
         })
         .await?;
@@ -906,7 +894,6 @@ async fn login(
         started.method.as_str(),
     ) {
         (Some(verification_uri), Some(user_code), "device_code") => {
-            let login_id = proto::random_hex_16()?;
             let mut pending = PendingLogin::new(
                 login_id.clone(),
                 user.to_owned(),
@@ -946,7 +933,6 @@ async fn login(
             })
         }
         (Some(verification_uri), None, "browser_pkce") => {
-            let login_id = proto::random_hex_16()?;
             let mut pending = PendingLogin::new_browser_pkce(
                 login_id.clone(),
                 user.to_owned(),
@@ -1096,7 +1082,7 @@ async fn login_poll(
             DeviceCodeAction::PollNow => {}
         }
     }
-    let outcome = match inner.backend.poll_login(now).await {
+    let outcome = match inner.backend.poll_login(now, login_id).await {
         Ok(outcome) => outcome,
         Err(error) => {
             let _login_start = inner.login_start_lock.lock().await;
@@ -1507,10 +1493,14 @@ async fn unlock(
                 )
                 .await
                 {
-                    Ok(()) => {
-                        if let Some(refreshed_snapshot) = relock_guard.refresh_own_snapshot() {
-                            snapshot = refreshed_snapshot;
-                        }
+                    Ok(refreshed_snapshot) => {
+                        // Adopt only the rotated snapshot returned atomically
+                        // under credential_lock. A concurrent login can still
+                        // commit after that lock is released, so cleanup below
+                        // must compare against this exact generation rather
+                        // than re-reading whatever credentials are current.
+                        relock_guard.observe_snapshot(&refreshed_snapshot);
+                        snapshot = refreshed_snapshot;
                         error
                     }
                     Err(persist_error) => {

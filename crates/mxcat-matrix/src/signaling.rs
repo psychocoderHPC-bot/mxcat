@@ -9,7 +9,7 @@
 //! it never trusts the raw `sender` field of an event. Enrollment uses a
 //! separate event type family from protocol signaling.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use serde_json::{Map, Value};
@@ -387,7 +387,6 @@ impl DedupKey {
 pub struct DedupCache {
     ttl_ms: u64,
     capacity: usize,
-    order: VecDeque<(DedupKey, u64)>,
     seen: HashMap<DedupKey, u64>,
 }
 
@@ -404,25 +403,17 @@ impl DedupCache {
         Self {
             ttl_ms: ttl_ms.max(DEDUP_TTL_MS),
             capacity: capacity.max(1),
-            order: VecDeque::new(),
             seen: HashMap::new(),
         }
     }
 
     fn prune(&mut self, now_ms: u64) {
-        while let Some((key, expires_at)) = self.order.front().cloned() {
-            // Entries stay live through `expires_at` inclusively: a message
-            // accepted at the earliest allowed clock skew is still fresh at
-            // the end of the full validity window.
-            if expires_at < now_ms {
-                self.order.pop_front();
-                if self.seen.get(&key) == Some(&expires_at) {
-                    self.seen.remove(&key);
-                }
-            } else {
-                break;
-            }
-        }
+        // Prune by expiry rather than insertion order: wall-clock rollback can
+        // make a later entry expire before an earlier one. Entries stay live
+        // through `expires_at` inclusively: a message accepted at the earliest
+        // allowed clock skew is still fresh at the end of the full validity
+        // window.
+        self.seen.retain(|_, expires_at| *expires_at >= now_ms);
     }
 
     /// Checks and records a logical id. Returns [`RejectReason::Replay`] for a
@@ -437,8 +428,7 @@ impl DedupCache {
             return Err(RejectReason::ReplayCacheFull);
         }
         let expires_at = now_ms.saturating_add(self.ttl_ms);
-        self.seen.insert(key.clone(), expires_at);
-        self.order.push_back((key, expires_at));
+        self.seen.insert(key, expires_at);
         Ok(())
     }
 
@@ -2101,6 +2091,38 @@ mod tests {
             cache.check_and_insert(key4, 300_000),
             Err(RejectReason::Replay)
         );
+    }
+
+    #[test]
+    fn dedup_cache_prunes_expired_entry_after_wall_clock_rollback() {
+        let mut cache = DedupCache::new(1_000, 2);
+        let peer = DeviceId::parse("PEER").unwrap();
+        let key = DeviceKey::parse("key-a").unwrap();
+        let id_a = MessageId::parse(&hex::encode([9u8; 16])).unwrap();
+        let id_b = MessageId::parse(&hex::encode([10u8; 16])).unwrap();
+        let id_c = MessageId::parse(&hex::encode([11u8; 16])).unwrap();
+        let key_a = DedupKey::new(&peer, &key, &id_a);
+        let key_b = DedupKey::new(&peer, &key, &id_b);
+        let key_c = DedupKey::new(&peer, &key, &id_c);
+        // A is inserted later on the wall clock than B but expires later.
+        cache.check_and_insert(key_a.clone(), 100_000).unwrap();
+        cache.check_and_insert(key_b.clone(), 0).unwrap();
+        assert_eq!(cache.len(), 2);
+        // At 140_001 B has expired even though A, at the front of insertion
+        // order, is still live through 240_000.
+        cache.check_and_insert(key_c.clone(), 140_001).unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache.check_and_insert(key_a, 140_001),
+            Err(RejectReason::Replay)
+        );
+        assert_eq!(
+            cache.check_and_insert(key_c, 140_001),
+            Err(RejectReason::Replay)
+        );
+        // B was pruned and can be accepted again once capacity frees.
+        cache.check_and_insert(key_b, 240_001).unwrap();
+        assert_eq!(cache.len(), 2);
     }
 
     #[test]

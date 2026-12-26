@@ -866,15 +866,21 @@ struct EnvelopeSdp {
     reassembler: Option<SdpReassembler>,
     inline_seen: bool,
     deadline_ms: u64,
+    clock: Arc<dyn SuspendAwareClock>,
 }
 
 impl EnvelopeSdp {
     fn new(handshake_timeout_ms: u64) -> Self {
-        let now = proto::now_ms();
+        Self::with_clock(handshake_timeout_ms, Arc::new(SystemSuspendClock))
+    }
+
+    fn with_clock(handshake_timeout_ms: u64, clock: Arc<dyn SuspendAwareClock>) -> Self {
+        let now = clock.now_millis();
         Self {
             reassembler: None,
             inline_seen: false,
             deadline_ms: now.saturating_add(handshake_timeout_ms),
+            clock,
         }
     }
 
@@ -900,7 +906,7 @@ impl EnvelopeSdp {
                 "mixed or duplicate local SDP descriptions".into(),
             ));
         }
-        let now = proto::now_ms();
+        let now = self.clock.now_millis();
         let reassembler = self.reassembler.get_or_insert_with(|| {
             SdpReassembler::new(
                 protocol_session.clone(),
@@ -1775,8 +1781,8 @@ async fn run_listener_session_inner(
                             break Err(error);
                         }
                     }
-                    EnvelopeKind::IceDone | EnvelopeKind::Cancel => {}
-                    EnvelopeKind::Close => break Ok(()),
+                    EnvelopeKind::IceDone => {}
+                    EnvelopeKind::Close | EnvelopeKind::Cancel => break Ok(()),
                     _ => {}
                 }
             }
@@ -2460,8 +2466,10 @@ async fn run_connector_session_inner(
                                 return Ok(());
                             };
                         }
-                        EnvelopeKind::IceDone | EnvelopeKind::Cancel => {}
-                        EnvelopeKind::Close => {
+                        EnvelopeKind::IceDone => {}
+                        EnvelopeKind::Cancel | EnvelopeKind::Close => {
+                            let _ = peer.close().await;
+                            close_signal(&mut sig).await;
                             return Ok(());
                         }
                         _ => {}
@@ -2527,8 +2535,11 @@ async fn run_connector_session_inner(
                                 return Ok(());
                             };
                     }
-                    EnvelopeKind::IceDone | EnvelopeKind::Cancel => {}
-                    EnvelopeKind::Close => {
+                    EnvelopeKind::IceDone => {}
+                    EnvelopeKind::Cancel | EnvelopeKind::Close => {
+                        let _ = control.close().await;
+                        let _ = peer.close().await;
+                        close_signal(&mut sig).await;
                         return Ok(());
                     }
                     _ => {}
@@ -2675,8 +2686,8 @@ async fn run_connector_session_inner(
                             Err(error) => break Err(error),
                         }
                     }
-                    EnvelopeKind::IceDone | EnvelopeKind::Cancel => {}
-                    EnvelopeKind::Close => break Ok(()),
+                    EnvelopeKind::IceDone => {}
+                    EnvelopeKind::Close | EnvelopeKind::Cancel => break Ok(()),
                     _ => {}
                 }
             }
@@ -3487,6 +3498,123 @@ mod tests {
         let expected = first_envelope_fingerprint(envelopes.last().expect("envelopes"))
             .expect("final fragment carries the handshake fingerprint");
         assert_eq!(expected, description.fingerprint);
+    }
+
+    struct ReassemblyTestClock {
+        monotonic_ms: std::sync::atomic::AtomicU64,
+        wall_ms: std::sync::atomic::AtomicU64,
+    }
+
+    impl ReassemblyTestClock {
+        fn new(monotonic_ms: u64, wall_ms: u64) -> Self {
+            Self {
+                monotonic_ms: std::sync::atomic::AtomicU64::new(monotonic_ms),
+                wall_ms: std::sync::atomic::AtomicU64::new(wall_ms),
+            }
+        }
+
+        fn advance_monotonic(&self, delta_ms: u64) {
+            self.monotonic_ms
+                .fetch_add(delta_ms, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn jump_wall_forward(&self, delta_ms: u64) {
+            self.wall_ms
+                .fetch_add(delta_ms, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn wall_ms(&self) -> u64 {
+            self.wall_ms.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl SuspendAwareClock for ReassemblyTestClock {
+        fn now_millis(&self) -> u64 {
+            self.monotonic_ms.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn envelope_sdp_reassembly_uses_monotonic_deadline_and_ignores_wall_jump() {
+        let mut sdp_text = String::from("v=0\r\ns=mxcat\r\nt=0 0\r\n");
+        while sdp_text.len() <= 12 * 1024 {
+            sdp_text.push_str("a=x-padding:000000000000000000000000000000000000000000000000\r\n");
+        }
+        let sdp = SdpText::new(sdp_text).expect("valid sdp");
+        assert!(sdp.needs_fragmentation());
+        let fingerprint = (0..32).map(|_| "AB").collect::<Vec<_>>().join(":");
+        let description = mxcat_rtc::LocalDescriptionSignal {
+            version: mxcat_rtc::SIGNAL_VERSION,
+            generation: mxcat_rtc::Generation::new(1),
+            sdp_type: mxcat_rtc::SdpType::Offer,
+            sdp: sdp.as_str().to_owned(),
+            fingerprint: mxcat_rtc::DtlsFingerprint::new("sha-256", fingerprint)
+                .expect("valid fingerprint"),
+        };
+        let service = ProtoService::new("foo").expect("service");
+        let session_id =
+            mxcat_protocol::SessionId::new("11111111111111111111111111111111").expect("session");
+        let attempt =
+            mxcat_protocol::AttemptId::new("22222222222222222222222222222222").expect("attempt");
+        let envelopes = build_rtc_description_envelopes(
+            service,
+            session_id.clone(),
+            attempt,
+            EnvelopeKind::RtcOffer,
+            &description,
+        )
+        .expect("fragment envelopes");
+        assert!(envelopes.len() >= 2);
+
+        let clock = Arc::new(ReassemblyTestClock::new(5_000, 1_700_000_000_000));
+        let mut reassembler = EnvelopeSdp::with_clock(500, clock.clone());
+        assert!(
+            reassembler
+                .extract(&envelopes[0], &session_id)
+                .expect("first fragment accepted")
+                .is_none()
+        );
+        let wall_before = clock.wall_ms();
+        clock.jump_wall_forward(3_600_000);
+        clock.advance_monotonic(25);
+        assert_eq!(clock.wall_ms(), wall_before + 3_600_000);
+        for (index, envelope) in envelopes.iter().enumerate().skip(1) {
+            let extracted = reassembler
+                .extract(envelope, &session_id)
+                .expect("forward wall jump must not expire reassembly");
+            if index + 1 < envelopes.len() {
+                assert!(extracted.is_none());
+            } else {
+                assert_eq!(
+                    extracted
+                        .expect("final fragment completes after wall jump")
+                        .as_str(),
+                    sdp.as_str()
+                );
+            }
+        }
+
+        let expired_clock = Arc::new(ReassemblyTestClock::new(5_000, 1_700_000_000_000));
+        let mut expired = EnvelopeSdp::with_clock(500, expired_clock.clone());
+        assert!(
+            expired
+                .extract(&envelopes[0], &session_id)
+                .expect("first fragment accepted")
+                .is_none()
+        );
+        expired_clock.advance_monotonic(501);
+        let error = expired
+            .extract(&envelopes[1], &session_id)
+            .expect_err("monotonic expiry must reject a fragment");
+        match error {
+            EngineError::Protocol(message) => {
+                assert!(
+                    message.contains("deadline exceeded"),
+                    "unexpected error: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[tokio::test]

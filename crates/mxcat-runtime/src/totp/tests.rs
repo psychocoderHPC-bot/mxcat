@@ -2146,6 +2146,63 @@ fn anchor_write_failed_rotate_confirm_rolls_back_and_preserves_old_generation() 
     assert_eq!(listing.bindings[0].factor_generation, Some(1));
 }
 
+#[cfg(unix)]
+#[test]
+fn init_begin_commit_failure_discards_pending_seed() {
+    if nix::unistd::geteuid().is_root() {
+        // Permission-based commit failure cannot be injected as root.
+        return;
+    }
+    let env = TestEnv::new("init-begin-fail");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let _base_seed = confirm_new_profile(&service, "base", now, 3);
+    // Force rate-domain normalization so a clean init_begin transaction still
+    // commits and can fail at both vault and anchor persistence.
+    service
+        .transact(0, |_inner, data, _generation, _key| {
+            data.rate_domain = Some("stale-test-domain".to_owned());
+            Ok(((), true))
+        })
+        .expect("set stale rate domain");
+    let (root, anchor_path) = {
+        let inner = service.inner.lock().expect("inner");
+        (inner.root.clone(), inner.anchor_path.clone())
+    };
+    let anchor_dir = anchor_path.parent().expect("anchor parent").to_path_buf();
+
+    set_mode(&root, 0o500);
+    let result = service.init_begin("work", None, None, 14, 0);
+    set_mode(&root, 0o700);
+    assert_eq!(result.unwrap_err(), TotpRuntimeError::Storage);
+    assert_eq!(service.pending_count(), 0);
+
+    set_mode(&anchor_dir, 0o500);
+    let result = service.init_begin("work", None, None, 14, 0);
+    set_mode(&anchor_dir, 0o700);
+    assert_eq!(result.unwrap_err(), TotpRuntimeError::Storage);
+    assert_eq!(service.pending_count(), 0);
+
+    let started = service
+        .init_begin("work", None, None, 14, 0)
+        .expect("retry after restoring writes");
+    assert_eq!(service.pending_count(), 1);
+    let seed = pending_seed(&service, &started.enrollment_id);
+    let code = SecretText::new(code_for(seed, now + 30));
+    let profile = service
+        .init_confirm(
+            &started.enrollment_id,
+            &started.nonce,
+            14,
+            &code,
+            now + 30,
+            0,
+        )
+        .expect("confirm retried enrollment");
+    assert_eq!(profile.name, "work");
+    assert_eq!(service.pending_count(), 0);
+}
+
 #[test]
 fn stale_or_forged_anchor_fails_closed_without_auto_rollback() {
     let env = TestEnv::new("stale-anchor-failclosed");
