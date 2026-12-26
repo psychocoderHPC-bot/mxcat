@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mxcat_core::DeviceId as CoreDeviceId;
 use mxcat_matrix::identity::{
@@ -21,9 +21,10 @@ use tokio_util::sync::CancellationToken;
 use super::actor::{ActorMsg, CoreCommand, VerificationView};
 use super::approval;
 use super::backend::{
-    InstalledSession, LoginConfirmation, LoginPollOutcome, LoginStartRequest, RestoreFailure,
-    RestoreOutcome, RestoreSessionRequest, SharedBackend, VerificationOutcome,
-    VerificationSnapshot, VerificationStatus, validate_homeserver_override,
+    DeviceVerificationMark, DeviceVerificationState, InstalledSession, LoginConfirmation,
+    LoginPollOutcome, LoginStartRequest, RestoreFailure, RestoreOutcome, RestoreSessionRequest,
+    SharedBackend, VerificationOutcome, VerificationSnapshot, VerificationStatus,
+    validate_homeserver_override,
 };
 use super::login::{PendingLogin, PriorLoginSession, map_device_code_error};
 use super::state::{AuthState, PendingApproval, approver_record_for};
@@ -1890,19 +1891,38 @@ async fn verify_start(
     })
 }
 
+#[derive(Clone, Copy)]
+enum VerificationRollbackAction {
+    Restore(DeviceVerificationState),
+    Reset,
+}
+
 struct VerificationRollbackGuard {
     backend: SharedBackend,
+    auth: Arc<Mutex<AuthState>>,
     device: String,
+    expected_key_fingerprint: String,
     session: Option<InstalledSession>,
+    mark: DeviceVerificationMark,
     armed: bool,
 }
 
 impl VerificationRollbackGuard {
-    fn arm(backend: SharedBackend, device: String, session: Option<InstalledSession>) -> Self {
+    fn arm(
+        backend: SharedBackend,
+        auth: Arc<Mutex<AuthState>>,
+        device: String,
+        expected_key_fingerprint: String,
+        session: Option<InstalledSession>,
+        mark: DeviceVerificationMark,
+    ) -> Self {
         Self {
             backend,
+            auth,
             device,
+            expected_key_fingerprint,
             session,
+            mark,
             armed: true,
         }
     }
@@ -1911,14 +1931,39 @@ impl VerificationRollbackGuard {
         self.armed = false;
     }
 
+    fn rollback_action(&self) -> Option<VerificationRollbackAction> {
+        let target_reset = self
+            .auth
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .device_verification_reset(&self.device);
+        if target_reset {
+            return Some(VerificationRollbackAction::Reset);
+        }
+        match self.mark {
+            DeviceVerificationMark::AlreadyVerified => None,
+            DeviceVerificationMark::Changed { previous } => {
+                Some(VerificationRollbackAction::Restore(previous))
+            }
+        }
+    }
+
     async fn rollback(&mut self) {
         if !self.armed {
             return;
         }
-        let result = self
-            .backend
-            .reset_device_verification(self.device.clone(), self.session.clone())
-            .await;
+        let Some(action) = self.rollback_action() else {
+            self.armed = false;
+            return;
+        };
+        let result = perform_verification_rollback(
+            &self.backend,
+            &self.device,
+            &self.expected_key_fingerprint,
+            self.session.clone(),
+            action,
+        )
+        .await;
         self.armed = false;
         if let Err(reset_error) = result {
             tracing::error!(
@@ -1930,21 +1975,57 @@ impl VerificationRollbackGuard {
     }
 }
 
+async fn perform_verification_rollback(
+    backend: &SharedBackend,
+    device: &str,
+    expected_key_fingerprint: &str,
+    session: Option<InstalledSession>,
+    action: VerificationRollbackAction,
+) -> Result<(), EngineError> {
+    match action {
+        VerificationRollbackAction::Restore(previous) => {
+            backend
+                .restore_device_verification(
+                    device.to_owned(),
+                    previous,
+                    expected_key_fingerprint.to_owned(),
+                    session,
+                )
+                .await
+        }
+        VerificationRollbackAction::Reset => {
+            backend
+                .reset_device_verification(device.to_owned(), session)
+                .await
+        }
+    }
+}
+
 impl Drop for VerificationRollbackGuard {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
+        let action = self.rollback_action();
         self.armed = false;
+        let Some(action) = action else {
+            return;
+        };
         let backend = self.backend.clone();
         let device = self.device.clone();
+        let expected_key_fingerprint = self.expected_key_fingerprint.clone();
         let session = self.session.clone();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
-                    if let Err(reset_error) = backend
-                        .reset_device_verification(device.clone(), session)
-                        .await
+                    if let Err(reset_error) = perform_verification_rollback(
+                        &backend,
+                        &device,
+                        &expected_key_fingerprint,
+                        session,
+                        action,
+                    )
+                    .await
                     {
                         tracing::error!(
                             %reset_error,
@@ -1983,12 +2064,18 @@ async fn complete_explicit_verification(
         (auth.credentials_epoch, auth.trust_epoch)
     };
     let backend_session = inner.backend.live_session();
-    inner
+    let mark = inner
         .backend
         .mark_device_verified(device.to_owned(), expected_key_fingerprint.to_owned())
         .await?;
-    let mut rollback =
-        VerificationRollbackGuard::arm(inner.backend.clone(), device.to_owned(), backend_session);
+    let mut rollback = VerificationRollbackGuard::arm(
+        inner.backend.clone(),
+        inner.auth.clone(),
+        device.to_owned(),
+        expected_key_fingerprint.to_owned(),
+        backend_session,
+        mark,
+    );
     let operation = match inner.approval_gate.lock().await {
         Ok(operation) => operation,
         Err(error) => {

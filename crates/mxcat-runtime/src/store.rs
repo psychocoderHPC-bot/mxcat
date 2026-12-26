@@ -68,6 +68,10 @@ pub const MAX_AUDIT_RECORDS: usize = 512;
 pub const MAX_ENROLLMENT_REPLAY_RECORDS: usize = 2048;
 /// Maximum retained device trust continuity records.
 pub const MAX_DEVICE_TRUST_RECORDS: usize = 4096;
+/// Maximum size in bytes of a private profile metadata file read into memory.
+/// Larger files fail closed as corrupt instead of allocating unbounded memory.
+/// Matches the 1 MiB metadata/state JSON ceiling used by TOTP storage.
+pub const MAX_PRIVATE_STATE_BYTES: u64 = 1024 * 1024;
 /// Diagnostics log file name used by helper text.
 pub const DEFAULT_LOG_FILE_NAME: &str = "mxcat.log";
 
@@ -570,8 +574,17 @@ fn read_private_bytes(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
     let Some(mut file) = open_private_read(path)? else {
         return Ok(None);
     };
+    if file.metadata()?.len() > MAX_PRIVATE_STATE_BYTES {
+        return Err(StoreError::Corrupt);
+    }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    // Bound the read even if the file grows after the metadata check.
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_PRIVATE_STATE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PRIVATE_STATE_BYTES {
+        return Err(StoreError::Corrupt);
+    }
     Ok(Some(bytes))
 }
 
@@ -2089,6 +2102,11 @@ impl ProfileStateStore {
 
     fn write_json<T: Serialize>(&self, path: &Path, value: &T) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec(value).map_err(|_| StoreError::Corrupt)?;
+        if bytes.len() as u64 > MAX_PRIVATE_STATE_BYTES {
+            return Err(StoreError::Io(
+                "serialized private state exceeds maximum size".into(),
+            ));
+        }
         match atomic_write_private(path, &bytes) {
             Ok(()) | Err(StoreError::CommittedAfterSyncFailure(_)) => Ok(()),
             Err(error) => Err(error),

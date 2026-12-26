@@ -355,6 +355,31 @@ fn inspect_vault_artifact(
     Ok(Some(marker.generation))
 }
 
+fn is_vault_temp_file_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(".tmp-bak-")
+        .or_else(|| name.strip_prefix(".tmp-"))
+    else {
+        return false;
+    };
+    let Some((pid, suffix)) = rest.split_once('-') else {
+        return false;
+    };
+    // VaultStore::atomic_write_impl names temporaries with the decimal
+    // process id and an 11-character unpadded base64url suffix for 8 random
+    // bytes. Keep the match tighter than a bare `.tmp-*` prefix so unrelated
+    // entries still fail closed.
+    pid.parse::<u32>()
+        .map(|value| value.to_string())
+        .ok()
+        .as_deref()
+        == Some(pid)
+        && suffix.len() == 11
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 fn inspect_vault_root(paths: &ProfilePaths) -> Result<VaultInspection, TotpRuntimeError> {
     let root = paths.profile_state_dir.join(VAULT_DIR);
     match fs::symlink_metadata(&root) {
@@ -364,6 +389,7 @@ fn inspect_vault_root(paths: &ProfilePaths) -> Result<VaultInspection, TotpRunti
         }
         Err(_) => return Err(TotpRuntimeError::Storage),
     }
+    let mut stale_temps = Vec::new();
     for entry in fs::read_dir(&root).map_err(|_| TotpRuntimeError::Storage)? {
         let entry = entry.map_err(|_| TotpRuntimeError::Storage)?;
         let name = entry
@@ -382,11 +408,27 @@ fn inspect_vault_root(paths: &ProfilePaths) -> Result<VaultInspection, TotpRunti
             | "totp.vault"
             | "totp.vault.bak"
             | "totp.vault.meta" => {}
+            _ if is_vault_temp_file_name(&name) => {
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).map_err(|_| TotpRuntimeError::Storage)?;
+                validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
+                stale_temps.push(path);
+            }
             _ => return Err(TotpRuntimeError::Storage),
         }
     }
     let wrapped_key_generation = inspect_vault_artifact(&root, VAULT_KEY_ARTIFACT, false)?;
     let data_generation = inspect_vault_artifact(&root, TOTP_DATA_ARTIFACT, true)?;
+    // Remove recognized stale temporaries only after artifact validation, so
+    // an inconsistent vault keeps any leftover for recovery. The exclusive
+    // profile lock is held by the caller.
+    for path in stale_temps {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(TotpRuntimeError::Storage),
+        }
+    }
     let any_artifact = wrapped_key_generation.is_some() || data_generation.is_some();
     Ok(VaultInspection {
         wrapped_key_generation,
@@ -654,5 +696,114 @@ mod tests {
             validate_guard_metadata("svc", Some(marker(&[])), None, Some(backend), fresh_vault()),
             Err(TotpRuntimeError::Incompatible)
         ));
+    }
+
+    #[test]
+    fn guard_cleans_stale_vault_temporaries_and_rejects_unrelated_entries() {
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use crate::store::{ProfilePaths, validate_private_file};
+
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+        let dir_id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-guard-stale-temp-{}-{dir_id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let paths = ProfilePaths {
+            profile: "default".to_owned(),
+            config_path: base.join("config/mxcat/config.toml"),
+            state_root: base.join("state/mxcat"),
+            profile_state_dir: base.join("state/mxcat/default"),
+            runtime_base: base.join("runtime"),
+            runtime_root: base.join("runtime/mxcat"),
+            runtime_dir: base.join("runtime/mxcat/default"),
+            socket_path: base.join("runtime/mxcat/default/daemon.sock"),
+            lock_path: base.join("runtime/mxcat/default/daemon.lock"),
+        };
+        let root = paths.profile_state_dir.join(VAULT_DIR);
+        #[cfg(unix)]
+        fn set_mode(path: &Path, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+        #[cfg(not(unix))]
+        fn set_mode(_path: &Path, _mode: u32) {}
+        for dir in [
+            base.as_path(),
+            paths.state_root.as_path(),
+            paths.profile_state_dir.as_path(),
+            root.as_path(),
+        ] {
+            fs::create_dir_all(dir).expect("create dir");
+            set_mode(dir, 0o700);
+        }
+        let write_private = |path: &Path, bytes: &[u8]| {
+            fs::write(path, bytes).expect("write file");
+            set_mode(path, 0o600);
+        };
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+
+        let pid = std::process::id();
+        let stale = [
+            root.join(format!(".tmp-{pid}-AAAAAAAAAAA")),
+            root.join(format!(".tmp-bak-{pid}-abcDEF012_A")),
+        ];
+        for path in &stale {
+            write_private(path, b"stale temp");
+        }
+        let guard = guard_listener_metadata(&paths, "svc").expect("stale temporaries are cleaned");
+        assert!(!guard.initialized);
+        for path in &stale {
+            assert!(
+                !path.exists(),
+                "stale vault temporary must be removed: {}",
+                path.display()
+            );
+        }
+
+        let bad_names = [
+            "unrelated".to_owned(),
+            format!(".tmp-{pid}-AAAAAAAAAAAA"),
+            ".tmp-notapid-AAAAAAAAAAA".to_owned(),
+            format!(".tmp-{pid}-AAAAAAAAAA!"),
+            format!(".tmp-{pid}"),
+        ];
+        for name in bad_names {
+            let path = root.join(&name);
+            write_private(&path, b"unrelated");
+            assert_eq!(
+                guard_listener_metadata(&paths, "svc").unwrap_err(),
+                TotpRuntimeError::Storage,
+                "unrelated vault entry must fail closed: {name}"
+            );
+            fs::remove_file(&path).expect("remove unrelated");
+        }
+
+        #[cfg(unix)]
+        {
+            let broad = root.join(format!(".tmp-{pid}-BBBBBBBBBBB"));
+            write_private(&broad, b"stale temp");
+            set_mode(&broad, 0o644);
+            assert_eq!(
+                guard_listener_metadata(&paths, "svc").unwrap_err(),
+                TotpRuntimeError::Storage,
+                "stale temporary with unsafe permissions must fail closed"
+            );
+            fs::remove_file(&broad).expect("remove broad temp");
+        }
+
+        guard_listener_metadata(&paths, "svc").expect("baseline restored");
+        let lock_meta = fs::symlink_metadata(root.join(VAULT_LOCK_FILE)).expect("lock metadata");
+        validate_private_file(&lock_meta).expect("lock stays private");
     }
 }

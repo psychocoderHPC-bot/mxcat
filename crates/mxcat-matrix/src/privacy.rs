@@ -327,7 +327,6 @@ impl PrivacyGuard {
         {
             return Err(self.fail(PrivacyViolation::MalformedResponse));
         }
-
         if let Some(rooms) = object.get("rooms") {
             match rooms {
                 Value::Null => {}
@@ -385,6 +384,28 @@ impl PrivacyGuard {
             }
         }
 
+        match object.get("next_batch") {
+            None | Some(Value::Null) | Some(Value::String(_)) => {}
+            Some(_) => return Err(self.fail(PrivacyViolation::MalformedResponse)),
+        }
+        if let Some(otk_counts) = object.get("device_one_time_keys_count") {
+            match otk_counts {
+                Value::Null => {}
+                Value::Object(counts) => {
+                    if counts.values().any(|count| count.as_u64().is_none()) {
+                        return Err(self.fail(PrivacyViolation::MalformedResponse));
+                    }
+                }
+                _ => return Err(self.fail(PrivacyViolation::MalformedResponse)),
+            }
+        }
+        if let Some(fallback_types) = object.get("device_unused_fallback_key_types") {
+            match fallback_types {
+                Value::Null => {}
+                Value::Array(types) if types.iter().all(Value::is_string) => {}
+                _ => return Err(self.fail(PrivacyViolation::MalformedResponse)),
+            }
+        }
         let mut summary = AllowedSyncSummary {
             next_batch_present: object
                 .get("next_batch")
@@ -566,6 +587,41 @@ mod tests {
     }
 
     #[test]
+    fn guard_validates_allowed_scalar_and_count_field_shapes() {
+        for body in [
+            r#"{"next_batch":null,"device_one_time_keys_count":null,"device_unused_fallback_key_types":null}"#,
+            r#"{"device_one_time_keys_count":{},"device_unused_fallback_key_types":[]}"#,
+        ] {
+            let mut guard = PrivacyGuard::new();
+            let summary = guard
+                .inspect_sync_response(body)
+                .unwrap_or_else(|error| panic!("valid shape rejected: {error:?}"));
+            assert!(!summary.next_batch_present);
+            assert!(!guard.is_poisoned());
+        }
+        let malformed_bodies = [
+            r#"{"next_batch":{"secret":"room-data"}}"#,
+            r#"{"next_batch":42}"#,
+            r#"{"device_one_time_keys_count":{"x":{"content":"LEAK"}}}"#,
+            r#"{"device_one_time_keys_count":"LEAK"}"#,
+            r#"{"device_one_time_keys_count":{"signed_curve25519":-1}}"#,
+            r#"{"device_one_time_keys_count":{"signed_curve25519":null}}"#,
+            r#"{"device_unused_fallback_key_types":"LEAK"}"#,
+            r#"{"device_unused_fallback_key_types":[1]}"#,
+        ];
+        for body in malformed_bodies {
+            let mut guard = PrivacyGuard::new();
+            assert_eq!(
+                guard.inspect_sync_response(body),
+                Err(PrivacyViolation::MalformedResponse),
+                "malformed allowed field must fail closed: {body}"
+            );
+            assert!(guard.is_poisoned());
+            assert_eq!(guard.rejected_count(), 1);
+        }
+    }
+
+    #[test]
     fn guard_fails_closed_and_never_echoes_room_or_account_content() {
         let mut guard = PrivacyGuard::new();
         let room_body = r#"{
@@ -627,6 +683,10 @@ mod tests {
             r#"{"account_data":{"events":[]},"account_data":{"events":[{"type":"m.direct"}]}}"#,
             r#"{"to_device":{"events":"not-an-array"}}"#,
             r#"{"device_lists":{"changed":[1],"left":[]}}"#,
+            // Malformed allowed scalar/count/fallback fields.
+            r#"{"next_batch":{"secret":"room-data"}}"#,
+            r#"{"device_one_time_keys_count":{"x":{"content":"LEAK"}}}"#,
+            r#"{"device_unused_fallback_key_types":"LEAK"}"#,
         ];
         for body in malformed_bodies {
             let mut guard = PrivacyGuard::new();

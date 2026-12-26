@@ -50,13 +50,14 @@ pub use auth_refresh::{
     MAX_OAUTH_REFRESH_WAIT_MS, TokioAuthRefreshTimer,
 };
 pub use backend::{
-    AuthRefreshCallback, AuthRefreshFuture, BackendFuture, DirectoryDevice, InboundEnrollment,
-    InboundEvent, InboundProtocol, InstalledSession, LoginConfirmation, LoginPollOutcome,
-    LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity, ProductionMatrixBackend,
-    RefreshOutcome, RestoreFailure, RestoreFuture, RestoreOutcome, RestoreSessionRequest,
-    SasEmojiPrompt, SasPrompt, SessionGeneration, SharedBackend, TurnCredentialsLease,
-    VerificationCancelKind, VerificationFailure, VerificationFailureKind, VerificationOutcome,
-    VerificationSnapshot, VerificationStatus,
+    AuthRefreshCallback, AuthRefreshFuture, BackendFuture, DeviceVerificationMark,
+    DeviceVerificationState, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
+    InstalledSession, LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest,
+    MatrixBackend, OwnIdentity, ProductionMatrixBackend, RefreshOutcome, RestoreFailure,
+    RestoreFuture, RestoreOutcome, RestoreSessionRequest, SasEmojiPrompt, SasPrompt,
+    SessionGeneration, SharedBackend, TurnCredentialsLease, VerificationCancelKind,
+    VerificationFailure, VerificationFailureKind, VerificationOutcome, VerificationSnapshot,
+    VerificationStatus,
 };
 pub use control::{ControlError, ControlMessage};
 pub use rtc::{

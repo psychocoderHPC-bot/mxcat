@@ -495,6 +495,29 @@ pub enum VerificationStatus {
     TimedOut,
 }
 
+/// Backend directory verification state before an explicit SAS completion mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceVerificationState {
+    /// The device was present but not Matrix-verified.
+    Unverified,
+    /// The device was already Matrix-verified for the expected key.
+    Verified,
+    /// The device required fresh SAS verification after a reset.
+    Reset,
+}
+
+/// Effect of marking a target device verified in the backend directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceVerificationMark {
+    /// The target was already verified; the mark changed nothing.
+    AlreadyVerified,
+    /// The target moved to verified from the captured previous state.
+    Changed {
+        /// Verification state from before the mark.
+        previous: DeviceVerificationState,
+    },
+}
+
 /// Verification error classification preserved when crossing engine tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerificationFailureKind {
@@ -776,17 +799,36 @@ pub trait MatrixBackend: Send + Sync {
     /// `expected_key_fingerprint` is the key captured when the SAS flow
     /// started. Backends that keep a local pinned directory must refuse to
     /// mark a device verified when its current key no longer matches. Backends
-    /// without a local directory inherit a no-op.
+    /// without a local directory inherit a no-op. The returned mark captures
+    /// whether the target was already verified or which previous verification
+    /// state the mark replaced so callers can roll back only that change.
     fn mark_device_verified<'a>(
         &'a self,
         _device: String,
         _expected_key_fingerprint: String,
+    ) -> BackendFuture<'a, DeviceVerificationMark> {
+        Box::pin(async { Ok(DeviceVerificationMark::AlreadyVerified) })
+    }
+
+    /// Restores the exact verification state captured by a mark that changed
+    /// the target device. Approval, pinned key and session revocation are not
+    /// modified. Backends with a local directory only restore when the current
+    /// live session matches `session`, the target key still matches
+    /// `expected_key_fingerprint`, and the target still holds the marked
+    /// verified state; a missing, mismatched, replaced or concurrently changed
+    /// target is left untouched.
+    fn restore_device_verification<'a>(
+        &'a self,
+        _device: String,
+        _previous: DeviceVerificationState,
+        _expected_key_fingerprint: String,
+        _session: Option<InstalledSession>,
     ) -> BackendFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
 
-    /// Reverts a device verification mark after a concurrent local trust
-    /// change made the completion stale or the completion was cancelled.
+    /// Fail-closed reset of a device verification mark after a concurrent
+    /// local trust change reset the target or the completion was cancelled.
     /// Backends with a local directory reset the device verification state and
     /// fail closed only when the current live session matches `session`; a
     /// missing, mismatched or replaced session is left untouched.
@@ -1216,7 +1258,7 @@ impl MatrixBackend for ProductionMatrixBackend {
         &'a self,
         device: String,
         expected_key_fingerprint: String,
-    ) -> BackendFuture<'a, ()> {
+    ) -> BackendFuture<'a, DeviceVerificationMark> {
         #[cfg(feature = "matrix-sdk")]
         {
             self.inner
@@ -1225,6 +1267,29 @@ impl MatrixBackend for ProductionMatrixBackend {
         #[cfg(not(feature = "matrix-sdk"))]
         {
             let _ = (device, expected_key_fingerprint);
+            Box::pin(async { Ok(DeviceVerificationMark::AlreadyVerified) })
+        }
+    }
+
+    fn restore_device_verification<'a>(
+        &'a self,
+        device: String,
+        previous: DeviceVerificationState,
+        expected_key_fingerprint: String,
+        session: Option<InstalledSession>,
+    ) -> BackendFuture<'a, ()> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.restore_device_verification(
+                device,
+                previous,
+                expected_key_fingerprint,
+                session,
+            )
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = (device, previous, expected_key_fingerprint, session);
             Box::pin(async { Ok(()) })
         }
     }
@@ -1308,11 +1373,11 @@ mod production {
         SyncSubscriptions, SyncTiming, TrustRefresh, spawn_filtered_sync,
     };
     use super::{
-        BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
-        LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest, OwnIdentity,
-        RefreshOutcome, RestoreFailure, RestoreFuture, RestoreOutcome, RestoreSessionRequest,
-        SasEmojiPrompt, SasPrompt, TurnCredentialsLease, VerificationCancelKind,
-        VerificationSnapshot, VerificationStatus,
+        BackendFuture, DeviceVerificationMark, DeviceVerificationState, DirectoryDevice,
+        InboundEnrollment, InboundEvent, InboundProtocol, LoginConfirmation, LoginPollOutcome,
+        LoginStart, LoginStartRequest, OwnIdentity, RefreshOutcome, RestoreFailure, RestoreFuture,
+        RestoreOutcome, RestoreSessionRequest, SasEmojiPrompt, SasPrompt, TurnCredentialsLease,
+        VerificationCancelKind, VerificationSnapshot, VerificationStatus,
     };
     use crate::engine::EngineError;
     use crate::engine::state::sanitize_approval_provenance;
@@ -4392,7 +4457,7 @@ mod production {
             &'a self,
             device: String,
             expected_key_fingerprint: String,
-        ) -> BackendFuture<'a, ()> {
+        ) -> BackendFuture<'a, DeviceVerificationMark> {
             Box::pin(async move {
                 let device_id = MatrixDeviceId::parse(&device).map_err(|err| {
                     EngineError::InvalidRequest(format!("invalid device id: {err}"))
@@ -4417,6 +4482,15 @@ mod production {
                             .into(),
                     ));
                 }
+                let mark = match record.verification {
+                    VerificationState::Verified => DeviceVerificationMark::AlreadyVerified,
+                    VerificationState::Unverified => DeviceVerificationMark::Changed {
+                        previous: DeviceVerificationState::Unverified,
+                    },
+                    VerificationState::Reset => DeviceVerificationMark::Changed {
+                        previous: DeviceVerificationState::Reset,
+                    },
+                };
                 let result = directory
                     .mark_verified(&device_id, &key, true)
                     .map_err(|err| EngineError::TrustRequired(err.to_string()));
@@ -4425,6 +4499,58 @@ mod production {
                 }
                 drop(directory);
                 result?;
+                Ok(mark)
+            })
+        }
+
+        pub fn restore_device_verification<'a>(
+            &'a self,
+            device: String,
+            previous: DeviceVerificationState,
+            expected_key_fingerprint: String,
+            session: Option<super::InstalledSession>,
+        ) -> BackendFuture<'a, ()> {
+            Box::pin(async move {
+                let Some(expected) = session else {
+                    return Ok(());
+                };
+                let _guard = self.install_lock.lock().await;
+                let Some(current) = self.live_session() else {
+                    return Ok(());
+                };
+                if !current.matches(&expected) {
+                    return Ok(());
+                }
+                let device_id = MatrixDeviceId::parse(&device).map_err(|err| {
+                    EngineError::InvalidRequest(format!("invalid device id: {err}"))
+                })?;
+                let live = self.ensure_live()?;
+                let mut directory = live.directory.lock().expect("directory mutex poisoned");
+                let Some(record) = directory.get(&device_id).cloned() else {
+                    return Ok(());
+                };
+                if record.session_revoked || record.verification != VerificationState::Verified {
+                    return Ok(());
+                }
+                let Some(key) = record.key else {
+                    return Ok(());
+                };
+                if key.full_fingerprint() != expected_key_fingerprint {
+                    return Ok(());
+                }
+                let previous = match previous {
+                    DeviceVerificationState::Unverified => VerificationState::Unverified,
+                    DeviceVerificationState::Verified => VerificationState::Verified,
+                    DeviceVerificationState::Reset => VerificationState::Reset,
+                };
+                if previous == VerificationState::Verified {
+                    return Ok(());
+                }
+                directory
+                    .restore_verification(&device_id, previous)
+                    .map_err(|err| EngineError::TrustRequired(err.to_string()))?;
+                live.mark_local_mutation(&device_id);
+                drop(directory);
                 Ok(())
             })
         }
@@ -5766,6 +5892,141 @@ mod production {
                 VerificationState::Verified,
                 "stale fetch must not reset newer local verification"
             );
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
+        async fn mark_and_restore_device_verification_rolls_back_only_exact_change() {
+            let (inner, live, base) = offline_production_live("SELF", 1).await;
+            let peer = MatrixDeviceId::parse("PEER").unwrap();
+            let key = DeviceKey::parse("curve-key-peer").unwrap();
+            let fingerprint = key.full_fingerprint();
+            {
+                let mut directory = live.directory.lock().expect("directory mutex poisoned");
+                directory.update_device(peer.clone(), None, Some(key.clone()), false, false);
+            }
+            let mark = inner
+                .mark_device_verified("PEER".to_owned(), fingerprint.clone())
+                .await
+                .expect("mark unverified peer");
+            assert_eq!(
+                mark,
+                DeviceVerificationMark::Changed {
+                    previous: DeviceVerificationState::Unverified
+                }
+            );
+            assert_eq!(
+                live.directory_snapshot().get(&peer).unwrap().verification,
+                VerificationState::Verified
+            );
+            inner
+                .restore_device_verification(
+                    "PEER".to_owned(),
+                    DeviceVerificationState::Unverified,
+                    fingerprint.clone(),
+                    inner.live_session(),
+                )
+                .await
+                .expect("restore unverified");
+            let record = live.directory_snapshot();
+            let record = record.get(&peer).unwrap();
+            assert_eq!(record.verification, VerificationState::Unverified);
+            assert!(!record.approval.is_approved());
+            assert!(record.pinned_key.is_none());
+
+            {
+                let mut directory = live.directory.lock().expect("directory mutex poisoned");
+                directory
+                    .reset_verification(&peer)
+                    .expect("reset peer verification");
+            }
+            let mark = inner
+                .mark_device_verified("PEER".to_owned(), fingerprint.clone())
+                .await
+                .expect("mark reset peer");
+            assert_eq!(
+                mark,
+                DeviceVerificationMark::Changed {
+                    previous: DeviceVerificationState::Reset
+                }
+            );
+            let mut wrong_session = inner.live_session().expect("live session");
+            wrong_session.generation = wrong_session.generation.wrapping_add(1);
+            inner
+                .restore_device_verification(
+                    "PEER".to_owned(),
+                    DeviceVerificationState::Reset,
+                    fingerprint.clone(),
+                    Some(wrong_session),
+                )
+                .await
+                .expect("mismatched session restore is a no-op");
+            assert_eq!(
+                live.directory_snapshot().get(&peer).unwrap().verification,
+                VerificationState::Verified
+            );
+            let wrong_fingerprint = DeviceKey::parse("curve-key-other")
+                .unwrap()
+                .full_fingerprint();
+            inner
+                .restore_device_verification(
+                    "PEER".to_owned(),
+                    DeviceVerificationState::Reset,
+                    wrong_fingerprint,
+                    inner.live_session(),
+                )
+                .await
+                .expect("changed key restore is a no-op");
+            assert_eq!(
+                live.directory_snapshot().get(&peer).unwrap().verification,
+                VerificationState::Verified
+            );
+            inner
+                .restore_device_verification(
+                    "PEER".to_owned(),
+                    DeviceVerificationState::Reset,
+                    fingerprint.clone(),
+                    inner.live_session(),
+                )
+                .await
+                .expect("restore reset");
+            let snapshot = live.directory_snapshot();
+            let record = snapshot.get(&peer).unwrap();
+            assert_eq!(record.verification, VerificationState::Reset);
+            assert!(!record.approval.is_approved());
+            assert!(record.pinned_key.is_none());
+
+            {
+                let mut directory = live.directory.lock().expect("directory mutex poisoned");
+                directory
+                    .restore_verification(&peer, VerificationState::Verified)
+                    .expect("restore verified");
+                directory
+                    .trust_device(&peer, &key, 10)
+                    .expect("trust verified peer");
+            }
+            let before = live
+                .directory_snapshot()
+                .get(&peer)
+                .cloned()
+                .expect("approved peer");
+            let mark = inner
+                .mark_device_verified("PEER".to_owned(), fingerprint)
+                .await
+                .expect("mark already verified peer");
+            assert_eq!(mark, DeviceVerificationMark::AlreadyVerified);
+            let after = live
+                .directory_snapshot()
+                .get(&peer)
+                .cloned()
+                .expect("approved peer retained");
+            assert_eq!(after.verification, VerificationState::Verified);
+            assert_eq!(after.approval, before.approval);
+            assert_eq!(after.pinned_key, before.pinned_key);
+            assert!(after.approval.is_approved());
+            assert_eq!(after.pinned_key, Some(key));
             drop(inner);
             drop(live);
             let _ = std::fs::remove_dir_all(&base);

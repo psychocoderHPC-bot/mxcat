@@ -55,6 +55,16 @@ pub const DIRECT_RETRY_INITIAL: Duration = Duration::from_millis(100);
 pub const DIRECT_RETRY_MAX: Duration = Duration::from_secs(1);
 /// Maximum envelope ids remembered per connection/session.
 pub const MAX_REMEMBERED_IDS: usize = 512;
+/// Protocol-safe upper bound for `max_pending_handshakes`.
+///
+/// Kept well below Tokio's `Semaphore::MAX_PERMITS` so a configuration cannot
+/// panic when the handshake semaphore is constructed.
+pub const MAX_LISTENER_PENDING_HANDSHAKES: usize = 1024;
+/// Protocol-safe upper bound for `max_sessions`.
+///
+/// Kept well below Tokio's `Semaphore::MAX_PERMITS` (which also bounds
+/// `mpsc::channel` capacity) so session channels and semaphores cannot panic.
+pub const MAX_LISTENER_SESSIONS: usize = 1024;
 
 /// Listener service registration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,9 +159,21 @@ impl ListenerConfig {
                 "max_pending_handshakes must be positive",
             ));
         }
+        if self.max_pending_handshakes > MAX_LISTENER_PENDING_HANDSHAKES
+            || self.max_pending_handshakes > Semaphore::MAX_PERMITS
+        {
+            return Err(LocalError::EndpointRejected(
+                "max_pending_handshakes exceeds supported maximum",
+            ));
+        }
         if self.max_sessions == 0 {
             return Err(LocalError::EndpointRejected(
                 "max_sessions must be positive",
+            ));
+        }
+        if self.max_sessions > MAX_LISTENER_SESSIONS || self.max_sessions > Semaphore::MAX_PERMITS {
+            return Err(LocalError::EndpointRejected(
+                "max_sessions exceeds supported maximum",
             ));
         }
         if self.handshake_limit_ms == 0 || self.handshake_limit_ms > MAX_HANDSHAKE_LIMIT_MS {
