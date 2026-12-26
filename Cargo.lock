@@ -2985,6 +2985,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hkdf",
  "keyring",
+ "nix",
  "qrcode",
  "rqrr",
  "secrecy",

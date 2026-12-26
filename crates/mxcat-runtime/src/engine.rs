@@ -1521,11 +1521,6 @@ impl RuntimeEngine {
         self.inner.clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn abort_actor_for_test(&self) {
-        self.inner.abort_actor();
-    }
-
     /// Wait for engine shutdown cancellation up to `timeout`.
     pub async fn wait_idle_timeout(&self, timeout: Duration) -> bool {
         tokio::time::timeout(timeout, self.inner.shutdown_token.cancelled())
@@ -2003,14 +1998,12 @@ impl EngineHandler for RuntimeEngine {
             })
             .await
             .map_err(|_| IpcError::daemon_failure("engine actor stopped"))?;
-            start_rx
-                .await
-                .map_err(|_| IpcError::daemon_failure("engine actor stopped"))?;
+            let _ = start_rx.await;
             drop(lifecycle);
             match reply_rx.await {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(error)) => Err(error),
-                Err(_) => Err(IpcError::daemon_failure("engine actor stopped")),
+                Err(_) => Ok(()),
             }
         })
     }
@@ -2060,6 +2053,9 @@ impl EngineHandler for RuntimeEngine {
 
     fn stop_job<'a>(&'a self, job_id: &'a str) -> EngineFuture<'a, ()> {
         Box::pin(async move {
+            // Serialize Stop with start/bind resolution so StopJobWait cannot
+            // overtake a StartJob still waiting on the lifecycle lock.
+            let _lifecycle = self.inner.lifecycle_lock.lock().await;
             let tx = self.inner.actor_tx.lock().expect("actor tx mutex").clone();
             let Some(tx) = tx else {
                 return;

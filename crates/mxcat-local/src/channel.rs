@@ -24,6 +24,8 @@ pub struct SignalChannel {
     read_buf: Vec<u8>,
     #[cfg(test)]
     fail_next_send: bool,
+    #[cfg(test)]
+    test_send_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
     /// Outgoing frame bytes retained across cancelled `send` futures.
     write_state: FrameWriter,
 }
@@ -47,6 +49,8 @@ impl SignalChannel {
             read_buf: Vec::new(),
             #[cfg(test)]
             fail_next_send: false,
+            #[cfg(test)]
+            test_send_gate: None,
             write_state: FrameWriter::new(),
         })
     }
@@ -55,6 +59,12 @@ impl SignalChannel {
     #[cfg(test)]
     pub(crate) fn fail_next_send(&mut self) {
         self.fail_next_send = true;
+    }
+
+    /// Deterministically stall the next `send` before touching the TLS stream.
+    #[cfg(test)]
+    pub(crate) fn stall_next_send(&mut self, gate: std::sync::Arc<tokio::sync::Notify>) {
+        self.test_send_gate = Some(gate);
     }
 
     /// Verified peer certificate principal.
@@ -77,6 +87,11 @@ impl SignalChannel {
         if self.fail_next_send {
             self.fail_next_send = false;
             return Err(LocalError::ConnectionClosed);
+        }
+        #[cfg(test)]
+        if let Some(gate) = self.test_send_gate.take() {
+            gate.notify_one();
+            std::future::pending::<()>().await;
         }
         let payload = encode_envelope(envelope)?;
         self.write_state

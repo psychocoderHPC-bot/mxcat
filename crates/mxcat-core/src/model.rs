@@ -129,6 +129,12 @@ pub const DEFAULT_DISCOVERY_TIMEOUT: DurationMs = DurationMs::from_millis(3_000)
 pub const DEFAULT_PENDING_DECISION_TIMEOUT: DurationMs = DurationMs::from_millis(30_000);
 /// Minimum lease timeout expressed in heartbeat intervals.
 pub const MIN_TIMEOUT_HEARTBEATS: u64 = 3;
+/// Maximum accepted handshake deadline (5 minutes), matching the protocol limit.
+pub const MAX_HANDSHAKE_LIMIT_MS: u64 = 300_000;
+/// Maximum accepted heartbeat interval (2 minutes), matching the protocol limit.
+pub const MAX_HEARTBEAT_MS: u64 = 120_000;
+/// Maximum accepted lease timeout (1 hour), matching the protocol limit.
+pub const MAX_LEASE_TIMEOUT_MS: u64 = 3_600_000;
 
 /// Default multi-client capacity.
 pub const DEFAULT_MULTI_MAX_CLIENTS: u16 = 4;
@@ -2042,6 +2048,13 @@ impl ListenSpec {
         validate_positive("heartbeat", self.heartbeat)?;
         validate_positive("timeout", self.timeout)?;
         validate_positive("handshake timeout", self.handshake_timeout)?;
+        validate_max("heartbeat interval", self.heartbeat, MAX_HEARTBEAT_MS)?;
+        validate_max("lease timeout", self.timeout, MAX_LEASE_TIMEOUT_MS)?;
+        validate_max(
+            "handshake timeout",
+            self.handshake_timeout,
+            MAX_HANDSHAKE_LIMIT_MS,
+        )?;
         match self.authorization_method {
             AuthorizationMethod::DeviceV1 => {
                 if self.totp_binding.is_some() {
@@ -2248,6 +2261,16 @@ impl ConnectSpec {
 fn validate_positive(name: &str, duration: DurationMs) -> CoreResult<()> {
     if duration.is_zero() {
         Err(CoreError::invalid_spec(format!("{name} must be positive")))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_max(name: &str, duration: DurationMs, max_millis: u64) -> CoreResult<()> {
+    if duration.as_millis() > max_millis {
+        Err(CoreError::invalid_spec(format!(
+            "{name} exceeds the protocol maximum of {max_millis} ms"
+        )))
     } else {
         Ok(())
     }

@@ -4,13 +4,15 @@
 //! Keyring fallback and injected-store tests; no D-Bus session is required.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use mxcat_totp::{
-    KEYRING_ACCOUNT, KEYRING_SERVICE, KeyNamespace, KeyringStatus, KeyringVault, PassphraseVault,
-    VaultBackend, VaultError, VaultKeyStore, keyring_status, scoped_keyring_identity,
-    select_backend_with, select_vault_backend,
+    DataEnvelope, KEYRING_ACCOUNT, KEYRING_SERVICE, KeyNamespace, KeyringStatus, KeyringVault,
+    PassphraseVault, VaultBackend, VaultError, VaultKeyStore, keyring_status,
+    scoped_keyring_identity, select_backend_with, select_vault_backend,
 };
 use secrecy::SecretString;
 use zeroize::Zeroizing;
@@ -376,4 +378,159 @@ fn concurrent_first_open_serializes_creation_and_reopens_one_key() {
         &reopened.open_data(&envelope).expect("reopen opens")[..],
         b"consistent first-open payload"
     );
+}
+
+const CHILD_DIR_ENV: &str = "MXCAT_KEYRING_CHILD_DIR";
+const CHILD_ROLE_ENV: &str = "MXCAT_KEYRING_CHILD_ROLE";
+static NEXT_PROCESS_TEST: AtomicU64 = AtomicU64::new(0);
+
+struct FileBackedStore {
+    dir: PathBuf,
+    role: Option<String>,
+    rendezvous_timeout: Duration,
+}
+
+impl FileBackedStore {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            role: None,
+            rendezvous_timeout: Duration::from_millis(250),
+        }
+    }
+
+    fn with_role(dir: PathBuf, role: String) -> Self {
+        Self {
+            dir,
+            role: Some(role),
+            rendezvous_timeout: Duration::from_millis(250),
+        }
+    }
+
+    fn entry_path(&self) -> PathBuf {
+        self.dir.join("slot-key.bin")
+    }
+
+    fn saw_marker(&self, role: &str) -> PathBuf {
+        self.dir.join(format!("saw-{role}"))
+    }
+}
+
+impl VaultKeyStore for FileBackedStore {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn load_key(
+        &self,
+        _service: &str,
+        _account: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+        let path = self.entry_path();
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(role) = &self.role {
+                    std::fs::write(self.saw_marker(role), b"seen").map_err(VaultError::Io)?;
+                    let peer = if role == "a" { "b" } else { "a" };
+                    let peer_marker = self.saw_marker(peer);
+                    let start = Instant::now();
+                    while !peer_marker.exists() && start.elapsed() < self.rendezvous_timeout {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                match std::fs::read(&path) {
+                    Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(VaultError::Io(error)),
+                }
+            }
+            Err(error) => Err(VaultError::Io(error)),
+        }
+    }
+
+    fn store_key(&self, _service: &str, _account: &str, key: &[u8]) -> Result<(), VaultError> {
+        let tmp = self
+            .dir
+            .join(format!("slot-key-{}.tmp", std::process::id()));
+        std::fs::write(&tmp, key).map_err(VaultError::Io)?;
+        std::fs::rename(&tmp, self.entry_path()).map_err(VaultError::Io)?;
+        Ok(())
+    }
+
+    fn delete_key(&self, _service: &str, _account: &str) -> Result<(), VaultError> {
+        match std::fs::remove_file(self.entry_path()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(VaultError::Io(error)),
+        }
+    }
+}
+
+#[test]
+fn keyring_cross_process_helper() {
+    let Ok(dir) = std::env::var(CHILD_DIR_ENV) else {
+        return;
+    };
+    let role = std::env::var(CHILD_ROLE_ENV).expect("child role");
+    let dir = PathBuf::from(dir);
+    let store = FileBackedStore::with_role(dir.clone(), role.clone());
+    let vault = KeyringVault::open_or_create_with(&store, KEYRING_SERVICE, KEYRING_ACCOUNT)
+        .expect("child keyring open");
+    let envelope = vault
+        .seal_data(KeyNamespace::Totp, 1, b"cross-process payload")
+        .expect("seal child payload");
+    let bytes = envelope.to_bytes().expect("child envelope bytes");
+    std::fs::write(dir.join(format!("child-{role}.envelope")), bytes)
+        .expect("write child envelope");
+}
+
+#[test]
+fn concurrent_first_open_is_serialized_across_processes() {
+    let id = NEXT_PROCESS_TEST.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!(
+        "mxcat-keyring-process-{}-{}",
+        std::process::id(),
+        id
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("create shared dir");
+    let runtime_dir = base.join("runtime");
+
+    let exe = std::env::current_exe().expect("current test executable");
+    let spawn_child = |role: &str| {
+        std::process::Command::new(&exe)
+            .arg("--exact")
+            .arg("keyring_cross_process_helper")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(CHILD_DIR_ENV, &base)
+            .env(CHILD_ROLE_ENV, role)
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn child test process")
+    };
+    let mut child_a = spawn_child("a");
+    let mut child_b = spawn_child("b");
+    let status_a = child_a.wait().expect("wait child a");
+    let status_b = child_b.wait().expect("wait child b");
+    assert!(status_a.success(), "child a failed: {status_a:?}");
+    assert!(status_b.success(), "child b failed: {status_b:?}");
+
+    let store = FileBackedStore::new(base.clone());
+    let vault = KeyringVault::open_existing_with(&store, KEYRING_SERVICE, KEYRING_ACCOUNT)
+        .expect("reopen key after concurrent first open");
+    for role in ["a", "b"] {
+        let bytes = std::fs::read(base.join(format!("child-{role}.envelope")))
+            .expect("read child envelope");
+        let envelope = DataEnvelope::from_bytes(&bytes).expect("decode child envelope");
+        assert_eq!(
+            &vault.open_data(&envelope).expect("shared key opens")[..],
+            b"cross-process payload",
+            "child {role} used a different vault key"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }
