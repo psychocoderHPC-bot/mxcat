@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use engine_common::*;
+use mxcat_matrix::Clock;
 use mxcat_runtime::{
-    ConnectRequest, DaemonConfig, IpcRequest, IpcResult, ListenRequest, RuntimeEngine,
+    AuthRefreshStatus, ConnectRequest, DaemonConfig, EngineContext, EngineError, IpcRequest,
+    IpcResult, ListenRequest, MatrixBackend, RefreshOutcome, RuntimeEngine, SystemClock,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -2726,6 +2728,185 @@ async fn sync_failure_stops_admissions_until_trust_refresh() {
         .unwrap();
     target_task.abort();
     setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_refresh_failure_tears_down_active_loopback_session_jobs_and_admissions() {
+    let env = EngineEnv::new("refresh-failclosed-loopback");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+    hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+    let listener_fp = key_fingerprint(listener_key);
+    let connector_fp = key_fingerprint(connector_key);
+    let listener_paths = env.paths("listener");
+    let connector_paths = env.paths("connector");
+    let now = SystemClock.now_ms();
+    let seed_credentials = |device: &str| {
+        let mut credentials = credentials_for(user, device);
+        credentials.saved_at_ms = now;
+        credentials.access_token_expires_at_ms = Some(now.saturating_add(3_600_000));
+        credentials
+    };
+    let listener_store = env.store(&listener_paths);
+    listener_store
+        .save_credentials(&seed_credentials("LISTENER1"))
+        .unwrap();
+    listener_store
+        .save_approvals(&approvals_for(&[("CONNECTOR1", &connector_fp)]))
+        .unwrap();
+    let connector_store = env.store(&connector_paths);
+    connector_store
+        .save_credentials(&seed_credentials("CONNECTOR1"))
+        .unwrap();
+    connector_store
+        .save_approvals(&approvals_for(&[("LISTENER1", &listener_fp)]))
+        .unwrap();
+    let listener_backend = LoopbackBackend::new(
+        hub.clone(),
+        loopback_identity(user, "LISTENER1", listener_key),
+    );
+    let connector_backend = LoopbackBackend::new(
+        hub.clone(),
+        loopback_identity(user, "CONNECTOR1", connector_key),
+    );
+    let listener_engine = Arc::new(RuntimeEngine::with_backends(
+        listener_backend.clone(),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let connector_engine = Arc::new(RuntimeEngine::with_backends(
+        connector_backend,
+        LoopbackRtcBackend::new(hub.clone(), "CONNECTOR1"),
+    ));
+    let mut status = listener_engine.subscribe_auth_refresh_status();
+    let listener_cancel = CancellationToken::new();
+    let connector_cancel = CancellationToken::new();
+    let listener_handle = spawn_engine_daemon(
+        DaemonConfig::new(listener_paths.clone()).unwrap(),
+        listener_engine.clone(),
+        listener_store.clone(),
+        listener_cancel.clone(),
+    )
+    .await;
+    let connector_handle = spawn_engine_daemon(
+        DaemonConfig::new(connector_paths.clone()).unwrap(),
+        connector_engine,
+        connector_store,
+        connector_cancel.clone(),
+    )
+    .await;
+    let mut listener_client = ready_client(&listener_paths).await;
+    let mut connector_client = ready_client(&connector_paths).await;
+    let (port, target_task) = spawn_echo_target().await;
+    let (connect_job, local_addr) =
+        establish_session(&mut listener_client, &mut connector_client, port, 100, 500).await;
+    let mut app = tokio::net::TcpStream::connect(local_addr).await.unwrap();
+    app.write_all(b"refresh-failclosed").await.unwrap();
+    let mut hello = [0u8; 18];
+    app.read_exact(&mut hello).await.unwrap();
+    assert_eq!(&hello, b"refresh-failclosed");
+    let listener_jobs = status_jobs(&mut listener_client).await;
+    assert!(
+        listener_jobs
+            .iter()
+            .any(|job| job.name == "foo" && job.state == "active"),
+        "listener job must be active before fail-closed: {listener_jobs:?}"
+    );
+    let connector_jobs = status_jobs(&mut connector_client).await;
+    assert!(
+        connector_jobs
+            .iter()
+            .any(|job| job.name == "foo" && job.state == "active"),
+        "connector job must be active before fail-closed: {connector_jobs:?}"
+    );
+
+    listener_backend.push_refresh_outcome(RefreshOutcome::Terminal {
+        message: "oauth grant revoked".into(),
+    });
+    let ctx = EngineContext {
+        profile: "listener".into(),
+        paths: listener_paths.clone(),
+        store: listener_store.clone(),
+        connection_id: 1,
+        peer_uid: 1000,
+        strict_isolation: false,
+        local_test_harness: false,
+    };
+    let refresh_engine = listener_engine.clone();
+    let refresh_task = tokio::spawn(async move { refresh_engine.refresh_session(&ctx).await });
+    let revoked = tokio::time::timeout(
+        Duration::from_secs(3),
+        status.wait_for(|state| matches!(state, AuthRefreshStatus::Revoked { .. })),
+    )
+    .await
+    .expect("revoked status timeout")
+    .expect("refresh status channel closed");
+    assert!(matches!(&*revoked, AuthRefreshStatus::Revoked { .. }));
+    let refresh_result = refresh_task.await.expect("refresh join");
+    assert!(
+        matches!(&refresh_result, Err(EngineError::LoginRequired(_))),
+        "terminal refresh must require login: {refresh_result:?}"
+    );
+    assert!(
+        listener_engine.own_session_generation().is_none(),
+        "fail-closed cleanup must clear the bound session generation"
+    );
+    assert!(
+        listener_backend.live_session().is_none(),
+        "fail-closed cleanup must discard the live backend session"
+    );
+    assert_eq!(
+        listener_backend.discard_calls(),
+        1,
+        "fail-closed cleanup must discard the stale session once"
+    );
+    assert_eq!(listener_backend.refresh_calls(), 1);
+    assert!(listener_store.load_credentials().unwrap().is_none());
+
+    let mut trailing = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), app.read_to_end(&mut trailing))
+        .await
+        .expect("active socket close timeout")
+        .unwrap();
+    assert!(trailing.is_empty());
+    let job_error =
+        wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3)).await;
+    assert!(
+        job_error.is_some(),
+        "active connector job must end when fail-closed cleanup tears down the session"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let listener_jobs = status_jobs(&mut listener_client).await;
+        let connector_jobs = status_jobs(&mut connector_client).await;
+        if listener_jobs.is_empty() && connector_jobs.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fail-closed cleanup left jobs registered: listener={listener_jobs:?} connector={connector_jobs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let admission_error = connect_ended(&mut connector_client, 0, Duration::from_secs(3)).await;
+    assert!(
+        !admission_error.code.is_empty(),
+        "new admission after fail-closed teardown must fail"
+    );
+
+    target_task.abort();
+    drop(app);
+    drop(listener_client);
+    drop(connector_client);
+    listener_cancel.cancel();
+    connector_cancel.cancel();
+    let listener_report = listener_handle.await.unwrap().unwrap();
+    let connector_report = connector_handle.await.unwrap().unwrap();
+    assert_eq!(listener_report.remaining_tasks, 0);
+    assert_eq!(connector_report.remaining_tasks, 0);
+    let _ = env;
 }
 
 #[tokio::test]

@@ -805,6 +805,33 @@ pub enum DeviceCodeError {
 const DEFAULT_POLL_INTERVAL_MS: u64 = 5_000;
 const SLOW_DOWN_INCREMENT_MS: u64 = 5_000;
 
+/// Validates the user-visible device-code prompt fields with the same strict
+/// HTTPS, authority/userinfo and control-character rules used by
+/// [`DeviceCodeFlow::new`]. Both verification URIs must be HTTPS without
+/// credentials or fragments; the complete URI may include a query.
+pub fn validate_device_code_prompt(
+    verification_uri: &str,
+    verification_uri_complete: Option<&str>,
+    user_code: &str,
+) -> Result<(), DeviceCodeError> {
+    if verification_uri.is_empty()
+        || user_code.is_empty()
+        || user_code.chars().any(char::is_control)
+        || verification_uri.chars().any(char::is_control)
+        || verification_uri_complete
+            .is_some_and(|uri| uri.is_empty() || uri.chars().any(char::is_control))
+    {
+        return Err(DeviceCodeError::InvalidPrompt);
+    }
+    if parse_https_url(verification_uri).is_err()
+        || verification_uri_complete
+            .is_some_and(|uri| parse_https_url_with_query(uri, true).is_err())
+    {
+        return Err(DeviceCodeError::InvalidPrompt);
+    }
+    Ok(())
+}
+
 /// RFC 8628 device-code polling state machine.
 ///
 /// `Debug` redacts the internal device code; only the verification URI and
@@ -835,21 +862,11 @@ impl DeviceCodeFlow {
         if verification_uri.is_empty() || user_code.is_empty() || device_code.is_empty() {
             return Err(DeviceCodeError::Terminal);
         }
-        if user_code.chars().any(char::is_control)
-            || verification_uri.chars().any(char::is_control)
-            || verification_uri_complete
-                .as_deref()
-                .is_some_and(|uri| uri.chars().any(char::is_control))
-        {
-            return Err(DeviceCodeError::InvalidPrompt);
-        }
-        if parse_https_url(&verification_uri).is_err()
-            || verification_uri_complete
-                .as_deref()
-                .is_some_and(|uri| parse_https_url_with_query(uri, true).is_err())
-        {
-            return Err(DeviceCodeError::InvalidPrompt);
-        }
+        validate_device_code_prompt(
+            &verification_uri,
+            verification_uri_complete.as_deref(),
+            &user_code,
+        )?;
         let interval = interval_ms.unwrap_or(DEFAULT_POLL_INTERVAL_MS).max(1_000);
         Ok(Self {
             verification_uri,

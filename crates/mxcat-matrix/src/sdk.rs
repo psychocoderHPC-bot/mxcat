@@ -162,6 +162,8 @@ pub enum SdkError {
     },
     #[error("browser PKCE login expanded without PKCE support")]
     BrowserPkceUnsupported,
+    #[error("device-code login prompt failed validation")]
+    InvalidDeviceCodePrompt,
     #[error("unsupported login method: {0}")]
     UnsupportedLogin(String),
     #[error("verification request failed")]
@@ -709,6 +711,7 @@ pub struct SdkMatrix {
     privacy_poisoned: AtomicBool,
     oauth_restore_attempted: AtomicBool,
     refresh_lock: Arc<AsyncMutex<()>>,
+    sync_lock: Arc<AsyncMutex<()>>,
     refresh_generation: Arc<AtomicU64>,
 }
 
@@ -772,6 +775,7 @@ impl SdkMatrix {
             privacy_poisoned: AtomicBool::new(false),
             oauth_restore_attempted: AtomicBool::new(false),
             refresh_lock: Arc::new(AsyncMutex::new(())),
+            sync_lock: Arc::new(AsyncMutex::new(())),
             refresh_generation: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -834,6 +838,12 @@ impl SdkMatrix {
             .login_with_device_code(None, Some(registration), None)
             .await
             .map_err(map_device_code_error)?;
+        identity::validate_device_code_prompt(
+            inner.verification_uri().as_str(),
+            inner.verification_uri_complete().map(|uri| uri.as_str()),
+            inner.user_code(),
+        )
+        .map_err(|_| SdkError::InvalidDeviceCodePrompt)?;
         Ok(SdkDeviceCodeLogin {
             inner,
             client: self.client.clone(),
@@ -1286,6 +1296,7 @@ impl SdkMatrix {
         &self,
         plan: &SyncSettingsPlan,
     ) -> Result<AllowedSyncSummary, SdkError> {
+        let _sync_guard = self.sync_lock.lock().await;
         if self.is_store_poisoned() {
             return Err(SdkError::PrivacyPoisonedStore);
         }
@@ -1295,6 +1306,9 @@ impl SdkMatrix {
             .sync_once(settings)
             .await
             .map_err(map_sdk_error)?;
+        if self.is_store_poisoned() {
+            return Err(SdkError::PrivacyPoisonedStore);
+        }
         let room_notifications_present = response.rooms.joined.values().any(|room| {
             room.unread_notifications.notification_count > 0
                 || room.unread_notifications.highlight_count > 0
@@ -1311,6 +1325,9 @@ impl SdkMatrix {
         }
         if !response.account_data.is_empty() {
             return Err(self.fail_privacy(PrivacyViolation::AccountDataContent));
+        }
+        if self.is_store_poisoned() {
+            return Err(SdkError::PrivacyPoisonedStore);
         }
         let changed = self
             .device_update_tally
@@ -3165,6 +3182,7 @@ mod tests {
             privacy_poisoned: AtomicBool::new(false),
             oauth_restore_attempted: AtomicBool::new(false),
             refresh_lock: Arc::new(AsyncMutex::new(())),
+            sync_lock: Arc::new(AsyncMutex::new(())),
             refresh_generation: Arc::new(AtomicU64::new(0)),
         };
         let credentials = oauth_credentials("test-fixture-access-token", None);
@@ -3256,6 +3274,7 @@ mod tests {
             privacy_poisoned: AtomicBool::new(false),
             oauth_restore_attempted: AtomicBool::new(false),
             refresh_lock: Arc::new(AsyncMutex::new(())),
+            sync_lock: Arc::new(AsyncMutex::new(())),
             refresh_generation: Arc::new(AtomicU64::new(0)),
         };
         (sdk, SdkTestDir(state_dir))
@@ -3446,6 +3465,166 @@ mod tests {
         }
     }
 
+    struct ConcurrentPoisonSyncServer {
+        addr: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+        sync_requests: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ConcurrentPoisonSyncServer {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .expect("bind concurrent poison sync mock");
+            listener
+                .set_nonblocking(true)
+                .expect("make concurrent poison sync listener nonblocking");
+            let addr = listener
+                .local_addr()
+                .expect("concurrent poison sync address");
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let sync_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let thread_sync_requests = Arc::clone(&sync_requests);
+            let sync_arrived = Arc::new((Mutex::new(()), std::sync::Condvar::new()));
+            let handle = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let sync_requests = Arc::clone(&thread_sync_requests);
+                            let sync_arrived = Arc::clone(&sync_arrived);
+                            std::thread::spawn(move || {
+                                serve_concurrent_poison_sync_request(
+                                    stream,
+                                    &sync_requests,
+                                    &sync_arrived,
+                                );
+                            });
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                handle: Some(handle),
+                sync_requests,
+            }
+        }
+
+        fn sync_requests(&self) -> usize {
+            self.sync_requests.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for ConcurrentPoisonSyncServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn serve_concurrent_poison_sync_request(
+        mut stream: std::net::TcpStream,
+        sync_requests: &std::sync::atomic::AtomicUsize,
+        sync_arrived: &(Mutex<()>, std::sync::Condvar),
+    ) {
+        use std::io::Read;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(read) => {
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(position) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break position + 4;
+                    }
+                    if request.len() > 64 * 1024 {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+        let first_line = headers.lines().next().unwrap_or("");
+        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+        let path = path.split('?').next().unwrap_or("/");
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while request.len() < header_end + content_length {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => request.extend_from_slice(&buffer[..read]),
+            }
+        }
+        let body = if path.ends_with("/sync") {
+            let sequence = sync_requests.fetch_add(1, Ordering::SeqCst) + 1;
+            if sequence == 1 {
+                let (lock, condvar) = sync_arrived;
+                let mut guard = lock.lock().unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_millis(200);
+                while sync_requests.load(Ordering::SeqCst) < 2 {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (next, timeout) = condvar.wait_timeout(guard, deadline - now).unwrap();
+                    guard = next;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+                drop(guard);
+                r#"{"next_batch":"batch-poison","rooms":{"join":{},"invite":{},"leave":{},"knock":{}},"presence":{"events":[{"type":"m.presence","sender":"@alice:example.org","content":{"presence":"online"}}]},"account_data":{"events":[]},"to_device":{"events":[]},"device_lists":{"changed":[],"left":[]},"device_one_time_keys_count":{},"device_unused_fallback_key_types":[]}"#
+            } else {
+                let (lock, condvar) = sync_arrived;
+                {
+                    let _guard = lock.lock().unwrap();
+                    condvar.notify_all();
+                }
+                std::thread::sleep(Duration::from_millis(75));
+                r#"{"next_batch":"batch-clean","rooms":{"join":{},"invite":{},"leave":{},"knock":{}},"presence":{"events":[]},"account_data":{"events":[]},"to_device":{"events":[]},"device_lists":{"changed":[],"left":[]},"device_one_time_keys_count":{},"device_unused_fallback_key_types":[]}"#
+            }
+        } else if path.ends_with("/versions") {
+            r#"{"versions":["v1.11"],"unstable_features":{}}"#
+        } else if path.ends_with("/whoami") {
+            r#"{"user_id":"@alice:example.org","device_id":"LOCAL","is_guest":false}"#
+        } else if path.ends_with("/keys/upload") {
+            r#"{"one_time_key_counts":{}}"#
+        } else if path.ends_with("/keys/query") {
+            r#"{"device_keys":{},"failures":{}}"#
+        } else if path.ends_with("/keys/claim") {
+            r#"{"one_time_keys":{},"failures":{}}"#
+        } else {
+            "{}"
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
     struct LocalSdkHarness {
         sdk: SdkMatrix,
         server: MockHomeserver,
@@ -3564,6 +3743,7 @@ mod tests {
             privacy_poisoned: AtomicBool::new(false),
             oauth_restore_attempted: AtomicBool::new(false),
             refresh_lock: Arc::new(AsyncMutex::new(())),
+            sync_lock: Arc::new(AsyncMutex::new(())),
             refresh_generation: Arc::new(AtomicU64::new(0)),
         };
         LocalSdkHarness {
@@ -3789,6 +3969,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sdk_concurrent_sync_never_returns_ok_after_privacy_poison() {
+        let server = ConcurrentPoisonSyncServer::start();
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let session = MatrixSession {
+            meta: SessionMeta {
+                user_id: "@alice:example.org".parse().expect("test user id"),
+                device_id: OwnedDeviceId::from("LOCAL"),
+            },
+            tokens: SessionTokens {
+                access_token: "test-fixture-token".to_owned(),
+                refresh_token: None,
+            },
+        };
+        sdk.client
+            .restore_session(session)
+            .await
+            .expect("restore local test session");
+        let plan = SyncSettingsPlan::filtered();
+        let (first, second) = tokio::join!(
+            sdk.sync_once_with_plan(&plan),
+            sdk.sync_once_with_plan(&plan),
+        );
+        let mut saw_poisoned = false;
+        for (name, result) in [("first", first), ("second", second)] {
+            match result {
+                Err(SdkError::PrivacyPoisonedStore) => saw_poisoned = true,
+                Err(SdkError::Privacy(PrivacyViolation::PresenceContent))
+                | Err(SdkError::Privacy(PrivacyViolation::AccountDataContent))
+                | Err(SdkError::Privacy(PrivacyViolation::RoomContent)) => {}
+                Err(other) => panic!("{name}: unexpected sync error {other:?}"),
+                Ok(_) => panic!("{name}: clean concurrent sync must not return Ok after poison"),
+            }
+        }
+        assert!(
+            saw_poisoned,
+            "one concurrent sync must observe PrivacyPoisonedStore"
+        );
+        assert!(sdk.is_store_poisoned());
+        assert!(server.sync_requests() >= 1);
+    }
+
+    #[tokio::test]
     async fn sdk_sets_and_verifies_own_device_display_name_through_authenticated_api() {
         let harness = local_sdk_harness(sync_response_with_event("batch-rename", false)).await;
         let own = DeviceId::parse("LOCAL").unwrap();
@@ -3946,6 +4168,26 @@ mod tests {
             turn: Vec<(u16, String)>,
             revoke_status: u16,
         ) -> Self {
+            Self::start_with_scripts_and_device_response(whoami, sync, turn, revoke_status, None)
+        }
+
+        fn start_with_device_response(device_response: String) -> Self {
+            Self::start_with_scripts_and_device_response(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                200,
+                Some(device_response),
+            )
+        }
+
+        fn start_with_scripts_and_device_response(
+            whoami: Vec<(u16, String)>,
+            sync: Vec<(u16, String)>,
+            turn: Vec<(u16, String)>,
+            revoke_status: u16,
+            device_response: Option<String>,
+        ) -> Self {
             let listener =
                 std::net::TcpListener::bind("127.0.0.1:0").expect("bind scripted mock homeserver");
             listener
@@ -3967,6 +4209,7 @@ mod tests {
             let thread_turn = Arc::new(Mutex::new(
                 turn.into_iter().collect::<std::collections::VecDeque<_>>(),
             ));
+            let thread_device_response = Arc::new(device_response);
             let handle = std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
@@ -3978,6 +4221,7 @@ mod tests {
                             &thread_sync,
                             &thread_turn,
                             revoke_status,
+                            thread_device_response.as_deref(),
                         ),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
@@ -4008,6 +4252,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn serve_scripted_mock_request(
         mut stream: std::net::TcpStream,
         addr: std::net::SocketAddr,
@@ -4016,6 +4261,7 @@ mod tests {
         sync: &Mutex<std::collections::VecDeque<(u16, String)>>,
         turn: &Mutex<std::collections::VecDeque<(u16, String)>>,
         revoke_status: u16,
+        device_response: Option<&str>,
     ) {
         use std::io::Read;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -4119,8 +4365,12 @@ mod tests {
         } else if method == "POST" && path.ends_with("/oauth/device") {
             (
                 200,
-                format!(
-                    r#"{{"device_code":"test-fixture-device-code","user_code":"TESTCODE","verification_uri":"{base}/verify","expires_in":600,"interval":1}}"#
+                device_response.map_or_else(
+                    || {
+                        r#"{"device_code":"test-fixture-device-code","user_code":"TESTCODE","verification_uri":"https://auth.example.org/verify","expires_in":600,"interval":1}"#
+                            .to_owned()
+                    },
+                    str::to_owned,
                 ),
             )
         } else if method == "POST" && path.ends_with("/oauth/revoke") {
@@ -4152,6 +4402,72 @@ mod tests {
         );
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
+    }
+
+    #[tokio::test]
+    async fn sdk_device_code_rejects_unsafe_verification_prompt_fields() {
+        let cases = [
+            (
+                "javascript verification_uri",
+                serde_json::json!("javascript:alert(1)"),
+                None,
+                serde_json::json!("TESTCODE"),
+            ),
+            (
+                "http verification_uri",
+                serde_json::json!("http://auth.example.org/verify"),
+                None,
+                serde_json::json!("TESTCODE"),
+            ),
+            (
+                "userinfo verification_uri",
+                serde_json::json!("https://user:pass@auth.example.org/verify"),
+                None,
+                serde_json::json!("TESTCODE"),
+            ),
+            (
+                "javascript verification_uri_complete",
+                serde_json::json!("https://auth.example.org/verify"),
+                Some(serde_json::json!("javascript:alert(1)")),
+                serde_json::json!("TESTCODE"),
+            ),
+            (
+                "userinfo verification_uri_complete",
+                serde_json::json!("https://auth.example.org/verify"),
+                Some(serde_json::json!(
+                    "https://user:pass@auth.example.org/verify?user_code=TESTCODE"
+                )),
+                serde_json::json!("TESTCODE"),
+            ),
+            (
+                "control characters in user_code",
+                serde_json::json!("https://auth.example.org/verify"),
+                None,
+                serde_json::json!("TE\u{1b}[31mSTCODE"),
+            ),
+        ];
+        for (name, verification_uri, verification_uri_complete, user_code) in cases {
+            let mut response = serde_json::json!({
+                "device_code": "test-fixture-device-code",
+                "user_code": user_code,
+                "verification_uri": verification_uri,
+                "expires_in": 600,
+                "interval": 1
+            });
+            if let Some(complete) = verification_uri_complete {
+                response["verification_uri_complete"] = complete;
+            }
+            let server = ScriptedMockServer::start_with_device_response(response.to_string());
+            let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+            let error = match sdk.start_device_code_login(None).await {
+                Ok(_) => panic!("{name}: unsafe device-code prompt must not be exposed"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(error, SdkError::InvalidDeviceCodePrompt),
+                "{name}: unexpected error {error:?}"
+            );
+        }
     }
 
     #[tokio::test]

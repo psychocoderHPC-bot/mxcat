@@ -917,8 +917,11 @@ mod backend {
 
     impl OfferCreationGuard {
         fn reserve(inner: &Arc<RtcSessionInner>) -> Result<Self, RtcError> {
+            if inner.offer_created.load(Ordering::Acquire) {
+                return Err(RtcError::UnsolicitedReoffer);
+            }
             inner
-                .offer_created
+                .offer_reserved
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| RtcError::UnsolicitedReoffer)?;
             Ok(Self {
@@ -933,6 +936,11 @@ mod backend {
         }
 
         fn commit(mut self) {
+            self.committed = true;
+            self.inner.offer_created.store(true, Ordering::Release);
+        }
+
+        fn abandon(mut self) {
             self.committed = true;
         }
     }
@@ -949,7 +957,7 @@ mod backend {
             if self.mutating {
                 self.inner.fail_closed_offer_creation_drop();
             } else {
-                self.inner.offer_created.store(false, Ordering::Release);
+                self.inner.offer_reserved.store(false, Ordering::Release);
             }
         }
     }
@@ -1112,6 +1120,15 @@ mod backend {
         release: tokio::sync::Notify,
     }
 
+    #[cfg(test)]
+    async fn pause_at_slot(slot: &Mutex<Option<Arc<StreamCreatePause>>>) {
+        let pause = slot.lock().expect("test pause mutex poisoned").clone();
+        if let Some(pause) = pause {
+            pause.entered.notify_one();
+            pause.release.notified().await;
+        }
+    }
+
     struct GatheringTracker {
         relay_candidates: usize,
         allowed_candidates: usize,
@@ -1151,6 +1168,7 @@ mod backend {
         state_tx: watch::Sender<RtcConnectionState>,
         fingerprint_tx: watch::Sender<FingerprintState>,
         verification_started: AtomicBool,
+        offer_reserved: AtomicBool,
         offer_created: AtomicBool,
         streams_admitted: AtomicBool,
         signaling_tx: mpsc::Sender<SignalingEvent>,
@@ -1168,6 +1186,10 @@ mod backend {
         local_monitor_started: AtomicBool,
         #[cfg(test)]
         stream_create_pause: Mutex<Option<Arc<StreamCreatePause>>>,
+        #[cfg(test)]
+        create_offer_pause: Mutex<Option<Arc<StreamCreatePause>>>,
+        #[cfg(test)]
+        accept_remote_description_pause: Mutex<Option<Arc<StreamCreatePause>>>,
     }
 
     impl RtcSessionInner {
@@ -1207,25 +1229,45 @@ mod backend {
 
         #[cfg(test)]
         async fn pause_stream_creation_if_requested(&self) {
-            let pause = self
-                .stream_create_pause
-                .lock()
-                .expect("stream create pause mutex poisoned")
-                .clone();
-            if let Some(pause) = pause {
-                pause.entered.notify_one();
-                pause.release.notified().await;
+            pause_at_slot(&self.stream_create_pause).await;
+        }
+
+        #[cfg(test)]
+        async fn pause_create_offer_if_requested(&self) {
+            pause_at_slot(&self.create_offer_pause).await;
+        }
+
+        #[cfg(test)]
+        async fn pause_accept_remote_description_if_requested(&self) {
+            pause_at_slot(&self.accept_remote_description_pause).await;
+        }
+
+        fn terminal_error(&self) -> Option<RtcError> {
+            if self.closed.load(Ordering::Acquire) {
+                return Some(self.local_policy_or(RtcError::Closed));
+            }
+            self.local_policy_error().map(RtcError::LocalPolicy)
+        }
+
+        fn ensure_active(&self) -> Result<(), RtcError> {
+            match self.terminal_error() {
+                Some(err) => Err(err),
+                None => Ok(()),
             }
         }
 
         fn record_local_violation(&self, violation: LocalPolicyViolation) {
+            let _state_guard = self.state_guard.lock().expect("state mutex poisoned");
+            let state = *self.state_tx.borrow();
+            if self.closed.load(Ordering::Acquire) || state == RtcConnectionState::Closed {
+                return;
+            }
             tracing::error!(
                 role = ?self.role,
                 generation = self.generation.get(),
                 violation = %violation,
                 "strict local RTC policy violation"
             );
-            let _state_guard = self.state_guard.lock().expect("state mutex poisoned");
             let mut slot = self
                 .local_policy_error
                 .lock()
@@ -1237,7 +1279,7 @@ mod backend {
             // violation becomes observable so waiters that surface the typed
             // policy error also observe the terminal connection state.
             if !matches!(
-                *self.state_tx.borrow(),
+                state,
                 RtcConnectionState::Failed | RtcConnectionState::Closed
             ) {
                 self.state_tx.send_replace(RtcConnectionState::Failed);
@@ -1271,7 +1313,10 @@ mod backend {
             // accept that passed the early closed check cannot install a new
             // reservation after the session already turned terminal.
             if self.closed.load(Ordering::Acquire) {
-                return Err(RtcError::Closed);
+                return Err(self.local_policy_or(RtcError::Closed));
+            }
+            if let Some(violation) = self.local_policy_error() {
+                return Err(RtcError::LocalPolicy(violation));
             }
             if remote_state.installed || remote_state.expected_fingerprint.is_some() {
                 return Err(RtcError::UnsolicitedReoffer);
@@ -1289,6 +1334,7 @@ mod backend {
                 .expect("remote description mutex poisoned");
             if remote_state.expected_fingerprint.as_ref() == Some(expected_fingerprint) {
                 remote_state.expected_fingerprint = None;
+                remote_state.installed = false;
             }
         }
 
@@ -1335,10 +1381,16 @@ mod backend {
                     Ok(())
                 }
                 Ok(Some(violation)) => {
+                    if self.closed.load(Ordering::Acquire) {
+                        return Err(self.local_policy_or(RtcError::Closed));
+                    }
                     self.record_local_violation(violation);
-                    let violation = self
-                        .local_policy_error()
-                        .expect("local policy violation was just recorded");
+                    let Some(violation) = self.local_policy_error() else {
+                        return Err(self.local_policy_or(RtcError::Closed));
+                    };
+                    if self.closed.load(Ordering::Acquire) {
+                        return Err(self.local_policy_or(RtcError::Closed));
+                    }
                     let _ = self.shutdown_with_state(RtcConnectionState::Failed).await;
                     Err(RtcError::LocalPolicy(violation))
                 }
@@ -1423,6 +1475,11 @@ mod backend {
         }
 
         fn fail_closed(self: &Arc<Self>, reason: &'static str) {
+            if self.closed.load(Ordering::Acquire)
+                || *self.state_tx.borrow() == RtcConnectionState::Closed
+            {
+                return;
+            }
             tracing::error!("{reason}");
             let inner = Arc::clone(self);
             tokio::spawn(async move {
@@ -1674,6 +1731,9 @@ mod backend {
         }
 
         fn handle_gathering_state(self: &Arc<Self>, state: RTCIceGatheringState) {
+            if self.closed.load(Ordering::Acquire) || self.local_policy_error().is_some() {
+                return;
+            }
             let (relay_candidates, allowed_candidates) = {
                 let mut gathering = self.gathering.lock().expect("gathering mutex poisoned");
                 match state {
@@ -1815,6 +1875,9 @@ mod backend {
         }
 
         fn handle_candidate_error(self: &Arc<Self>, event: RTCPeerConnectionIceErrorEvent) {
+            if self.closed.load(Ordering::Acquire) || self.local_policy_error().is_some() {
+                return;
+            }
             self.emit_signaling(SignalingEvent::IceCandidateError {
                 generation: self.generation,
                 error_code: Some(event.error_code),
@@ -1979,16 +2042,14 @@ mod backend {
             if self.role != SessionRole::Connector {
                 return Err(RtcError::ConnectorOnly);
             }
-            if self
-                .control
-                .lock()
-                .expect("control mutex poisoned")
-                .is_some()
             {
-                return Ok(());
-            }
-            if self.closed.load(Ordering::Acquire) || self.local_policy_error().is_some() {
-                return Err(self.local_policy_or(RtcError::Closed));
+                let slot = self.control.lock().expect("control mutex poisoned");
+                if self.closed.load(Ordering::Acquire) || self.local_policy_error().is_some() {
+                    return Err(self.local_policy_or(RtcError::Closed));
+                }
+                if slot.is_some() {
+                    return Ok(());
+                }
             }
             let dc = pc
                 .create_data_channel(
@@ -2055,6 +2116,9 @@ mod backend {
         }
 
         fn fail_closed_offer_creation_drop(self: &Arc<Self>) {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
             tracing::error!("offer creation future dropped after stack mutation; failing closed");
             self.closed.store(true, Ordering::Release);
             self.cancel.cancel();
@@ -2084,6 +2148,9 @@ mod backend {
             self: &Arc<Self>,
             expected_fingerprint: &DtlsFingerprint,
         ) {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
             tracing::error!(
                 "remote description future dropped after stack mutation; failing closed"
             );
@@ -2408,6 +2475,7 @@ mod backend {
                 state_tx,
                 fingerprint_tx,
                 verification_started: AtomicBool::new(false),
+                offer_reserved: AtomicBool::new(false),
                 offer_created: AtomicBool::new(false),
                 streams_admitted: AtomicBool::new(false),
                 signaling_tx,
@@ -2432,6 +2500,10 @@ mod backend {
                 local_monitor_started: AtomicBool::new(false),
                 #[cfg(test)]
                 stream_create_pause: Mutex::new(None),
+                #[cfg(test)]
+                create_offer_pause: Mutex::new(None),
+                #[cfg(test)]
+                accept_remote_description_pause: Mutex::new(None),
             });
 
             let handler = Arc::new(SessionHandler {
@@ -2517,16 +2589,53 @@ mod backend {
             if self.inner.role != SessionRole::Connector {
                 return Err(RtcError::RoleViolation("only the connector creates offers"));
             }
-            if self.inner.closed.load(Ordering::Acquire) {
-                return Err(RtcError::Closed);
-            }
+            self.inner.ensure_active()?;
             let mut guard = OfferCreationGuard::reserve(&self.inner)?;
             let pc = self.inner.pc()?;
-            self.inner.ensure_control_channel(&pc).await?;
-            let offer = pc
-                .create_offer(None)
-                .await
-                .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+            if let Err(err) = self.inner.ensure_control_channel(&pc).await {
+                if matches!(err, RtcError::LocalPolicy(_)) {
+                    let _ = self
+                        .inner
+                        .shutdown_with_state(RtcConnectionState::Failed)
+                        .await;
+                }
+                return Err(err);
+            }
+            if let Err(err) = self.inner.ensure_active() {
+                if !matches!(err, RtcError::Closed) {
+                    let _ = self
+                        .inner
+                        .shutdown_with_state(RtcConnectionState::Failed)
+                        .await;
+                }
+                return Err(err);
+            }
+            let offer = match pc.create_offer(None).await {
+                Ok(offer) => offer,
+                Err(err) => {
+                    if let Err(terminal) = self.inner.ensure_active() {
+                        if !matches!(terminal, RtcError::Closed) {
+                            let _ = self
+                                .inner
+                                .shutdown_with_state(RtcConnectionState::Failed)
+                                .await;
+                        }
+                        return Err(terminal);
+                    }
+                    return Err(RtcError::Webrtc(err.to_string()));
+                }
+            };
+            #[cfg(test)]
+            self.inner.pause_create_offer_if_requested().await;
+            if let Err(err) = self.inner.ensure_active() {
+                if !matches!(err, RtcError::Closed) {
+                    let _ = self
+                        .inner
+                        .shutdown_with_state(RtcConnectionState::Failed)
+                        .await;
+                }
+                return Err(err);
+            }
             validate_data_only_sdp(&offer.sdp)?;
             let _ = DtlsFingerprint::parse_sdp(&offer.sdp)?;
             let sdp = sanitize_sdp(&offer.sdp, &self.inner.policy, true)?;
@@ -2538,6 +2647,15 @@ mod backend {
                 sdp,
                 fingerprint,
             };
+            if let Err(err) = self.inner.ensure_active() {
+                if !matches!(err, RtcError::Closed) {
+                    let _ = self
+                        .inner
+                        .shutdown_with_state(RtcConnectionState::Failed)
+                        .await;
+                }
+                return Err(err);
+            }
             // Applying the local description can mutate the peer connection.
             // Any error from here onward fails closed instead of resetting the
             // one-offer reservation for an unsafe retry.
@@ -2549,7 +2667,16 @@ mod backend {
                     .inner
                     .shutdown_with_state(RtcConnectionState::Failed)
                     .await;
+                guard.abandon();
                 return Err(RtcError::Webrtc(message));
+            }
+            if let Err(err) = self.inner.ensure_active() {
+                let _ = self
+                    .inner
+                    .shutdown_with_state(RtcConnectionState::Failed)
+                    .await;
+                guard.abandon();
+                return Err(err);
             }
             guard.commit();
             Ok(signal)
@@ -2578,9 +2705,7 @@ mod backend {
                     expected: self.inner.generation,
                 });
             }
-            if self.inner.closed.load(Ordering::Acquire) {
-                return Err(RtcError::Closed);
-            }
+            self.inner.ensure_active()?;
             match (self.inner.role, remote.sdp_type) {
                 (SessionRole::Connector, SdpType::Offer) => {
                     return Err(RtcError::UnsolicitedReoffer);
@@ -2640,6 +2765,18 @@ mod backend {
                 guard.commit();
                 return Err(err);
             }
+            #[cfg(test)]
+            self.inner
+                .pause_accept_remote_description_if_requested()
+                .await;
+            if let Err(err) = self.inner.ensure_active() {
+                let err = self
+                    .inner
+                    .fail_remote_description_setup(expected_fingerprint, err)
+                    .await;
+                guard.commit();
+                return Err(err);
+            }
             // Prepare the listener answer and local description before marking
             // the remote description installed. A failure here leaves the
             // stack's transports already started by set_remote_description, so
@@ -2681,6 +2818,14 @@ mod backend {
                     return Err(err);
                 }
             };
+            if let Err(err) = self.inner.ensure_active() {
+                let err = self
+                    .inner
+                    .fail_remote_description_setup(expected_fingerprint, err)
+                    .await;
+                guard.commit();
+                return Err(err);
+            }
             // Mark the remote description installed and drain queued early
             // candidates under the same mutex that add_remote_candidate uses to
             // queue them, so a candidate cannot slip in after the drain.
@@ -2714,6 +2859,14 @@ mod backend {
                     guard.commit();
                     return Err(RtcError::InvalidRemoteCandidate(err.to_string()));
                 }
+            }
+            if let Err(err) = self.inner.ensure_active() {
+                let err = self
+                    .inner
+                    .fail_remote_description_setup(expected_fingerprint, err)
+                    .await;
+                guard.commit();
+                return Err(err);
             }
             guard.commit();
             Ok(signal)
@@ -4351,11 +4504,19 @@ mod backend {
             {
                 let guard =
                     OfferCreationGuard::reserve(&session.inner).expect("reserve offer creation");
-                assert!(session.inner.offer_created.load(Ordering::Acquire));
+                assert!(
+                    session.inner.offer_reserved.load(Ordering::Acquire),
+                    "guard must hold an in-progress reservation"
+                );
+                assert!(
+                    !session.inner.offer_created.load(Ordering::Acquire),
+                    "reservation must not publish a committed offer"
+                );
                 drop(guard);
             }
             assert!(
-                !session.inner.offer_created.load(Ordering::Acquire),
+                !session.inner.offer_reserved.load(Ordering::Acquire)
+                    && !session.inner.offer_created.load(Ordering::Acquire),
                 "dropping a pre-mutation reservation must allow retry"
             );
             {
@@ -4697,6 +4858,329 @@ mod backend {
             assert!(!listener.inner.closed.load(Ordering::Acquire));
             let _ = listener.close().await;
             let _ = connector.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn late_gathering_and_candidate_error_after_close_are_ignored() {
+            let strict = local_loopback_session(760).await;
+            while strict
+                .inner
+                .signaling_rx
+                .try_lock()
+                .expect("signaling receiver")
+                .try_recv()
+                .is_ok()
+            {}
+            strict.close().await.expect("close strict local");
+            assert_eq!(strict.connection_state(), RtcConnectionState::Closed);
+            strict
+                .inner
+                .handle_gathering_state(RTCIceGatheringState::Complete);
+            strict
+                .inner
+                .handle_candidate_error(RTCPeerConnectionIceErrorEvent {
+                    error_code: 701,
+                    error_text: "late candidate error".to_owned(),
+                    url: "stun:127.0.0.1:3478".to_owned(),
+                    ..Default::default()
+                });
+            strict
+                .inner
+                .record_local_violation(LocalPolicyViolation::PeerReflexiveLocalPath);
+            strict.inner.fail_closed("late fail closed after close");
+            assert_eq!(strict.connection_state(), RtcConnectionState::Closed);
+            assert!(strict.inner.local_policy_error().is_none());
+            assert!(
+                strict
+                    .inner
+                    .signaling_rx
+                    .try_lock()
+                    .expect("signaling receiver")
+                    .try_recv()
+                    .is_err(),
+                "late callbacks after close must not queue signaling events"
+            );
+
+            let relay_policy =
+                NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, true, IpFamily::Any)
+                    .unwrap();
+            let relay = RtcSession::new_listener(
+                AdapterConfig::loopback_for_tests(Generation::new(761), relay_policy)
+                    .with_network_consent(true)
+                    .with_turn_provider(Arc::new(StaticTurnProvider)),
+            )
+            .await
+            .expect("relay-only listener");
+            while relay
+                .inner
+                .signaling_rx
+                .try_lock()
+                .expect("signaling receiver")
+                .try_recv()
+                .is_ok()
+            {}
+            relay.close().await.expect("close relay-only");
+            relay
+                .inner
+                .handle_gathering_state(RTCIceGatheringState::Complete);
+            relay
+                .inner
+                .handle_candidate_error(RTCPeerConnectionIceErrorEvent {
+                    error_code: 701,
+                    error_text: "late relay candidate error".to_owned(),
+                    url: "turn:127.0.0.1:3478?transport=udp".to_owned(),
+                    ..Default::default()
+                });
+            relay
+                .inner
+                .fail_closed("late relay fail closed after close");
+            assert_eq!(relay.connection_state(), RtcConnectionState::Closed);
+            assert!(relay.inner.local_policy_error().is_none());
+            assert!(
+                relay
+                    .inner
+                    .signaling_rx
+                    .try_lock()
+                    .expect("signaling receiver")
+                    .try_recv()
+                    .is_err(),
+                "late relay callbacks after close must not queue signaling events"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ensure_control_channel_rejects_terminal_state_with_populated_slot() {
+            let session = host_only_session(762, SessionRole::Connector).await;
+            let pc = session.inner.pc().expect("connector pc");
+            assert!(
+                session
+                    .inner
+                    .control
+                    .lock()
+                    .expect("control mutex poisoned")
+                    .is_some(),
+                "connector build populates the control slot"
+            );
+            session
+                .inner
+                .record_local_violation(LocalPolicyViolation::PeerReflexiveLocalPath);
+            let error = session
+                .inner
+                .ensure_control_channel(&pc)
+                .await
+                .expect_err("populated control slot must not hide a terminal policy error");
+            assert!(
+                matches!(
+                    error,
+                    RtcError::LocalPolicy(LocalPolicyViolation::PeerReflexiveLocalPath)
+                ),
+                "{error}"
+            );
+            let _ = session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn create_offer_aborts_on_close_or_policy_race_after_await() {
+            let close_session = host_only_session(763, SessionRole::Connector).await;
+            let close_pause = Arc::new(StreamCreatePause {
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            *close_session
+                .inner
+                .create_offer_pause
+                .lock()
+                .expect("create offer pause mutex poisoned") = Some(Arc::clone(&close_pause));
+            let create = {
+                let session = close_session.clone();
+                tokio::spawn(async move { session.create_offer().await })
+            };
+            tokio::time::timeout(Duration::from_secs(2), close_pause.entered.notified())
+                .await
+                .expect("create_offer did not reach the post-await pause");
+            assert!(close_session.inner.offer_reserved.load(Ordering::Acquire));
+            assert!(!close_session.inner.offer_created.load(Ordering::Acquire));
+            close_session.close().await.expect("close");
+            close_pause.release.notify_one();
+            let result = create.await.unwrap();
+            assert!(matches!(result, Err(RtcError::Closed)), "{result:?}");
+            assert_eq!(close_session.connection_state(), RtcConnectionState::Closed);
+            assert!(!close_session.inner.offer_created.load(Ordering::Acquire));
+            assert!(
+                !close_session.inner.offer_reserved.load(Ordering::Acquire),
+                "pre-mutation close race must release the offer reservation"
+            );
+
+            let policy_session = host_only_session(764, SessionRole::Connector).await;
+            let policy_pause = Arc::new(StreamCreatePause {
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            *policy_session
+                .inner
+                .create_offer_pause
+                .lock()
+                .expect("create offer pause mutex poisoned") = Some(Arc::clone(&policy_pause));
+            let create = {
+                let session = policy_session.clone();
+                tokio::spawn(async move { session.create_offer().await })
+            };
+            tokio::time::timeout(Duration::from_secs(2), policy_pause.entered.notified())
+                .await
+                .expect("create_offer did not reach the policy race pause");
+            policy_session
+                .inner
+                .record_local_violation(LocalPolicyViolation::PeerReflexiveLocalPath);
+            policy_pause.release.notify_one();
+            let result = create.await.unwrap();
+            assert!(
+                matches!(
+                    result,
+                    Err(RtcError::LocalPolicy(
+                        LocalPolicyViolation::PeerReflexiveLocalPath
+                    ))
+                ),
+                "{result:?}"
+            );
+            assert!(policy_session.inner.closed.load(Ordering::Acquire));
+            assert!(!policy_session.inner.offer_created.load(Ordering::Acquire));
+            assert!(!policy_session.inner.offer_reserved.load(Ordering::Acquire));
+            let _ = policy_session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn accept_remote_description_aborts_on_close_and_policy_races_after_stack_install() {
+            for close_race in [false, true] {
+                let connector = host_only_session(765, SessionRole::Connector).await;
+                let listener = local_loopback_session(765).await;
+                let offer = connector.create_offer().await.expect("offer");
+                let remote = RemoteDescription {
+                    version: offer.version,
+                    generation: offer.generation,
+                    sdp_type: offer.sdp_type,
+                    sdp: offer.sdp.clone(),
+                };
+                let expected = offer.fingerprint.clone();
+                let pause = Arc::new(StreamCreatePause {
+                    entered: tokio::sync::Notify::new(),
+                    release: tokio::sync::Notify::new(),
+                });
+                *listener
+                    .inner
+                    .accept_remote_description_pause
+                    .lock()
+                    .expect("accept remote description pause mutex poisoned") =
+                    Some(Arc::clone(&pause));
+                let accept = {
+                    let listener = listener.clone();
+                    tokio::spawn(async move {
+                        listener.accept_remote_description(&remote, &expected).await
+                    })
+                };
+                tokio::time::timeout(Duration::from_secs(2), pause.entered.notified())
+                    .await
+                    .expect("accept_remote_description did not reach the post-await pause");
+                {
+                    let remote_state = listener
+                        .inner
+                        .remote
+                        .lock()
+                        .expect("remote description mutex poisoned");
+                    assert!(remote_state.expected_fingerprint.is_some());
+                    assert!(!remote_state.installed);
+                }
+                if close_race {
+                    listener.close().await.expect("close listener");
+                } else {
+                    listener
+                        .inner
+                        .record_local_violation(LocalPolicyViolation::PeerReflexiveLocalPath);
+                }
+                pause.release.notify_one();
+                let result = accept.await.unwrap();
+                if close_race {
+                    assert!(matches!(result, Err(RtcError::Closed)), "{result:?}");
+                    assert_eq!(listener.connection_state(), RtcConnectionState::Closed);
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(RtcError::LocalPolicy(
+                                LocalPolicyViolation::PeerReflexiveLocalPath
+                            ))
+                        ),
+                        "{result:?}"
+                    );
+                    assert_eq!(listener.connection_state(), RtcConnectionState::Failed);
+                }
+                assert!(listener.inner.closed.load(Ordering::Acquire));
+                assert!(
+                    listener.inner.local_policy_error().is_none() == close_race,
+                    "close race must not record a local policy error"
+                );
+                {
+                    let remote_state = listener
+                        .inner
+                        .remote
+                        .lock()
+                        .expect("remote description mutex poisoned");
+                    assert!(remote_state.expected_fingerprint.is_none());
+                    assert!(!remote_state.installed);
+                }
+                let _ = listener.close().await;
+                let _ = connector.close().await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn answer_rejected_until_offer_commit_succeeds() {
+            let session = host_only_session(766, SessionRole::Connector).await;
+            let pause = Arc::new(StreamCreatePause {
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            *session
+                .inner
+                .create_offer_pause
+                .lock()
+                .expect("create offer pause mutex poisoned") = Some(Arc::clone(&pause));
+            let create = {
+                let session = session.clone();
+                tokio::spawn(async move { session.create_offer().await })
+            };
+            tokio::time::timeout(Duration::from_secs(2), pause.entered.notified())
+                .await
+                .expect("create_offer did not reach the reservation pause");
+            assert!(session.inner.offer_reserved.load(Ordering::Acquire));
+            assert!(
+                !session.inner.offer_created.load(Ordering::Acquire),
+                "in-progress reservation must not publish offer_created"
+            );
+            let expected = DtlsFingerprint::new(
+                "sha-256",
+                "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F",
+            )
+            .unwrap();
+            let answer = RemoteDescription {
+                version: SIGNAL_VERSION,
+                generation: session.generation(),
+                sdp_type: SdpType::Answer,
+                sdp: String::new(),
+            };
+            assert!(matches!(
+                session.accept_remote_description(&answer, &expected).await,
+                Err(RtcError::OfferNotCreated)
+            ));
+            pause.release.notify_one();
+            let offer = create.await.unwrap().expect("offer after release");
+            assert_eq!(offer.sdp_type, SdpType::Offer);
+            assert!(session.inner.offer_created.load(Ordering::Acquire));
+            let retry = session.accept_remote_description(&answer, &expected).await;
+            assert!(
+                matches!(retry, Err(RtcError::InvalidSdp(_))),
+                "committed offer must move past the offer_created check: {retry:?}"
+            );
+            let _ = session.close().await;
         }
     }
 }

@@ -122,6 +122,8 @@ pub enum ActorMsg {
     },
     Inbound(InboundEvent),
     InboundFailed(String),
+    /// A backend that previously exposed a live session has disappeared.
+    BackendLost(String),
     ApprovalPersistenceFailed {
         detail: String,
     },
@@ -897,6 +899,10 @@ impl Actor {
             ActorMsg::InboundFailed(detail) => {
                 tracing::debug!(%detail, "signaling transport failed");
                 self.apply_input(Input::Event(CoreEvent::SyncFailed), None);
+            }
+            ActorMsg::BackendLost(detail) => {
+                tracing::debug!(%detail, "backend session lost; cleaning up active work");
+                self.cleanup_all();
             }
             ActorMsg::ApprovalPersistenceFailed { detail } => {
                 tracing::error!(%detail, "approval persistence failed; stopping admissions");
@@ -2450,6 +2456,19 @@ impl Actor {
                 Input::Command(CoreMachineCommand::CancelAttempt(attempt_id)),
                 None,
             );
+        }
+        let session_ids: Vec<CoreSessionId> = self.sessions.keys().cloned().collect();
+        for session_id in &session_ids {
+            if let Some(entry) = self.sessions.get(session_id) {
+                let generation = entry.generation;
+                self.apply_input(
+                    Input::Event(CoreEvent::ExplicitClose {
+                        session_id: session_id.clone(),
+                        generation,
+                    }),
+                    None,
+                );
+            }
         }
         let sessions: Vec<CoreSessionId> = self.sessions.keys().cloned().collect();
         for session_id in sessions {
@@ -6885,7 +6904,12 @@ fn spawn_inbound_driver(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut previous_error = false;
+        let mut lost_reported = false;
         loop {
+            let live_before = backend.live_session().is_some();
+            if live_before {
+                lost_reported = false;
+            }
             let result = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
@@ -6906,8 +6930,27 @@ fn spawn_inbound_driver(
                 }
                 Err(error) => {
                     let unavailable = matches!(error, EngineError::BackendUnavailable(_));
-                    if !unavailable && !previous_error {
-                        let _ = tx.send(ActorMsg::InboundFailed(error.to_string())).await;
+                    let session_lost = unavailable
+                        && live_before
+                        && !lost_reported
+                        && backend.live_session().is_none();
+                    if session_lost {
+                        if tx
+                            .send(ActorMsg::BackendLost(error.to_string()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        lost_reported = true;
+                    } else if !unavailable
+                        && !previous_error
+                        && tx
+                            .send(ActorMsg::InboundFailed(error.to_string()))
+                            .await
+                            .is_err()
+                    {
+                        break;
                     }
                     previous_error = true;
                     let delay = if unavailable { 250 } else { 50 };
@@ -10284,6 +10327,139 @@ mod tests {
         fn own_identity(&self) -> Option<crate::engine::backend::OwnIdentity> {
             None
         }
+    }
+
+    struct SessionLossBackend {
+        calls: AtomicU64,
+        live: std::sync::atomic::AtomicBool,
+        unavailable_from_start: bool,
+    }
+
+    impl SessionLossBackend {
+        fn new(live: bool, unavailable_from_start: bool) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicU64::new(0),
+                live: std::sync::atomic::AtomicBool::new(live),
+                unavailable_from_start,
+            })
+        }
+    }
+
+    impl crate::engine::backend::MatrixBackend for SessionLossBackend {
+        fn start_login<'a>(
+            &'a self,
+            _request: crate::engine::backend::LoginStartRequest,
+        ) -> crate::engine::backend::BackendFuture<'a, crate::engine::backend::LoginStart> {
+            Box::pin(async {
+                Err(EngineError::BackendUnavailable(
+                    "session loss test backend login unavailable".into(),
+                ))
+            })
+        }
+
+        fn list_devices<'a>(
+            &'a self,
+        ) -> crate::engine::backend::BackendFuture<'a, Vec<DirectoryDevice>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn logout<'a>(&'a self) -> crate::engine::backend::BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send_protocol<'a>(
+            &'a self,
+            _recipient: &'a str,
+            _message: Message,
+        ) -> crate::engine::backend::BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send_enrollment<'a>(
+            &'a self,
+            _recipient: &'a str,
+            _message: EnrollmentMessage,
+        ) -> crate::engine::backend::BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn next_inbound<'a>(
+            &'a self,
+        ) -> crate::engine::backend::BackendFuture<'a, Option<InboundEvent>> {
+            let calls = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.unavailable_from_start || calls > 0 {
+                self.live.store(false, Ordering::SeqCst);
+                Box::pin(async {
+                    Err(EngineError::BackendUnavailable(
+                        "no live Matrix session is attached".into(),
+                    ))
+                })
+            } else {
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        fn turn_credentials<'a>(
+            &'a self,
+        ) -> crate::engine::backend::BackendFuture<'a, mxcat_rtc::TurnCredentials> {
+            Box::pin(async {
+                Err(EngineError::BackendUnavailable(
+                    "session loss test backend has no TURN credentials".into(),
+                ))
+            })
+        }
+
+        fn own_identity(&self) -> Option<crate::engine::backend::OwnIdentity> {
+            self.live
+                .load(Ordering::SeqCst)
+                .then(|| crate::engine::backend::OwnIdentity {
+                    user_id: "@alice:example.org".into(),
+                    device_id: "DEV1".into(),
+                    device_key: Some("curve-key-DEV1".into()),
+                })
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_driver_reports_backend_loss_after_live_session() {
+        let backend: SharedBackend = SessionLossBackend::new(true, false);
+        let (tx, mut rx) = mpsc::channel(8);
+        let shutdown = CancellationToken::new();
+        let driver = spawn_inbound_driver(backend, shutdown.clone(), tx);
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("backend loss timeout")
+            .expect("actor channel closed");
+        match msg {
+            ActorMsg::BackendLost(detail) => {
+                assert!(detail.contains("no live Matrix session"), "{detail}");
+            }
+            _ => panic!("expected BackendLost after a live session disappeared"),
+        }
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("driver shutdown timeout")
+            .expect("driver join");
+    }
+
+    #[tokio::test]
+    async fn inbound_driver_suppresses_unavailable_without_prior_live_session() {
+        let backend: SharedBackend = SessionLossBackend::new(false, true);
+        let (tx, mut rx) = mpsc::channel(8);
+        let shutdown = CancellationToken::new();
+        let driver = spawn_inbound_driver(backend, shutdown.clone(), tx);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), rx.recv())
+                .await
+                .is_err(),
+            "BackendUnavailable without a prior live session must stay suppressed"
+        );
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("driver shutdown timeout")
+            .expect("driver join");
     }
 
     fn requester_prompt_test_auth(

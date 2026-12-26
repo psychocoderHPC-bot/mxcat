@@ -1462,6 +1462,51 @@ fn passphrase_marker_only_partial_state_fails_closed() {
 }
 
 #[test]
+fn restore_binding_marker_none_fsyncs_parent_and_propagates_sync_failure() {
+    let env = TestEnv::new("restore-marker-fsync");
+    let service = TotpService::new(env.paths.clone());
+    let anchor_path = service.inner.lock().unwrap().anchor_path.clone();
+    let parent = anchor_path.parent().expect("anchor parent").to_path_buf();
+    ensure_private_dir(&parent).expect("anchor dir");
+    let marker = marker_path(&anchor_path);
+    let marker_value = BindingMarker {
+        schema_version: MARKER_SCHEMA_VERSION,
+        services: vec!["opencode".to_owned()],
+    };
+
+    write_binding_marker(&anchor_path, &marker_value).expect("write marker");
+    let mut failing = |observed: &Path| -> Result<(), TotpRuntimeError> {
+        assert_eq!(observed, parent.as_path());
+        Err(TotpRuntimeError::Storage)
+    };
+    assert_eq!(
+        restore_binding_marker_with(&anchor_path, None, &mut failing).unwrap_err(),
+        TotpRuntimeError::Storage
+    );
+    assert!(!marker.exists());
+
+    write_binding_marker(&anchor_path, &marker_value).expect("rewrite marker");
+    let mut synced = Vec::new();
+    let mut recording = |observed: &Path| -> Result<(), TotpRuntimeError> {
+        synced.push(observed.to_path_buf());
+        Ok(())
+    };
+    restore_binding_marker_with(&anchor_path, None, &mut recording).expect("remove marker");
+    assert_eq!(synced, vec![parent.clone()]);
+    assert!(!marker.exists());
+
+    let mut unexpected = |_: &Path| -> Result<(), TotpRuntimeError> {
+        panic!("sync must not run when marker is already absent");
+    };
+    restore_binding_marker_with(&anchor_path, None, &mut unexpected)
+        .expect("absent marker is a no-op");
+
+    write_binding_marker(&anchor_path, &marker_value).expect("write marker for real sync");
+    restore_binding_marker(&anchor_path, None).expect("real parent sync");
+    assert!(!marker.exists());
+}
+
+#[test]
 fn recovery_confirmation_flag_is_rejected_for_normal_rotation() {
     let env = TestEnv::new("confirm-recovery");
     let service = env.service();
@@ -1578,6 +1623,69 @@ fn full_profile_backup_replay_detected_by_external_anchor() {
     assert_eq!(
         replay.unlock(TEST_PASSPHRASE).unwrap_err(),
         TotpRuntimeError::Rollback
+    );
+}
+
+#[test]
+fn rate_state_resets_when_clock_origin_rolls_back_in_same_domain() {
+    let env = TestEnv::new("rate-origin-rollback");
+    let now = 1_700_000_010u64;
+    let service = env.service();
+    let seed = confirm_new_profile(&service, "work", now, 4);
+    let domain = service
+        .read_data(0, |data| data.rate_domain.clone())
+        .expect("read domain");
+    assert!(domain.is_some());
+    service
+        .transact(0, |_inner, data, _generation, _key| {
+            assert_eq!(data.rate_domain, domain);
+            data.rate.clear();
+            let mut state = mxcat_totp::RateState::new();
+            state.last_seen_secs = 1_000_000;
+            state.session_attempts = 3;
+            state.cooldown_until_secs = Some(1_000_300);
+            data.rate.push(super::RateRecord {
+                factor: "work".to_owned(),
+                generation: 1,
+                local_admin: false,
+                peer: Some("PEER1".to_owned()),
+                state,
+            });
+            Ok(((), true))
+        })
+        .expect("persist ahead clock");
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(seed, now + 30),
+            now + 30,
+            10,
+            0
+        ),
+        FactorVerification::Approved {
+            step: (now + 30) / 30
+        }
+    );
+    let (domain_after, rates) = service
+        .read_data(0, |data| {
+            (
+                data.rate_domain.clone(),
+                data.rate
+                    .iter()
+                    .map(|record| record.state.clone())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .expect("read rate state");
+    assert_eq!(domain_after, domain);
+    assert!(!rates.is_empty());
+    assert!(rates.iter().all(|state| state.last_seen_secs == 10));
+    assert!(
+        rates
+            .iter()
+            .all(|state| state.cooldown_until_secs.is_none())
     );
 }
 
@@ -3390,6 +3498,19 @@ fn list_backend_tracks_persisted_vault_across_keyring_availability_flips() {
     let unavailable =
         TotpService::new_with_backend(env3.paths.clone(), FakeKeyringBackend::new(false));
     assert_eq!(unavailable.list(&empty, 0).backend, "passphrase");
+}
+
+#[test]
+fn locked_list_reports_corrupt_anchor_without_data_artifact_as_corrupt() {
+    let env = TestEnv::new("list-corrupt-anchor");
+    let locked = TotpService::new(env.paths.clone());
+    let anchor_path = locked.inner.lock().unwrap().anchor_path.clone();
+    let parent = anchor_path.parent().expect("anchor parent");
+    ensure_private_dir(parent).expect("anchor dir");
+    fs::write(&anchor_path, b"not-an-anchor").expect("corrupt anchor");
+    set_mode(&anchor_path, 0o600);
+    let listing = locked.list(&ServicePolicyState::empty(), 0);
+    assert_eq!(listing.vault_state, "corrupt");
 }
 
 #[test]

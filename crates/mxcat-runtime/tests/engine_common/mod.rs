@@ -34,10 +34,10 @@ use mxcat_runtime::store::{
 use mxcat_runtime::{
     DeviceVerificationMark, DeviceVerificationState, DirectoryDevice, EngineError,
     InboundEnrollment, InboundEvent, InboundProtocol, LoginStart, LoginStartRequest, MatrixBackend,
-    OwnIdentity, PathEnv, ProfilePaths, ProfileStateStore, RestoredState, RtcBackend, RtcChannel,
-    RtcPeer, RtcRole, RtcSessionRequest, SasEmojiPrompt, SasPrompt, SecretKeyProvider, StateStore,
-    StoreError, TurnCredentialsLease, VerificationCancelKind, VerificationSnapshot,
-    VerificationStatus,
+    OwnIdentity, PathEnv, ProfilePaths, ProfileStateStore, RefreshOutcome, RestoredState,
+    RtcBackend, RtcChannel, RtcPeer, RtcRole, RtcSessionRequest, SasEmojiPrompt, SasPrompt,
+    SecretKeyProvider, StateStore, StoreError, TurnCredentialsLease, VerificationCancelKind,
+    VerificationSnapshot, VerificationStatus,
 };
 use mxcat_runtime::{SecretText, ServicePolicyRecord};
 use tokio::sync::mpsc;
@@ -1976,6 +1976,11 @@ pub struct LoopbackBackend {
     identity: OwnIdentity,
     session_generation: AtomicU64,
     inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<InboundEvent>>,
+    session_live: AtomicBool,
+    session_detached: CancellationToken,
+    refresh_outcomes: Mutex<VecDeque<RefreshOutcome>>,
+    refresh_calls: AtomicU64,
+    discard_calls: AtomicU64,
 }
 
 impl LoopbackBackend {
@@ -1986,6 +1991,11 @@ impl LoopbackBackend {
             identity,
             session_generation: AtomicU64::new(0),
             inbox: tokio::sync::Mutex::new(inbox),
+            session_live: AtomicBool::new(true),
+            session_detached: CancellationToken::new(),
+            refresh_outcomes: Mutex::new(VecDeque::new()),
+            refresh_calls: AtomicU64::new(0),
+            discard_calls: AtomicU64::new(0),
         })
     }
 
@@ -1993,6 +2003,18 @@ impl LoopbackBackend {
         self.session_generation
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1)
+    }
+
+    pub fn push_refresh_outcome(&self, outcome: RefreshOutcome) {
+        self.refresh_outcomes.lock().unwrap().push_back(outcome);
+    }
+
+    pub fn refresh_calls(&self) -> u64 {
+        self.refresh_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn discard_calls(&self) -> u64 {
+        self.discard_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -2085,10 +2107,34 @@ impl MatrixBackend for LoopbackBackend {
         })
     }
 
+    fn refresh_session<'a>(&'a self, _now_ms: u64) -> BackendFuture<'a, RefreshOutcome> {
+        Box::pin(async move {
+            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            let outcome = self.refresh_outcomes.lock().unwrap().pop_front();
+            outcome.ok_or_else(|| {
+                EngineError::BackendUnavailable("loopback refresh is not scripted".into())
+            })
+        })
+    }
+
     fn next_inbound<'a>(&'a self) -> BackendFuture<'a, Option<InboundEvent>> {
         Box::pin(async move {
+            if !self.session_live.load(Ordering::SeqCst) {
+                return Err(EngineError::BackendUnavailable(
+                    "no live Matrix session is attached".into(),
+                ));
+            }
             let mut guard = self.inbox.lock().await;
-            Ok(guard.recv().await)
+            let event = tokio::select! {
+                biased;
+                () = self.session_detached.cancelled() => {
+                    return Err(EngineError::BackendUnavailable(
+                        "no live Matrix session is attached".into(),
+                    ));
+                }
+                event = guard.recv() => event,
+            };
+            Ok(event)
         })
     }
 
@@ -2137,7 +2183,11 @@ impl MatrixBackend for LoopbackBackend {
     }
 
     fn own_identity(&self) -> Option<OwnIdentity> {
-        Some(self.identity.clone())
+        if self.session_live.load(Ordering::SeqCst) {
+            Some(self.identity.clone())
+        } else {
+            None
+        }
     }
 
     fn live_session(&self) -> Option<mxcat_runtime::InstalledSession> {
@@ -2146,6 +2196,24 @@ impl MatrixBackend for LoopbackBackend {
                 identity,
                 generation: self.session_generation.load(Ordering::SeqCst),
             })
+    }
+
+    fn discard_session<'a>(
+        &'a self,
+        session: &'a mxcat_runtime::InstalledSession,
+    ) -> BackendFuture<'a, ()> {
+        Box::pin(async move {
+            let matches = self.session_live.load(Ordering::SeqCst)
+                && session.generation == self.session_generation.load(Ordering::SeqCst)
+                && session.identity.user_id == self.identity.user_id
+                && session.identity.device_id == self.identity.device_id;
+            if matches {
+                self.session_live.store(false, Ordering::SeqCst);
+                self.discard_calls.fetch_add(1, Ordering::SeqCst);
+                self.session_detached.cancel();
+            }
+            Ok(())
+        })
     }
 
     fn verification_start<'a>(&'a self, device: String) -> BackendFuture<'a, VerificationSnapshot> {

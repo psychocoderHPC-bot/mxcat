@@ -937,6 +937,24 @@ impl EngineInner {
         *self.store.lock().expect("store slot mutex poisoned") = Some(store);
     }
 
+    /// Drive the same actor cleanup as logout after a fail-closed session
+    /// clear so active listeners, attempts, sessions, jobs and core admissions
+    /// cannot outlive cleared credentials.
+    pub(crate) async fn cleanup_actor_after_session_clear(&self) {
+        let tx = self.actor_tx.lock().expect("actor tx mutex").clone();
+        let Some(tx) = tx else {
+            return;
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if tx
+            .send(actor::ActorMsg::Logout { reply: reply_tx })
+            .await
+            .is_ok()
+        {
+            let _ = reply_rx.await;
+        }
+    }
+
     pub(crate) fn stop_admissions_for_approval_failure(&self, detail: String) {
         if let Ok(guard) = self.actor_tx.lock()
             && let Some(tx) = guard.as_ref()
