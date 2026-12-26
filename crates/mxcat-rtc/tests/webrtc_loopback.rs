@@ -968,6 +968,55 @@ async fn open_stream_pair(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loopback_rejects_out_of_range_stream_ids_and_remains_usable() {
+    let (connector, listener) = connect_pair(SessionLimits::default()).await;
+    for invalid in [0, 4097, 5000, u64::MAX] {
+        let error = match connector.create_stream_channel(invalid).await {
+            Ok(_) => panic!("stream ID outside 1..=4096 must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, RtcError::InvalidStreamId(id) if id == invalid),
+            "{error:?}"
+        );
+    }
+    assert_eq!(connector.active_stream_count(), 0);
+    assert_eq!(listener.active_stream_count(), 0);
+
+    let (boundary, accepted_boundary) = open_stream_pair(&connector, &listener, 4096).await;
+    assert_eq!(boundary.label(), "mxcat.v1.tcp.4096");
+    assert_eq!(accepted_boundary.label(), "mxcat.v1.tcp.4096");
+    boundary.send(b"boundary").await.expect("boundary send");
+    let frame = tokio::time::timeout(TEST_TIMEOUT, accepted_boundary.recv())
+        .await
+        .expect("boundary recv timeout")
+        .expect("boundary recv")
+        .expect("boundary frame");
+    assert_eq!(&frame[..], b"boundary");
+
+    let (next, accepted_next) = open_stream_pair(&connector, &listener, 1).await;
+    next.send(b"after-reject").await.expect("next send");
+    let frame = tokio::time::timeout(TEST_TIMEOUT, accepted_next.recv())
+        .await
+        .expect("next recv timeout")
+        .expect("next recv")
+        .expect("next frame");
+    assert_eq!(&frame[..], b"after-reject");
+    assert_eq!(connector.connection_state(), RtcConnectionState::Connected);
+    assert_eq!(listener.connection_state(), RtcConnectionState::Connected);
+
+    boundary.close().await.expect("close boundary");
+    accepted_boundary
+        .close()
+        .await
+        .expect("close accepted boundary");
+    next.close().await.expect("close next");
+    accepted_next.close().await.expect("close accepted next");
+    connector.close().await.expect("close connector");
+    listener.close().await.expect("close listener");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn blocked_writer_close_and_peer_loss_wake_and_release_reservations() {
     let limits = SessionLimits {
         send_buffer_limit_bytes: 4 * 1024,

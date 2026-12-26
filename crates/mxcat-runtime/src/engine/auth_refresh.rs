@@ -532,8 +532,12 @@ impl EngineInner {
             self.revoke_refresh_owner();
         }
         let deletion_error = store.and_then(|store| {
-            self.delete_credentials_fail_closed(store.as_ref(), cleared_fingerprint)
-                .err()
+            self.delete_credentials_fail_closed(
+                store.as_ref(),
+                cleared_fingerprint,
+                super::LockedDeletionPolicy::Delete,
+            )
+            .err()
         });
         let status = if deletion_error.is_some() {
             AuthRefreshStatus::FailedClosed {

@@ -56,6 +56,8 @@ pub const DEFAULT_INCOMING_CHANNEL_QUEUE_CAPACITY: usize = 8;
 pub const CONTROL_LABEL: &str = "mxcat.v1.control";
 /// Prefix for ordered reliable stream channel labels.
 pub const STREAM_LABEL_PREFIX: &str = "mxcat.v1.tcp.";
+/// Maximum stream identifier accepted on RTC stream channel labels.
+pub const MAX_STREAM_ID: u64 = 4096;
 
 /// Control or stream channel identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -103,7 +105,7 @@ pub fn parse_channel_label(label: &str) -> Option<ChannelKind> {
         return None;
     }
     let id = rest.parse::<u64>().ok()?;
-    if id == 0 {
+    if id == 0 || id > MAX_STREAM_ID {
         return None;
     }
     Some(ChannelKind::Stream { id })
@@ -1610,3 +1612,26 @@ pub use backend::Channel;
 pub(crate) use backend::ChannelWeak;
 #[cfg(all(test, feature = "webrtc-backend"))]
 pub(crate) use backend::dead_channel_weak_for_test;
+
+#[cfg(test)]
+mod label_tests {
+    use super::{ChannelKind, MAX_STREAM_ID, parse_channel_label, stream_label};
+
+    #[test]
+    fn stream_id_upper_bound_is_enforced() {
+        assert_eq!(MAX_STREAM_ID, 4096);
+        assert_eq!(
+            parse_channel_label(&stream_label(4096)),
+            Some(ChannelKind::Stream { id: 4096 })
+        );
+        for invalid in [
+            "mxcat.v1.tcp.0",
+            "mxcat.v1.tcp.04096",
+            "mxcat.v1.tcp.4097",
+            "mxcat.v1.tcp.5000",
+            "mxcat.v1.tcp.18446744073709551616",
+        ] {
+            assert_eq!(parse_channel_label(invalid), None, "{invalid:?}");
+        }
+    }
+}

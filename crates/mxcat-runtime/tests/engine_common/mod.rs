@@ -692,6 +692,14 @@ impl StateStore for ControlledStore {
         self.inner.delete_credentials()
     }
 
+    fn delete_credentials_while_locked(&self) -> Result<(), StoreError> {
+        self.block_delete_credentials_if_armed();
+        if self.fail_delete_credentials.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("injected credential delete failure".into()));
+        }
+        self.inner.delete_credentials_while_locked()
+    }
+
     fn load_approvals(&self) -> Result<ApprovalState, StoreError> {
         self.inner.load_approvals()
     }

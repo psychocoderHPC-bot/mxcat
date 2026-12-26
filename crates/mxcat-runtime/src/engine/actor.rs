@@ -44,7 +44,9 @@ use super::rtc::{
     ManagedTurnProvider, RTC_MAX_DATA_PAYLOAD_BYTES, RtcPeer, RtcRole, RtcSessionRequest,
     RtcStreamTransport, SharedRtcBackend, StreamByteStats,
 };
-use super::state::{AuthState, EnrollmentReplayCheckResult, PendingApproval};
+use super::state::{
+    AuthState, EnrollmentReplayCheckResult, PendingApproval, VerificationTrustSnapshot,
+};
 use super::verify::{VerificationDecision, run_verification_driver};
 use super::{EngineError, TotpClockMonitor, ipc_error_from_core_code, proto};
 use crate::clock::{MonotonicInstant, SuspendAwareClock, sleep_until_monotonic};
@@ -142,7 +144,7 @@ pub enum ActorMsg {
         connection_id: u64,
         device: String,
         expected_key_fingerprint: String,
-        started_reset: bool,
+        trust_snapshot: VerificationTrustSnapshot,
         snapshot: VerificationSnapshot,
         cancel: CancellationToken,
         decisions_tx: mpsc::UnboundedSender<VerificationDecision>,
@@ -531,8 +533,8 @@ pub struct VerificationView {
     pub outcome: VerificationOutcome,
     /// Target key fingerprint captured when the flow started.
     pub expected_key_fingerprint: String,
-    /// Whether an explicit verification Reset already existed at flow start.
-    pub started_reset: bool,
+    /// Trust/reset baseline captured when the flow started.
+    pub trust_snapshot: VerificationTrustSnapshot,
 }
 
 fn verification_outcome_revokes(outcome: &VerificationOutcome) -> bool {
@@ -568,7 +570,7 @@ struct ActiveVerification {
     device: String,
     generation: u64,
     expected_key_fingerprint: String,
-    started_reset: bool,
+    trust_snapshot: VerificationTrustSnapshot,
     revocation_triggered: bool,
     revocation_error: Option<EngineError>,
     outcome: VerificationOutcome,
@@ -931,7 +933,7 @@ impl Actor {
                 connection_id,
                 device,
                 expected_key_fingerprint,
-                started_reset,
+                trust_snapshot,
                 snapshot,
                 cancel,
                 decisions_tx,
@@ -942,7 +944,7 @@ impl Actor {
                 connection_id,
                 device,
                 expected_key_fingerprint,
-                started_reset,
+                trust_snapshot,
                 snapshot,
                 cancel,
                 decisions_tx,
@@ -974,7 +976,7 @@ impl Actor {
                     Some(entry) => Ok(VerificationView {
                         outcome: entry.outcome.clone(),
                         expected_key_fingerprint: entry.expected_key_fingerprint.clone(),
-                        started_reset: entry.started_reset,
+                        trust_snapshot: entry.trust_snapshot,
                     }),
                 };
                 let _ = reply.send(result);
@@ -1073,7 +1075,7 @@ impl Actor {
         connection_id: u64,
         device: String,
         expected_key_fingerprint: String,
-        started_reset: bool,
+        trust_snapshot: VerificationTrustSnapshot,
         snapshot: VerificationSnapshot,
         cancel: CancellationToken,
         decisions_tx: mpsc::UnboundedSender<VerificationDecision>,
@@ -1119,7 +1121,7 @@ impl Actor {
             device,
             generation,
             expected_key_fingerprint,
-            started_reset,
+            trust_snapshot,
             revocation_triggered: false,
             revocation_error: None,
             outcome: VerificationOutcome::Snapshot(snapshot),
@@ -1596,7 +1598,7 @@ impl Actor {
             return;
         }
         let expected_key_fingerprint = entry.expected_key_fingerprint.clone();
-        let started_reset = entry.started_reset;
+        let trust_snapshot = entry.trust_snapshot;
         let (ack_tx, ack_rx) = oneshot::channel();
         if entry
             .decisions
@@ -1620,7 +1622,7 @@ impl Actor {
             let result = outcome.map(|outcome| VerificationView {
                 outcome,
                 expected_key_fingerprint,
-                started_reset,
+                trust_snapshot,
             });
             let _ = reply.send(result);
         });
@@ -10513,7 +10515,10 @@ mod tests {
             1,
             "OLD1".into(),
             old_key.full_fingerprint(),
-            false,
+            VerificationTrustSnapshot {
+                started_reset: false,
+                generation: 0,
+            },
             stub_verification_snapshot("OLD1", "flow-old"),
             CancellationToken::new(),
             old_tx,
@@ -10530,7 +10535,10 @@ mod tests {
             1,
             "NEW1".into(),
             new_key.full_fingerprint(),
-            false,
+            VerificationTrustSnapshot {
+                started_reset: false,
+                generation: 0,
+            },
             stub_verification_snapshot("NEW1", "flow-new"),
             CancellationToken::new(),
             new_tx,
@@ -10656,7 +10664,10 @@ mod tests {
             1,
             "DEV1".into(),
             key.full_fingerprint(),
-            false,
+            VerificationTrustSnapshot {
+                started_reset: false,
+                generation: 0,
+            },
             stub_verification_snapshot("DEV1", "flow-old"),
             CancellationToken::new(),
             old_tx,
@@ -10704,7 +10715,10 @@ mod tests {
             2,
             "DEV1".into(),
             key.full_fingerprint(),
-            false,
+            VerificationTrustSnapshot {
+                started_reset: false,
+                generation: 0,
+            },
             stub_verification_snapshot("DEV1", "flow-new"),
             CancellationToken::new(),
             new_tx,
@@ -10781,7 +10795,10 @@ mod tests {
             1,
             "DEV3".into(),
             key.full_fingerprint(),
-            false,
+            VerificationTrustSnapshot {
+                started_reset: false,
+                generation: 0,
+            },
             stub_verification_snapshot("DEV3", "flow-old"),
             CancellationToken::new(),
             old_tx,
@@ -10800,7 +10817,10 @@ mod tests {
             2,
             "DEV3".into(),
             key.full_fingerprint(),
-            false,
+            VerificationTrustSnapshot {
+                started_reset: false,
+                generation: 0,
+            },
             stub_verification_snapshot("DEV3", "flow-new"),
             CancellationToken::new(),
             new_tx,
@@ -10889,7 +10909,10 @@ mod tests {
             3,
             "DEV2".into(),
             key.full_fingerprint(),
-            false,
+            VerificationTrustSnapshot {
+                started_reset: false,
+                generation: 0,
+            },
             stub_verification_snapshot("DEV2", "flow-disconnect"),
             CancellationToken::new(),
             decisions_tx,
@@ -11181,7 +11204,10 @@ mod tests {
             0,
             "LIVE1".into(),
             key.full_fingerprint(),
-            false,
+            VerificationTrustSnapshot {
+                started_reset: false,
+                generation: 0,
+            },
             stub_verification_snapshot("LIVE1", "flow-live"),
             CancellationToken::new(),
             live_tx,
@@ -11197,7 +11223,10 @@ mod tests {
                 connection_id,
                 "RETIRED".into(),
                 "retired-fingerprint".into(),
-                false,
+                VerificationTrustSnapshot {
+                    started_reset: false,
+                    generation: 0,
+                },
                 stub_verification_snapshot("RETIRED", "flow-retired"),
                 CancellationToken::new(),
                 decisions_tx,
@@ -11254,7 +11283,10 @@ mod tests {
             1,
             "REAPPROVE".into(),
             key.full_fingerprint(),
-            false,
+            VerificationTrustSnapshot {
+                started_reset: false,
+                generation: 0,
+            },
             stub_verification_snapshot("REAPPROVE", "flow-reapprove"),
             CancellationToken::new(),
             decisions_tx,
@@ -11367,7 +11399,10 @@ mod tests {
                 11,
                 "LATECANCEL".into(),
                 key.full_fingerprint(),
-                false,
+                VerificationTrustSnapshot {
+                    started_reset: false,
+                    generation: 0,
+                },
                 stub_verification_snapshot("LATECANCEL", "flow-late-cancel"),
                 CancellationToken::new(),
                 decisions_tx,
@@ -11437,7 +11472,10 @@ mod tests {
             12,
             "REAPPROVECANCEL".into(),
             key.full_fingerprint(),
-            false,
+            VerificationTrustSnapshot {
+                started_reset: false,
+                generation: 0,
+            },
             stub_verification_snapshot("REAPPROVECANCEL", "flow-reapprove-cancel"),
             CancellationToken::new(),
             decisions_tx,

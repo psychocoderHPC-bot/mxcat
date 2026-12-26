@@ -680,6 +680,66 @@ async fn explicit_sas_verification_clears_reset_and_persists() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_trust_reset_during_sas_rejects_and_keeps_reset_without_backend_mark() {
+    let mut runtime =
+        VerifyEnv::new("verify-concurrent-trust-reset", Duration::from_secs(30)).await;
+    let rotated_key = "curve-key-ELEMENT1-rotated-during-flow";
+    runtime.client.call(IpcRequest::Devices).await.unwrap();
+    runtime.hub.set_device_key("ELEMENT1", rotated_key, true);
+    runtime.client.call(IpcRequest::Devices).await.unwrap();
+    let store = runtime.env.store(&runtime.env.paths("verify"));
+    assert!(
+        store.load_device_trust().unwrap().is_reset("ELEMENT1"),
+        "key rotation must establish an existing Reset at flow start"
+    );
+
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![
+            VerificationStatus::Accepted,
+            VerificationStatus::Prompt(sample_sas_prompt()),
+        ],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
+
+    // Reset already existed when the flow started. A later trust loss/reset
+    // for the same device key happens while that live SAS flow is watching it.
+    runtime.hub.set_verified("ELEMENT1", false);
+    assert_eq!(runtime.hub.device_verified("ELEMENT1"), Some(false));
+    let error = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT1".into(),
+            confirm: true,
+        })
+        .await
+        .expect_err("trust reset during a live SAS flow must reject completion");
+    assert_eq!(error.code, "TRUST_REQUIRED");
+    assert_eq!(
+        runtime.hub.device_verified("ELEMENT1"),
+        Some(false),
+        "rejected completion must not mark the backend directory verified"
+    );
+
+    let trust = store.load_device_trust().unwrap();
+    let record = trust.get("ELEMENT1").expect("persisted trust record");
+    assert!(
+        record.verification_reset,
+        "concurrent Reset must be retained"
+    );
+    assert!(!record.verified);
+    assert_eq!(record.key.as_deref(), Some(rotated_key));
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cross_signed_unverified_target_starts_sas_without_auto_confirm_or_access() {
     let mut runtime = VerifyEnv::new("verify-cross-signed", Duration::from_secs(30)).await;
     runtime.hub.script_verification_polls(

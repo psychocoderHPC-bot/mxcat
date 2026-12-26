@@ -624,6 +624,14 @@ pub struct EngineInner {
     /// pending installation so concurrent starts cannot pair runtime and
     /// backend flows from different requests.
     pub(crate) login_start_lock: tokio::sync::Mutex<()>,
+    /// Serializes Lock against every command that requires an unlocked store.
+    /// Such commands hold a shared read guard for their full operation; Lock
+    /// takes the exclusive write guard before lifecycle/login cleanup and
+    /// store locking. Lock order: operation_lock -> lifecycle_lock ->
+    /// login_start_lock -> credential_lock -> totp_policy_lock -> store/TOTP
+    /// inner locks. Commands allowed while locked do not take this guard and
+    /// use their existing narrower serialization.
+    pub(crate) operation_lock: tokio::sync::RwLock<()>,
     pub(crate) shutdown_token: CancellationToken,
     actor_tx: Mutex<Option<mpsc::Sender<actor::ActorMsg>>>,
     actor_task: Mutex<Option<JoinHandle<()>>>,
@@ -688,6 +696,15 @@ pub struct EngineInner {
     pub(crate) daemon_queue_budget: Arc<DaemonQueueBudget>,
     /// Number of connection-close cleanup callbacks processed by the engine.
     connection_closed_count: AtomicU64,
+}
+
+/// How credential deletion treats a runtime-locked profile store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockedDeletionPolicy {
+    /// Explicit logout or terminal revocation may unlink credentials.enc.
+    Delete,
+    /// Lock-racing cleanup preserves credentials.enc for Unlock/restart.
+    Preserve,
 }
 
 /// Credential/trust generation captured before an await that may attach a
@@ -955,6 +972,9 @@ impl EngineInner {
     ) -> Result<bool, EngineError> {
         let _credential = self.credential_lock.lock().await;
         let _operation = self.approval_gate.lock_raw().await;
+        if store.is_locked() {
+            return Ok(false);
+        }
         let expected_fingerprint = {
             let mut auth = self.auth.lock().expect("auth mutex poisoned");
             if !credential_snapshot_unchanged(&auth, Some(store), snapshot) {
@@ -968,7 +988,11 @@ impl EngineInner {
             fingerprint
         };
         self.revoke_refresh_owner();
-        self.delete_credentials_fail_closed(store, expected_fingerprint)?;
+        self.delete_credentials_fail_closed(
+            store,
+            expected_fingerprint,
+            LockedDeletionPolicy::Preserve,
+        )?;
         Ok(true)
     }
 
@@ -978,48 +1002,58 @@ impl EngineInner {
     /// The caller holds `credential_lock`. When `expected` names the cleared
     /// credential generation, deletion and marker writes are skipped if the
     /// store already contains a different (newer) credential generation.
+    /// `Preserve` leaves locked credentials untouched for a later Unlock or
+    /// restart; `Delete` is reserved for explicit logout and terminal
+    /// fail-closed revocation.
     pub(crate) fn delete_credentials_fail_closed(
         &self,
         store: &dyn StateStore,
         expected: Option<auth_refresh::CredentialFingerprint>,
-    ) -> Result<(), EngineError> {
-        // A locked store cannot decrypt credentials to expose their generation,
-        // but unlinking `credentials.enc` needs no key and no new credentials
-        // can be written while locked. Never treat locked as absent here.
+        locked_policy: LockedDeletionPolicy,
+    ) -> Result<bool, EngineError> {
         let locked = store.is_locked();
+        if locked && locked_policy == LockedDeletionPolicy::Preserve {
+            return Ok(false);
+        }
         if let Some(expected) = expected
             && !locked
         {
             match store.load_credentials() {
                 Ok(Some(current)) if auth_refresh::credential_fingerprint(&current) != expected => {
-                    return Ok(());
+                    return Ok(false);
                 }
-                Ok(None) => return Ok(()),
+                Ok(None) => return Ok(false),
                 Ok(Some(_)) | Err(_) => {}
             }
         }
-        if let Err(error) = store.delete_credentials() {
-            if let Some(expected) = expected
-                && !locked
-                && let Ok(Some(current)) = store.load_credentials()
-                && auth_refresh::credential_fingerprint(&current) != expected
-            {
-                return Ok(());
+        let deletion = match locked_policy {
+            LockedDeletionPolicy::Preserve => store.delete_credentials_if_unlocked(),
+            LockedDeletionPolicy::Delete => store.delete_credentials_while_locked().map(|()| true),
+        };
+        match deletion {
+            Ok(deleted) => Ok(deleted),
+            Err(error) => {
+                if let Some(expected) = expected
+                    && !locked
+                    && let Ok(Some(current)) = store.load_credentials()
+                    && auth_refresh::credential_fingerprint(&current) != expected
+                {
+                    return Ok(false);
+                }
+                let reason = format!("credential deletion failed during session clear: {error}");
+                tracing::debug!(%error, "failed to delete stored credentials during session clear");
+                if let Err(marker_error) = store.mark_credentials_revoked(&reason) {
+                    tracing::error!(
+                        %marker_error,
+                        "failed to persist durable credential revocation marker"
+                    );
+                    // Last-resort durable fail-closed marker; never report a
+                    // clean clear when stale credentials might still restore.
+                    let _ = self.approval_gate.fail(reason.clone(), Some(store));
+                }
+                Err(EngineError::Storage(StoreError::CredentialsRevoked(reason)))
             }
-            let reason = format!("credential deletion failed during session clear: {error}");
-            tracing::debug!(%error, "failed to delete stored credentials during session clear");
-            if let Err(marker_error) = store.mark_credentials_revoked(&reason) {
-                tracing::error!(
-                    %marker_error,
-                    "failed to persist durable credential revocation marker"
-                );
-                // Last-resort durable fail-closed marker; never report a clean
-                // clear when stale credentials might still restore.
-                let _ = self.approval_gate.fail(reason.clone(), Some(store));
-            }
-            return Err(EngineError::Storage(StoreError::CredentialsRevoked(reason)));
         }
-        Ok(())
     }
 
     /// Clear the current session for logout and capture the exact backend
@@ -1052,8 +1086,12 @@ impl EngineInner {
         self.revoke_refresh_owner();
         let had_state = had_credentials || session.is_some();
         let result = self
-            .delete_credentials_fail_closed(store, expected_fingerprint)
-            .map(|()| true);
+            .delete_credentials_fail_closed(
+                store,
+                expected_fingerprint,
+                LockedDeletionPolicy::Delete,
+            )
+            .map(|_| true);
         // Preserve logout's Idle status while still serialized with credential
         // installation and terminal fail-closed updates.
         self.set_auth_refresh_status(auth_refresh::AuthRefreshStatus::Idle);
@@ -1310,6 +1348,7 @@ impl RuntimeEngine {
             approval_gate: Arc::new(approval::ApprovalGate::new()),
             login: tokio::sync::Mutex::new(None),
             login_start_lock: tokio::sync::Mutex::new(()),
+            operation_lock: tokio::sync::RwLock::new(()),
             shutdown_token: CancellationToken::new(),
             actor_tx: Mutex::new(None),
             actor_task: Mutex::new(None),

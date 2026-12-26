@@ -1228,6 +1228,13 @@ impl VaultStore {
     where
         F: FnMut(&Path) -> Result<(), VaultError>,
     {
+        #[cfg(test)]
+        if let Err(error) = fault_injection::fail_if_armed(
+            &self.root.join(name),
+            fault_injection::Stage::BeforeWrite,
+        ) {
+            return Err(AtomicWriteError::Unchanged(error));
+        }
         let mut suffix = [0u8; 8];
         getrandom::fill(&mut suffix)
             .map_err(|_| AtomicWriteError::Unchanged(VaultError::Randomness))?;
@@ -1258,9 +1265,19 @@ impl VaultStore {
             }
             return Err(AtomicWriteError::Unchanged(error));
         }
-        let sync_result = self
-            .sync_root_with(sync_parent)
-            .or_else(|first| self.sync_root_with(sync_parent).map_err(|_| first));
+        #[cfg(test)]
+        let injected_after_rename = fault_injection::fail_if_armed(
+            &self.root.join(name),
+            fault_injection::Stage::AfterRename,
+        );
+        #[cfg(not(test))]
+        let injected_after_rename: Result<(), VaultError> = Ok(());
+        let sync_result = match injected_after_rename {
+            Err(error) => Err(error),
+            Ok(()) => self
+                .sync_root_with(sync_parent)
+                .or_else(|first| self.sync_root_with(sync_parent).map_err(|_| first)),
+        };
         if sync_result.is_ok() {
             if let Some(backup) = backup_path {
                 let _ = self.remove_private_file(&backup);
@@ -1380,7 +1397,7 @@ impl VaultStore {
         let existing_marker = self.read_marker_if_present(artifact)?;
         let current_exists = self.path_exists(&current_name)?;
         let backup_exists = self.path_exists(&backup_name)?;
-        let previous = match &existing_marker {
+        let (previous, previous_backup) = match &existing_marker {
             Some(marker) => {
                 if generation <= marker.generation {
                     return Err(VaultError::NonMonotonicGeneration);
@@ -1395,7 +1412,7 @@ impl VaultStore {
                     None
                 };
                 validate_existing(marker, &current, backup.as_deref())?;
-                Some(current)
+                (Some(current), backup)
             }
             None => {
                 if current_exists || backup_exists {
@@ -1404,7 +1421,7 @@ impl VaultStore {
                 if generation != 1 {
                     return Err(VaultError::NonMonotonicGeneration);
                 }
-                None
+                (None, None)
             }
         };
         if retain_backup {
@@ -1426,7 +1443,11 @@ impl VaultStore {
         let current_installed =
             match self.atomic_write_impl(&current_name, bytes, false, sync_parent) {
                 Ok(()) => false,
-                Err(AtomicWriteError::Unchanged(error)) => return Err(error),
+                Err(AtomicWriteError::Unchanged(error)) => {
+                    let _ =
+                        self.restore_file(&backup_name, previous_backup.as_deref(), sync_parent);
+                    return Err(error);
+                }
                 // The new current artifact is live even though its directory
                 // sync failed and rollback did not restore the old contents.
                 // Roll forward so current and marker stay coherent instead of
@@ -1468,6 +1489,8 @@ impl VaultStore {
                 // Restore the previous current artifact so the old marker is
                 // paired with old data even under persistent sync failure.
                 if self.restore_previous_current(&current_name, previous.as_deref(), sync_parent) {
+                    let _ =
+                        self.restore_file(&backup_name, previous_backup.as_deref(), sync_parent);
                     self.remove_rollback_backup(current_rollback_backup);
                     return Err(error);
                 }
@@ -1493,6 +1516,11 @@ impl VaultStore {
                             previous.as_deref(),
                             sync_parent,
                         ) {
+                            let _ = self.restore_file(
+                                &backup_name,
+                                previous_backup.as_deref(),
+                                sync_parent,
+                            );
                             self.remove_rollback_backup(current_rollback_backup);
                             Err(error)
                         } else {
@@ -1509,6 +1537,25 @@ impl VaultStore {
                     }
                 }
             }
+        }
+    }
+
+    fn restore_file<S>(&self, name: &str, previous: Option<&[u8]>, sync_parent: &mut S) -> bool
+    where
+        S: FnMut(&Path) -> Result<(), VaultError>,
+    {
+        match previous {
+            Some(bytes) => !matches!(
+                self.atomic_write_impl(name, bytes, true, sync_parent),
+                Err(AtomicWriteError::Unchanged(_))
+            ),
+            None => match self.unlink_name(name) {
+                Ok(()) => {
+                    let _ = self.sync_root_with(sync_parent);
+                    true
+                }
+                Err(_) => false,
+            },
         }
     }
 
@@ -1801,6 +1848,52 @@ impl VaultStore {
                 Self::validate_wrapped_key_artifact(marker, current, backup).map(|_| ())
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod fault_injection {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    use crate::error::VaultError;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Stage {
+        BeforeWrite,
+        AfterRename,
+    }
+
+    thread_local! {
+        static PENDING: RefCell<Vec<(PathBuf, Stage)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn arm(path: &Path, stage: Stage) {
+        PENDING.with(|pending| {
+            pending.borrow_mut().push((path.to_path_buf(), stage));
+        });
+    }
+
+    pub(super) fn fail_if_armed(path: &Path, stage: Stage) -> Result<(), VaultError> {
+        let armed = PENDING.with(|pending| {
+            let mut pending = pending.borrow_mut();
+            if let Some(index) = pending
+                .iter()
+                .position(|(armed_path, armed_stage)| armed_path == path && *armed_stage == stage)
+            {
+                pending.remove(index);
+                true
+            } else {
+                false
+            }
+        });
+        if armed {
+            Err(VaultError::Io(std::io::Error::other(
+                "injected atomic write failure",
+            )))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -2255,5 +2348,132 @@ mod tests {
             Err(VaultError::InvalidPath)
         ));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn assert_failed_commit_restores_state(target: &str, stage: fault_injection::Stage) {
+        let dir = TestDir::new(target);
+        let store = VaultStore::open(&dir.path).expect("open store");
+        let key = VaultKey::generate().expect("key");
+        let envelope1 = key
+            .seal(KeyNamespace::Totp, 1, b"synthetic generation one")
+            .expect("seal1");
+        let envelope2 = key
+            .seal(KeyNamespace::Totp, 2, b"synthetic generation two")
+            .expect("seal2");
+        let envelope3 = key
+            .seal(KeyNamespace::Totp, 3, b"synthetic generation three")
+            .expect("seal3");
+        store.store_data_atomic(&envelope1).expect("store1");
+        store.store_data_atomic(&envelope2).expect("store2");
+
+        let current = store.current_path("totp");
+        let backup = store.backup_path("totp");
+        let marker = store.marker_path("totp");
+        let current_bytes = fs::read(&current).expect("read current");
+        let backup_bytes = fs::read(&backup).expect("read backup");
+        let marker_bytes = fs::read(&marker).expect("read marker");
+        let armed_path = match target {
+            "current" => current.clone(),
+            "backup" => backup.clone(),
+            "marker" => marker.clone(),
+            other => panic!("unknown fault target {other}"),
+        };
+        fault_injection::arm(&armed_path, stage);
+        assert!(matches!(
+            store.store_data_atomic(&envelope3),
+            Err(VaultError::Io(_))
+        ));
+
+        assert_eq!(fs::read(&current).expect("read current"), current_bytes);
+        assert_eq!(fs::read(&backup).expect("read backup"), backup_bytes);
+        assert_eq!(fs::read(&marker).expect("read marker"), marker_bytes);
+        let loaded = store
+            .load_data(KeyNamespace::Totp)
+            .expect("load after failure")
+            .expect("present");
+        assert_eq!(loaded.envelope, envelope2);
+        assert_eq!(loaded.marker.generation, 2);
+
+        store
+            .rollback_data_generation(KeyNamespace::Totp, 2)
+            .expect("rollback prior generation");
+        let rolled_back = store
+            .load_data(KeyNamespace::Totp)
+            .expect("load after rollback")
+            .expect("present");
+        assert_eq!(rolled_back.envelope, envelope1);
+        assert_eq!(rolled_back.marker.generation, 1);
+    }
+
+    #[test]
+    fn failed_current_write_restores_backup_and_current() {
+        assert_failed_commit_restores_state("current", fault_injection::Stage::BeforeWrite);
+        assert_failed_commit_restores_state("current", fault_injection::Stage::AfterRename);
+    }
+
+    #[test]
+    fn failed_marker_write_restores_backup_current_and_marker() {
+        assert_failed_commit_restores_state("marker", fault_injection::Stage::BeforeWrite);
+        assert_failed_commit_restores_state("marker", fault_injection::Stage::AfterRename);
+    }
+
+    #[test]
+    fn failed_backup_write_restores_previous_state() {
+        assert_failed_commit_restores_state("backup", fault_injection::Stage::BeforeWrite);
+        assert_failed_commit_restores_state("backup", fault_injection::Stage::AfterRename);
+    }
+
+    #[test]
+    fn transient_commit_failure_restores_backups_coherently() {
+        let dir = TestDir::new("transient-commit-backup");
+        let store = VaultStore::open(&dir.path).expect("open store");
+        let key = VaultKey::generate().expect("key");
+        let envelope1 = key
+            .seal(KeyNamespace::Totp, 1, b"synthetic generation one")
+            .expect("seal1");
+        let envelope2 = key
+            .seal(KeyNamespace::Totp, 2, b"synthetic generation two")
+            .expect("seal2");
+        let envelope3 = key
+            .seal(KeyNamespace::Totp, 3, b"synthetic generation three")
+            .expect("seal3");
+        store.store_data_atomic(&envelope1).expect("store1");
+        store.store_data_atomic(&envelope2).expect("store2");
+
+        let current = store.current_path("totp");
+        let backup = store.backup_path("totp");
+        let marker = store.marker_path("totp");
+        let current_bytes = fs::read(&current).expect("read current");
+        let backup_bytes = fs::read(&backup).expect("read backup");
+        let marker_bytes = fs::read(&marker).expect("read marker");
+        let calls = Cell::new(0usize);
+        let mut transient_sync = |path: &Path| {
+            let call = calls.get() + 1;
+            calls.set(call);
+            match call {
+                3 | 4 => Err(VaultError::Io(std::io::Error::other(
+                    "injected transient marker sync failure",
+                ))),
+                5 => {
+                    fault_injection::arm(&current, fault_injection::Stage::BeforeWrite);
+                    fault_injection::arm(&marker, fault_injection::Stage::BeforeWrite);
+                    VaultStore::sync_dir(path)
+                }
+                _ => VaultStore::sync_dir(path),
+            }
+        };
+        assert!(matches!(
+            store.store_data_atomic_with(&envelope3, &mut transient_sync),
+            Err(VaultError::Io(_))
+        ));
+
+        assert_eq!(fs::read(&current).expect("read current"), current_bytes);
+        assert_eq!(fs::read(&backup).expect("read backup"), backup_bytes);
+        assert_eq!(fs::read(&marker).expect("read marker"), marker_bytes);
+        loaded_check(&store, &envelope2, 2);
+        store
+            .rollback_data_generation(KeyNamespace::Totp, 2)
+            .expect("retained backup must hold the prior generation");
+        loaded_check(&store, &envelope1, 1);
     }
 }
