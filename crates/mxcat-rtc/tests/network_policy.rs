@@ -2109,6 +2109,38 @@ fn adapter_config_local_validation_and_unsupported_policy() {
 }
 
 #[test]
+fn adapter_config_ice_timeout_overflow_is_invalid_config() {
+    let generation = Generation::new(1);
+    let policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, IpFamily::Any).unwrap();
+    let base = AdapterConfig::new(generation, policy);
+    let large = Duration::from_secs(u64::MAX / 2 + 1);
+    for (disconnected, failed, keepalive) in [
+        (Some(Duration::MAX), None, None),
+        (None, Some(Duration::MAX), None),
+        (None, None, Some(Duration::MAX)),
+        (Some(large), Some(large), None),
+    ] {
+        let error = base
+            .clone()
+            .with_ice_timeouts(disconnected, failed, keepalive)
+            .validate()
+            .expect_err("overflowing ICE timeout must be rejected");
+        assert!(
+            matches!(error, RtcError::InvalidConfig(_)),
+            "{disconnected:?}/{failed:?}/{keepalive:?}: {error}"
+        );
+    }
+    base.with_ice_timeouts(
+        Some(Duration::from_secs(2)),
+        Some(Duration::from_secs(4)),
+        Some(Duration::from_secs(1)),
+    )
+    .validate()
+    .expect("bounded ICE timeouts remain valid");
+}
+
+#[test]
 fn adapter_config_bind_errors_are_classified_as_invalid_config() {
     let generation = Generation::new(1);
     let policy =

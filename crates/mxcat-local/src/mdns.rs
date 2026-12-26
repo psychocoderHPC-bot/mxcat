@@ -1180,13 +1180,17 @@ impl MdnsBrowser {
         )
     }
 
-    fn shutdown_prompt(&mut self) {
+    fn stop_browse(&self) {
         self.daemon.stop_browse(SERVICE_TYPE);
+    }
+
+    fn shutdown_prompt(&mut self) {
+        self.stop_browse();
         self.daemon.shutdown();
     }
 
     async fn shutdown_internal(mut self, cancel: &CancellationToken) -> bool {
-        self.daemon.stop_browse(SERVICE_TYPE);
+        self.stop_browse();
         self.daemon.shutdown_async_cancellable(cancel).await
     }
 }
@@ -1296,11 +1300,12 @@ pub async fn discover_mdns_scoped_cancellable(
             }
         }
     }
-    // Stop accepting new announcements, then drain admitted candidates while
-    // bounded permits are available. Each probe owns its independent TLS
-    // handshake timeout, so queued probes are not clipped by one shared drain
-    // timeout. Cancellation aborts probing promptly and stops the browser
-    // without waiting for daemon acknowledgement.
+    // Stop accepting new announcements and detach the browse receiver before
+    // draining admitted candidates, so browse events cannot keep queueing
+    // outside the bounded collector while probes run. Each probe owns its
+    // independent TLS handshake timeout, so queued probes are not clipped by
+    // one shared drain timeout. Cancellation aborts probing promptly and stops
+    // the browser without waiting for daemon acknowledgement.
     let drain_cancelled = {
         let drain = async {
             loop {
@@ -1319,12 +1324,7 @@ pub async fn discover_mdns_scoped_cancellable(
                 }
             }
         };
-        tokio::pin!(drain);
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => true,
-            () = &mut drain => false,
-        }
+        run_deadline_drain(|| browser.stop_browse(), cancel, drain).await
     };
     if drain_cancelled {
         probes.abort_all();
@@ -1338,6 +1338,20 @@ pub async fn discover_mdns_scoped_cancellable(
         return Err(MdnsError::Cancelled);
     }
     select_single_trusted(matches)
+}
+
+async fn run_deadline_drain(
+    stop_browse: impl FnOnce(),
+    cancel: &CancellationToken,
+    drain: impl std::future::Future<Output = ()>,
+) -> bool {
+    stop_browse();
+    tokio::pin!(drain);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => true,
+        () = &mut drain => false,
+    }
 }
 
 fn spawn_pending_probes(
@@ -1578,6 +1592,42 @@ mod tests {
             std::future::pending();
         let response = await_daemon_response(pending, &cancel).await;
         assert!(matches!(response, DaemonResponse::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn deadline_drain_stops_browse_before_polling_drain() {
+        let cancel = CancellationToken::new();
+        let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let drain_events = events.clone();
+        let cancelled = run_deadline_drain(
+            || events.lock().unwrap().push("stop-browse"),
+            &cancel,
+            async move {
+                drain_events.lock().unwrap().push("drain-start");
+                drain_events.lock().unwrap().push("drain-done");
+            },
+        )
+        .await;
+        assert!(!cancelled);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["stop-browse", "drain-start", "drain-done"]
+        );
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let drain_events = events.clone();
+        let cancelled = run_deadline_drain(
+            || events.lock().unwrap().push("stop-browse"),
+            &cancel,
+            async move {
+                drain_events.lock().unwrap().push("drain-start");
+            },
+        )
+        .await;
+        assert!(cancelled);
+        assert_eq!(*events.lock().unwrap(), vec!["stop-browse"]);
     }
 
     #[tokio::test]

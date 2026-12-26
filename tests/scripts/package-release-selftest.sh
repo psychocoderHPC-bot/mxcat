@@ -261,6 +261,62 @@ if [[ -n "$(find "$dry_dir" -mindepth 1 -print -quit)" ]]; then
   exit 1
 fi
 
+# Exact release tags use the documented v<version> convention. Default
+# source_ref must resolve that tag without --source-ref, and non-v tags must
+# be rejected consistently by exact_tag validation.
+make_tag_repo() {
+  local repo="$1" tag="$2" version="$3"
+  mkdir -p "$repo/scripts"
+  cp "$release_script" "$repo/scripts/package-release.sh"
+  cat >"$repo/Cargo.toml" <<TOML
+[workspace]
+members = []
+
+[workspace.package]
+version = "$version"
+TOML
+  git -C "$repo" init -q
+  git -C "$repo" add Cargo.toml scripts/package-release.sh
+  git -C "$repo" -c user.name=selftest -c user.email=selftest@example.invalid \
+    -c commit.gpgsign=false commit -q -m "release $version"
+  git -C "$repo" tag "$tag"
+}
+
+tag_v_repo="$work/tag-repo-v"
+tag_v_out="$work/out-tag-v"
+make_tag_repo "$tag_v_repo" v0.2.0 0.2.0
+PATH="$stub_bin:$PATH" \
+  bash "$tag_v_repo/scripts/package-release.sh" --version 0.2.0 --dry-run \
+  --output-dir "$tag_v_out" \
+  >"$work/tag-v.stdout" 2>"$work/tag-v.stderr"
+grep -Fq -- 'source ref: v0.2.0 (commit ' "$work/tag-v.stdout"
+grep -Fq -- 'tag: v0.2.0)' "$work/tag-v.stdout"
+if [[ -e "$tag_v_out" ]]; then
+  printf 'package-release selftest: exact tag dry-run created output directory\n' >&2
+  exit 1
+fi
+
+tag_plain_repo="$work/tag-repo-plain"
+tag_plain_out="$work/out-tag-plain"
+make_tag_repo "$tag_plain_repo" 0.2.0 0.2.0
+if PATH="$stub_bin:$PATH" \
+  bash "$tag_plain_repo/scripts/package-release.sh" --version 0.2.0 \
+  --source-ref 0.2.0 --dry-run --output-dir "$tag_plain_out" \
+  >"$work/tag-plain.stdout" 2>"$work/tag-plain.stderr"; then
+  printf 'package-release selftest: non-v exact tag 0.2.0 was accepted\n' >&2
+  exit 1
+fi
+if ! grep -Fq -- "exact tag '0.2.0' does not match requested version '0.2.0'" \
+    "$work/tag-plain.stderr"; then
+  printf 'package-release selftest: non-v exact tag lacked expected diagnostic\n' >&2
+  cat "$work/tag-plain.stderr" >&2
+  exit 1
+fi
+if [[ -e "$tag_plain_out" ]]; then
+  printf 'package-release selftest: non-v exact tag created output directory\n' >&2
+  exit 1
+fi
+
 python3 - "$release_script" "$work" <<'PY'
 import re
 import sys

@@ -2099,9 +2099,11 @@ impl MatrixBackend for LoopbackBackend {
         message: EnrollmentMessage,
     ) -> BackendFuture<'a, ()> {
         Box::pin(async move {
-            message
-                .validate()
-                .map_err(|err| EngineError::Protocol(err.to_string()))?;
+            mxcat_runtime::engine::backend::validate_enrollment_send(
+                &self.identity.device_id,
+                recipient,
+                &message,
+            )?;
             self.hub
                 .deliver_enrollment(&self.identity.device_id, recipient, message)
         })

@@ -326,8 +326,8 @@ exact_tag="$(git -C "$repo_root" describe --tags --exact-match "$commit" 2>/dev/
 if [[ -z "$exact_tag" && "$allow_untagged" != 1 ]]; then
     die "source commit $commit is not an exact Git tag; create tag v$version or pass --allow-untagged for pre-release packaging"
 fi
-if [[ -n "$exact_tag" && "$exact_tag" != "v$version" && "$exact_tag" != "$version" ]]; then
-    die "exact tag '$exact_tag' does not match requested version '$version'"
+if [[ -n "$exact_tag" && "$exact_tag" != "v$version" ]]; then
+    die "exact tag '$exact_tag' does not match requested version '$version' (expected v$version)"
 fi
 
 commit_version="$(git -C "$repo_root" show "$commit:Cargo.toml" | workspace_version)"

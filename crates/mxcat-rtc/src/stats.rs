@@ -479,6 +479,50 @@ fn merge_evidence<T: PartialEq>(
     }
 }
 
+/// Derive a TURN relay transport from a candidate or ICE server URL.
+///
+/// The pinned candidate conversion leaves `relay_protocol` unspecified for
+/// real relay candidates, while TURN URLs carry `?transport=udp|tcp|tls`.
+#[cfg(any(feature = "webrtc-backend", test))]
+fn relay_protocol_from_url(url: &str) -> Option<RelayProtocol> {
+    let (_, query) = url.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if !key.eq_ignore_ascii_case("transport") {
+            continue;
+        }
+        return Some(if value.eq_ignore_ascii_case("udp") {
+            RelayProtocol::Udp
+        } else if value.eq_ignore_ascii_case("tcp") {
+            RelayProtocol::Tcp
+        } else if value.eq_ignore_ascii_case("tls") {
+            RelayProtocol::Tls
+        } else {
+            RelayProtocol::Unknown
+        });
+    }
+    None
+}
+
+/// Map the stack's relay protocol debug name, falling back to the URL query
+/// transport when the stack left the field unspecified.
+#[cfg(any(feature = "webrtc-backend", test))]
+pub(crate) fn relay_protocol_from_debug(
+    protocol: &str,
+    url: Option<&str>,
+) -> Option<RelayProtocol> {
+    match protocol {
+        "Udp" => Some(RelayProtocol::Udp),
+        "Tcp" => Some(RelayProtocol::Tcp),
+        "Tls" => Some(RelayProtocol::Tls),
+        "Unspecified" => url.and_then(relay_protocol_from_url),
+        _ => Some(RelayProtocol::Unknown),
+    }
+}
+
 /// Extract the remote DTLS certificate fingerprint from a WebRTC statistics report.
 #[cfg(feature = "webrtc-backend")]
 pub fn remote_certificate_fingerprint(
@@ -557,7 +601,10 @@ pub fn path_snapshot_from_report(report: &webrtc::peer_connection::RTCStatsRepor
                     id,
                     candidate_type: map_candidate_type(candidate.candidate_type),
                     protocol: candidate.protocol.clone(),
-                    relay_protocol: map_relay_protocol(&format!("{:?}", candidate.relay_protocol)),
+                    relay_protocol: relay_protocol_from_debug(
+                        &format!("{:?}", candidate.relay_protocol),
+                        Some(&candidate.url),
+                    ),
                     address: candidate.address.clone(),
                     port: Some(candidate.port),
                     url: (!candidate.url.is_empty()).then(|| candidate.url.clone()),
@@ -575,7 +622,10 @@ pub fn path_snapshot_from_report(report: &webrtc::peer_connection::RTCStatsRepor
                     id,
                     candidate_type: map_candidate_type(candidate.candidate_type),
                     protocol: candidate.protocol.clone(),
-                    relay_protocol: map_relay_protocol(&format!("{:?}", candidate.relay_protocol)),
+                    relay_protocol: relay_protocol_from_debug(
+                        &format!("{:?}", candidate.relay_protocol),
+                        Some(&candidate.url),
+                    ),
                     address: candidate.address.clone(),
                     port: Some(candidate.port),
                     url: (!candidate.url.is_empty()).then(|| candidate.url.clone()),
@@ -593,16 +643,6 @@ pub fn path_snapshot_from_report(report: &webrtc::peer_connection::RTCStatsRepor
             RTCIceCandidateType::Prflx => CandidateKind::PeerReflexive,
             RTCIceCandidateType::Relay => CandidateKind::Relay,
             _ => CandidateKind::Unknown,
-        }
-    }
-
-    fn map_relay_protocol(protocol: &str) -> Option<RelayProtocol> {
-        match protocol {
-            "Udp" => Some(RelayProtocol::Udp),
-            "Tcp" => Some(RelayProtocol::Tcp),
-            "Tls" => Some(RelayProtocol::Tls),
-            "Unspecified" => None,
-            _ => Some(RelayProtocol::Unknown),
         }
     }
 
@@ -633,5 +673,54 @@ fn positive_duration(seconds: f64) -> Option<Duration> {
         Duration::try_from_secs_f64(seconds).ok()
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_protocol_is_derived_from_turn_url_transport_when_unspecified() {
+        assert_eq!(
+            relay_protocol_from_debug("Unspecified", Some("turn:127.0.0.1:3478?transport=udp")),
+            Some(RelayProtocol::Udp)
+        );
+        assert_eq!(
+            relay_protocol_from_debug(
+                "Unspecified",
+                Some("turns:turn.example.org:5349?transport=tcp")
+            ),
+            Some(RelayProtocol::Tcp)
+        );
+        assert_eq!(
+            relay_protocol_from_debug(
+                "Unspecified",
+                Some("turn:turn.example.org:3478?foo=1&TRANSPORT=UDP")
+            ),
+            Some(RelayProtocol::Udp)
+        );
+        assert_eq!(
+            relay_protocol_from_debug("Unspecified", Some("turn:host:3478?transport=tls")),
+            Some(RelayProtocol::Tls)
+        );
+        assert_eq!(relay_protocol_from_debug("Unspecified", None), None);
+        assert_eq!(
+            relay_protocol_from_debug("Unspecified", Some("turn:host:3478")),
+            None
+        );
+        assert_eq!(relay_protocol_from_debug("Unspecified", Some("")), None);
+        assert_eq!(
+            relay_protocol_from_debug("Udp", Some("turn:host:3478?transport=tcp")),
+            Some(RelayProtocol::Udp)
+        );
+        assert_eq!(
+            relay_protocol_from_debug("Tcp", None),
+            Some(RelayProtocol::Tcp)
+        );
+        assert_eq!(
+            relay_protocol_from_debug("Bogus", None),
+            Some(RelayProtocol::Unknown)
+        );
     }
 }

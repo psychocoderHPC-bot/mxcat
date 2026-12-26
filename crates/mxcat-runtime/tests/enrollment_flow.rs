@@ -991,6 +991,17 @@ async fn remote_denial_clears_requester_prompt_and_audits_denied() {
     assert_eq!(denied.actor_device, "ADMIN");
     assert_eq!(denied.approver_device.as_deref(), Some("ADMIN"));
     assert_eq!(denied.listener_device.as_deref(), Some("WORK"));
+    assert!(
+        trio.hub
+            .sent_enrollments()
+            .into_iter()
+            .any(|(sender, recipient, message)| sender == "WORK"
+                && recipient == "NEW"
+                && message.kind == EnrollmentKind::EnrollmentDenial
+                && message.approver.as_ref().map(ProtoDeviceId::as_str) == Some("ADMIN")
+                && message.requester_device.as_ref().map(ProtoDeviceId::as_str) == Some("NEW")),
+        "listener must relay the remote approver's denial to the requester"
+    );
     let approvals = trio.work.store.load_approvals().unwrap();
     assert!(
         !approvals

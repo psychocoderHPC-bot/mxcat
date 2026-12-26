@@ -1816,8 +1816,13 @@ impl DeviceDirectory {
     }
 
     /// Restores a previously captured verification state after a failed
-    /// explicit verification mark. Approval, pinned key and session revocation
-    /// are left untouched so rollback only undoes the verification change.
+    /// explicit verification mark.
+    ///
+    /// Restoring to a non-verified state clears approval, pinned key and local
+    /// verification provenance so the directory remains internally consistent
+    /// and can be persisted. Restoring to verified never grants local
+    /// verification provenance; an existing provenance entry is left as-is.
+    /// Session revocation is left untouched.
     pub fn restore_verification(
         &mut self,
         device_id: &DeviceId,
@@ -1839,9 +1844,17 @@ impl DeviceDirectory {
             update.epoch = self.epoch;
             return Ok(update);
         }
+        if verification != VerificationState::Verified {
+            if record.approval.is_approved() || record.pinned_key.is_some() {
+                update.approval_removed = true;
+            }
+            record.approval = ApprovalState::None;
+            record.pinned_key = None;
+            self.locally_verified.remove(device_id);
+        }
         record.verification = verification;
         update.verification_reset = verification == VerificationState::Reset;
-        update.epoch = self.epoch;
+        update.epoch = self.bump_epoch();
         Ok(update)
     }
 
@@ -3838,6 +3851,152 @@ mod tests {
         let record = restored.get(&device).unwrap();
         assert_eq!(record.verification, VerificationState::Verified);
         assert!(record.is_verified_with_key(&key));
+    }
+
+    #[test]
+    fn restore_verification_reconciles_provenance_and_roundtrips() {
+        let mut directory = DeviceDirectory::new();
+        let device = DeviceId::parse("PEER").unwrap();
+        let key = DeviceKey::parse("curve-key-peer").unwrap();
+        directory.update_device(device.clone(), None, Some(key.clone()), false, false);
+        directory.mark_verified(&device, &key, true).unwrap();
+        directory.trust_device(&device, &key, 10).unwrap();
+
+        let epoch_before = directory.epoch();
+        let update = directory
+            .restore_verification(&device, VerificationState::Unverified)
+            .unwrap();
+        assert!(update.approval_removed);
+        assert_eq!(update.epoch, directory.epoch());
+        assert_ne!(update.epoch, epoch_before);
+        let record = directory.get(&device).unwrap();
+        assert_eq!(record.verification, VerificationState::Unverified);
+        assert_eq!(record.approval, ApprovalState::None);
+        assert!(record.pinned_key.is_none());
+        assert!(!directory.locally_verified.contains(&device));
+
+        let restored = DeviceDirectory::from_json(&directory.to_json().unwrap()).unwrap();
+        let record = restored.get(&device).unwrap();
+        assert_eq!(record.verification, VerificationState::Unverified);
+        assert_eq!(record.approval, ApprovalState::None);
+        assert!(record.pinned_key.is_none());
+        assert!(!restored.locally_verified.contains(&device));
+        assert!(!restored.is_approved_with_key(&device, &key));
+
+        // Restoring verified later must not recreate local provenance, so a
+        // delayed directory fetch that reports verification loss resets trust.
+        let update = directory
+            .restore_verification(&device, VerificationState::Verified)
+            .unwrap();
+        assert!(!update.approval_removed);
+        assert_eq!(update.epoch, directory.epoch());
+        assert!(!directory.locally_verified.contains(&device));
+        let update = directory.update_device_preserving_local_trust(
+            device.clone(),
+            None,
+            Some(key.clone()),
+            false,
+            false,
+        );
+        assert!(update.verification_reset);
+        let record = directory.get(&device).unwrap();
+        assert_eq!(record.verification, VerificationState::Reset);
+        assert!(!record.is_verified_with_key(&key));
+        DeviceDirectory::from_json(&directory.to_json().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn restore_verification_reset_clears_approval_and_pin_after_directory_fetch() {
+        let mut directory = DeviceDirectory::new();
+        let device = DeviceId::parse("PEER").unwrap();
+        let key = DeviceKey::parse("curve-key-peer").unwrap();
+        directory.update_device(device.clone(), None, Some(key.clone()), true, true);
+        assert!(!directory.locally_verified.contains(&device));
+        directory.trust_device(&device, &key, 10).unwrap();
+        assert!(!directory.locally_verified.contains(&device));
+
+        let epoch_before = directory.epoch();
+        let update = directory
+            .restore_verification(&device, VerificationState::Reset)
+            .unwrap();
+        assert!(update.verification_reset);
+        assert!(update.approval_removed);
+        assert_eq!(update.epoch, directory.epoch());
+        assert_ne!(update.epoch, epoch_before);
+        let record = directory.get(&device).unwrap();
+        assert_eq!(record.verification, VerificationState::Reset);
+        assert_eq!(record.approval, ApprovalState::None);
+        assert!(record.pinned_key.is_none());
+        assert!(!directory.locally_verified.contains(&device));
+
+        let restored = DeviceDirectory::from_json(&directory.to_json().unwrap()).unwrap();
+        let record = restored.get(&device).unwrap();
+        assert_eq!(record.verification, VerificationState::Reset);
+        assert_eq!(record.approval, ApprovalState::None);
+        assert!(record.pinned_key.is_none());
+        assert!(!restored.is_approved_with_key(&device, &key));
+
+        // Restoring verified after reset clears no approval because none
+        // remains, and grants no local verification provenance.
+        let update = directory
+            .restore_verification(&device, VerificationState::Verified)
+            .unwrap();
+        assert!(!update.approval_removed);
+        assert_eq!(update.epoch, directory.epoch());
+        let record = directory.get(&device).unwrap();
+        assert_eq!(record.verification, VerificationState::Verified);
+        assert_eq!(record.approval, ApprovalState::None);
+        assert!(record.pinned_key.is_none());
+        assert!(!directory.locally_verified.contains(&device));
+        let update = directory.update_device_preserving_local_trust(
+            device.clone(),
+            Some("Phone".into()),
+            Some(key.clone()),
+            false,
+            false,
+        );
+        assert!(update.verification_reset);
+        assert_eq!(
+            directory.get(&device).unwrap().verification,
+            VerificationState::Reset
+        );
+        DeviceDirectory::from_json(&directory.to_json().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn restore_verification_after_revocation_is_noop_and_roundtrips() {
+        let mut directory = DeviceDirectory::new();
+        let device = DeviceId::parse("PEER").unwrap();
+        let key = DeviceKey::parse("curve-key-peer").unwrap();
+        directory.update_device(device.clone(), None, Some(key.clone()), false, false);
+        directory.mark_verified(&device, &key, true).unwrap();
+        directory.trust_device(&device, &key, 10).unwrap();
+        let revoked = directory.revoke_matrix_session(&device).unwrap();
+        assert!(revoked.session_revoked);
+
+        let epoch_before = directory.epoch();
+        for verification in [VerificationState::Unverified, VerificationState::Verified] {
+            let update = directory
+                .restore_verification(&device, verification)
+                .unwrap();
+            assert!(!update.verification_reset);
+            assert!(!update.approval_removed);
+            assert_eq!(update.epoch, epoch_before);
+            let record = directory.get(&device).unwrap();
+            assert!(record.session_revoked);
+            assert_eq!(record.verification, VerificationState::Reset);
+            assert_eq!(record.approval, ApprovalState::None);
+            assert!(record.pinned_key.is_none());
+            assert!(!directory.locally_verified.contains(&device));
+        }
+
+        let restored = DeviceDirectory::from_json(&directory.to_json().unwrap()).unwrap();
+        let record = restored.get(&device).unwrap();
+        assert!(record.session_revoked);
+        assert_eq!(record.verification, VerificationState::Reset);
+        assert_eq!(record.approval, ApprovalState::None);
+        assert!(record.pinned_key.is_none());
+        assert!(!restored.locally_verified.contains(&device));
     }
 
     #[test]

@@ -67,6 +67,19 @@ impl SignalChannel {
         self.test_send_gate = Some(gate);
     }
 
+    /// Deterministically stall the final flush of the next complete frame.
+    #[cfg(test)]
+    pub(crate) fn stall_next_flush(&mut self, gate: std::sync::Arc<tokio::sync::Notify>) {
+        self.write_state.stall_next_flush(gate);
+    }
+
+    /// Deterministically stall after the first byte of the next frame is
+    /// accepted by the stream.
+    #[cfg(test)]
+    pub(crate) fn stall_next_partial_write(&mut self, gate: std::sync::Arc<tokio::sync::Notify>) {
+        self.write_state.stall_next_partial_write(gate);
+    }
+
     /// Verified peer certificate principal.
     pub fn peer(&self) -> &VerifiedPeer {
         &self.peer
@@ -77,12 +90,7 @@ impl SignalChannel {
         &self.channel_binding
     }
 
-    /// Send one validated envelope as a bounded JSON frame.
-    ///
-    /// Partial frame bytes are retained across cancelled sends, so dropping
-    /// this future on a `select!` branch does not desynchronize the stream:
-    /// the next send finishes the interrupted frame before writing the next.
-    pub async fn send(&mut self, envelope: &Envelope) -> LocalResult<()> {
+    async fn encode_for_send(&mut self, envelope: &Envelope) -> LocalResult<Vec<u8>> {
         #[cfg(test)]
         if self.fail_next_send {
             self.fail_next_send = false;
@@ -93,10 +101,41 @@ impl SignalChannel {
             gate.notify_one();
             std::future::pending::<()>().await;
         }
-        let payload = encode_envelope(envelope)?;
+        encode_envelope(envelope)
+    }
+
+    /// Send one validated envelope as a bounded JSON frame.
+    ///
+    /// Partial frame bytes are retained across cancelled sends, so dropping
+    /// this future on a `select!` branch does not desynchronize the stream:
+    /// the next send finishes the interrupted frame before writing the next.
+    pub async fn send(&mut self, envelope: &Envelope) -> LocalResult<()> {
+        let payload = self.encode_for_send(envelope).await?;
         self.write_state
             .write_payload(&mut self.stream, &payload)
             .await?;
+        Ok(())
+    }
+
+    /// Send one envelope and run `on_commit` once any frame bytes are accepted.
+    pub(crate) async fn send_committed<F>(
+        &mut self,
+        envelope: &Envelope,
+        on_commit: F,
+    ) -> LocalResult<()>
+    where
+        F: FnOnce(),
+    {
+        let payload = self.encode_for_send(envelope).await?;
+        self.write_state
+            .write_payload_committed(&mut self.stream, &payload, on_commit)
+            .await?;
+        Ok(())
+    }
+
+    /// Finish any pending final flush without rewriting a complete frame.
+    pub(crate) async fn flush_pending(&mut self) -> LocalResult<()> {
+        self.write_state.flush_pending(&mut self.stream).await?;
         Ok(())
     }
 

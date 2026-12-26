@@ -108,6 +108,13 @@ where
 pub(crate) struct FrameWriter {
     buf: Vec<u8>,
     offset: usize,
+    /// A complete frame was accepted by the underlying writer and still needs
+    /// a final flush.
+    needs_flush: bool,
+    #[cfg(test)]
+    test_stall_flush: Option<std::sync::Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
+    test_stall_partial_write: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 impl FrameWriter {
@@ -115,6 +122,11 @@ impl FrameWriter {
         Self {
             buf: Vec::new(),
             offset: 0,
+            needs_flush: false,
+            #[cfg(test)]
+            test_stall_flush: None,
+            #[cfg(test)]
+            test_stall_partial_write: None,
         }
     }
 
@@ -126,10 +138,44 @@ impl FrameWriter {
     where
         W: AsyncWrite + Unpin,
     {
+        self.write_payload_committed(writer, payload, || {}).await
+    }
+
+    /// Write one frame and invoke `on_commit` once the writer accepts any
+    /// frame bytes, before writing the rest of the frame or awaiting the final
+    /// flush.
+    ///
+    /// Cancellation after the first accepted byte cannot undo the queued
+    /// frame: a later call resumes it before writing another frame. State
+    /// derived from the queued frame must therefore be updated in `on_commit`
+    /// rather than after this future resolves. A complete frame is dropped
+    /// from the pending buffer before the final flush; a later call only has to
+    /// flush the stream and never re-emits the same frame.
+    pub(crate) async fn write_payload_committed<W, F>(
+        &mut self,
+        writer: &mut W,
+        payload: &[u8],
+        on_commit: F,
+    ) -> Result<(), FrameError>
+    where
+        W: AsyncWrite + Unpin,
+        F: FnOnce(),
+    {
         let frame = encode_frame(payload)?;
         self.flush_pending(writer).await?;
+        #[cfg(test)]
+        let partial_gate = self.test_stall_partial_write.take();
+        #[cfg(test)]
+        let first_len = if partial_gate.is_some() {
+            1
+        } else {
+            frame.len()
+        };
+        #[cfg(not(test))]
+        let first_len = frame.len();
+        let mut on_commit = Some(on_commit);
         let written = writer
-            .write(&frame)
+            .write(&frame[..first_len])
             .await
             .map_err(|err| FrameError::Io(err.kind()))?;
         if written == 0 {
@@ -137,10 +183,39 @@ impl FrameWriter {
         }
         self.buf = frame;
         self.offset = written;
+        // Any accepted byte queues the frame; the next call resumes it, so
+        // state transitions must commit before this future can be cancelled.
+        if let Some(commit) = on_commit.take() {
+            commit();
+        }
+        #[cfg(test)]
+        if let Some(gate) = partial_gate {
+            gate.notify_one();
+            std::future::pending::<()>().await;
+        }
+        while self.offset < self.buf.len() {
+            let written = writer
+                .write(&self.buf[self.offset..])
+                .await
+                .map_err(|err| FrameError::Io(err.kind()))?;
+            if written == 0 {
+                return Err(FrameError::Io(std::io::ErrorKind::WriteZero));
+            }
+            self.offset += written;
+        }
+        if !self.buf.is_empty() {
+            self.buf.clear();
+            self.offset = 0;
+            self.needs_flush = true;
+        }
         self.flush_pending(writer).await
     }
 
-    async fn flush_pending<W>(&mut self, writer: &mut W) -> Result<(), FrameError>
+    /// Resume an interrupted frame write or finish a pending final flush.
+    ///
+    /// Cancellation during the final flush keeps `needs_flush` set; the next
+    /// call finishes the flush without rewriting the already accepted frame.
+    pub(crate) async fn flush_pending<W>(&mut self, writer: &mut W) -> Result<(), FrameError>
     where
         W: AsyncWrite + Unpin,
     {
@@ -155,14 +230,36 @@ impl FrameWriter {
             self.offset += written;
         }
         if !self.buf.is_empty() {
+            // Finishing a partially written frame from an earlier cancelled
+            // call only schedules the final flush; its state was committed
+            // when the first byte was accepted.
+            self.buf.clear();
+            self.offset = 0;
+            self.needs_flush = true;
+        }
+        if self.needs_flush {
+            #[cfg(test)]
+            if let Some(gate) = self.test_stall_flush.take() {
+                gate.notify_one();
+                std::future::pending::<()>().await;
+            }
             writer
                 .flush()
                 .await
                 .map_err(|err| FrameError::Io(err.kind()))?;
-            self.buf.clear();
-            self.offset = 0;
+            self.needs_flush = false;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_next_flush(&mut self, gate: std::sync::Arc<tokio::sync::Notify>) {
+        self.test_stall_flush = Some(gate);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_next_partial_write(&mut self, gate: std::sync::Arc<tokio::sync::Notify>) {
+        self.test_stall_partial_write = Some(gate);
     }
 }
 
@@ -328,5 +425,73 @@ mod tests {
             state.write_payload(&mut writer, b"next").await.unwrap();
             assert_eq!(writer.bytes, encode_frame(b"next").unwrap());
         }
+    }
+
+    struct FlushPendingWriter {
+        bytes: Vec<u8>,
+        flush_ready: bool,
+        waker: Option<std::task::Waker>,
+    }
+
+    impl AsyncWrite for FlushPendingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.bytes.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.flush_ready {
+                Poll::Ready(Ok(()))
+            } else {
+                self.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn frame_writer_commits_before_final_flush_cancellation() {
+        let first = b"first-envelope";
+        let second = b"second-envelope";
+        let mut writer = FlushPendingWriter {
+            bytes: Vec::new(),
+            flush_ready: false,
+            waker: None,
+        };
+        let mut state = FrameWriter::new();
+        let committed = std::cell::Cell::new(false);
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(10),
+            state.write_payload_committed(&mut writer, first, || committed.set(true)),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "pending final flush must stall the write"
+        );
+        assert!(committed.get(), "frame must commit before final flush");
+        assert_eq!(writer.bytes, encode_frame(first).unwrap());
+        assert!(state.buf.is_empty(), "complete frame must not be retained");
+        assert_eq!(state.offset, 0);
+        assert!(state.needs_flush);
+
+        writer.flush_ready = true;
+        if let Some(waker) = writer.waker.take() {
+            waker.wake();
+        }
+        state.write_payload(&mut writer, second).await.unwrap();
+        assert_eq!(
+            writer.bytes,
+            [encode_frame(first).unwrap(), encode_frame(second).unwrap()].concat()
+        );
+        assert!(!state.needs_flush);
     }
 }
