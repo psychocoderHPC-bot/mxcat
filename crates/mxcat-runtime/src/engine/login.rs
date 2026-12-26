@@ -281,7 +281,9 @@ impl PendingLogin {
                     );
                 }
                 if now_ms < *next_poll_at_ms {
-                    return mxcat_matrix::identity::DeviceCodeAction::WaitUntil(*next_poll_at_ms);
+                    return mxcat_matrix::identity::DeviceCodeAction::WaitUntil(
+                        (*next_poll_at_ms).min(*expires_at_ms),
+                    );
                 }
                 mxcat_matrix::identity::DeviceCodeAction::PollNow
             }
@@ -501,5 +503,26 @@ mod tests {
             mxcat_matrix::identity::DeviceCodeAction::Terminal(DeviceCodeStatus::Expired)
         );
         assert_eq!(expiring.status_label(), "expired");
+
+        let mut clamped = PendingLogin::new_browser_pkce(
+            "login-3".into(),
+            "@alice:example.org".into(),
+            None,
+            None,
+            "browser_pkce_pending".into(),
+            "https://auth.example.org/auth".into(),
+            Some(5_000),
+            Some(1_000),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            clamped.next_action(0),
+            mxcat_matrix::identity::DeviceCodeAction::WaitUntil(1_000)
+        );
+        assert_eq!(
+            clamped.next_action(1_000),
+            mxcat_matrix::identity::DeviceCodeAction::Terminal(DeviceCodeStatus::Expired)
+        );
     }
 }

@@ -399,6 +399,15 @@ impl EnrollmentManager {
         directory: &mut DeviceDirectory,
         device_id: &DeviceId,
     ) -> ApproverRemoval {
+        self.remove_approver_with_revocations(directory, device_id)
+            .0
+    }
+
+    pub(crate) fn remove_approver_with_revocations(
+        &mut self,
+        directory: &mut DeviceDirectory,
+        device_id: &DeviceId,
+    ) -> (ApproverRemoval, Vec<DeviceId>) {
         self.approvers.remove(device_id);
         let cancelled: Vec<RequestId> = self
             .pending
@@ -410,11 +419,15 @@ impl EnrollmentManager {
             self.pending.remove(request_id);
             self.close_request(request_id, ClosedState::Cancelled);
         }
-        let revoked_grants = directory.revoke_derived_grants(device_id);
-        ApproverRemoval {
-            cancelled_requests: cancelled,
-            revoked_grants,
-        }
+        let revoked_devices = directory.revoke_derived_grants_with_ids(device_id);
+        let revoked_grants = revoked_devices.len();
+        (
+            ApproverRemoval {
+                cancelled_requests: cancelled,
+                revoked_grants,
+            },
+            revoked_devices,
+        )
     }
 
     fn prune_rate_window(&mut self, device_id: &DeviceId, now_ms: u64) {
@@ -892,22 +905,60 @@ impl MatrixAdapter {
         verified_by_matrix: bool,
         cross_signed_by_owner: bool,
     ) -> DeviceUpdate {
-        let mut update = self.directory.update_device(
+        self.update_device_with_derived_updates(
             device_id,
             label,
             key,
             verified_by_matrix,
             cross_signed_by_owner,
-        );
-        if update.cancels_attempts()
-            && let Some(device_id) = update.device_id.clone()
-        {
-            self.enrollment
-                .remove_approver(&mut self.directory, &device_id);
+        )
+        .into_iter()
+        .next()
+        .expect("primary device update is always present")
+    }
+
+    fn update_device_with_derived_updates(
+        &mut self,
+        device_id: DeviceId,
+        label: Option<String>,
+        key: Option<DeviceKey>,
+        verified_by_matrix: bool,
+        cross_signed_by_owner: bool,
+    ) -> Vec<DeviceUpdate> {
+        let mut updates = vec![self.directory.update_device(
+            device_id.clone(),
+            label,
+            key,
+            verified_by_matrix,
+            cross_signed_by_owner,
+        )];
+        if updates[0].cancels_attempts() {
+            let (_, revoked_devices) = self
+                .enrollment
+                .remove_approver_with_revocations(&mut self.directory, &device_id);
+            for revoked_device in revoked_devices {
+                if let Some(existing) = updates
+                    .iter_mut()
+                    .find(|update| update.device_id.as_ref() == Some(&revoked_device))
+                {
+                    existing.approval_removed = true;
+                } else {
+                    updates.push(DeviceUpdate {
+                        device_id: Some(revoked_device),
+                        approval_removed: true,
+                        ..DeviceUpdate::default()
+                    });
+                }
+            }
         }
-        let _ = self.enrollment.handle_device_update(&update);
-        update.epoch = self.directory.epoch();
-        update
+        let epoch = self.directory.epoch();
+        for update in &mut updates {
+            update.epoch = epoch;
+        }
+        for update in &updates {
+            let _ = self.enrollment.handle_device_update(update);
+        }
+        updates
     }
 
     /// Revokes a Matrix session, removes approver authority, revokes derived

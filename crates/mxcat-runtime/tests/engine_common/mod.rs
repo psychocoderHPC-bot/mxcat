@@ -32,11 +32,12 @@ use mxcat_runtime::store::{
     APPROVALS_SCHEMA_VERSION, ApprovalState, ApprovedDevice, AuditLog, StoredCredentials,
 };
 use mxcat_runtime::{
-    DirectoryDevice, EngineError, InboundEnrollment, InboundEvent, InboundProtocol, LoginStart,
-    LoginStartRequest, MatrixBackend, OwnIdentity, PathEnv, ProfilePaths, ProfileStateStore,
-    RestoredState, RtcBackend, RtcChannel, RtcPeer, RtcRole, RtcSessionRequest, SasEmojiPrompt,
-    SasPrompt, SecretKeyProvider, StateStore, StoreError, TurnCredentialsLease,
-    VerificationCancelKind, VerificationSnapshot, VerificationStatus,
+    DeviceVerificationMark, DeviceVerificationState, DirectoryDevice, EngineError,
+    InboundEnrollment, InboundEvent, InboundProtocol, LoginStart, LoginStartRequest, MatrixBackend,
+    OwnIdentity, PathEnv, ProfilePaths, ProfileStateStore, RestoredState, RtcBackend, RtcChannel,
+    RtcPeer, RtcRole, RtcSessionRequest, SasEmojiPrompt, SasPrompt, SecretKeyProvider, StateStore,
+    StoreError, TurnCredentialsLease, VerificationCancelKind, VerificationSnapshot,
+    VerificationStatus,
 };
 use mxcat_runtime::{SecretText, ServicePolicyRecord};
 use tokio::sync::mpsc;
@@ -2279,7 +2280,7 @@ impl MatrixBackend for LoopbackBackend {
         &'a self,
         device: String,
         expected_key_fingerprint: String,
-    ) -> BackendFuture<'a, ()> {
+    ) -> BackendFuture<'a, DeviceVerificationMark> {
         let hub = Arc::clone(&self.hub);
         Box::pin(async move {
             if let Some(block) = hub.take_mark_device_verified_gate(&device) {
@@ -2304,7 +2305,53 @@ impl MatrixBackend for LoopbackBackend {
                 .devices
                 .get_mut(&device)
                 .ok_or_else(|| EngineError::NotFound("target device is not known".into()))?;
+            let mark = if entry.verified {
+                DeviceVerificationMark::AlreadyVerified
+            } else {
+                DeviceVerificationMark::Changed {
+                    previous: DeviceVerificationState::Unverified,
+                }
+            };
             entry.verified = true;
+            Ok(mark)
+        })
+    }
+
+    fn restore_device_verification<'a>(
+        &'a self,
+        device: String,
+        previous: DeviceVerificationState,
+        expected_key_fingerprint: String,
+        session: Option<mxcat_runtime::InstalledSession>,
+    ) -> BackendFuture<'a, ()> {
+        let hub = Arc::clone(&self.hub);
+        Box::pin(async move {
+            let Some(expected) = session else {
+                return Ok(());
+            };
+            let Some(current) = self.live_session() else {
+                return Ok(());
+            };
+            if !current.matches(&expected) {
+                return Ok(());
+            }
+            let mut guard = hub.inner.lock().unwrap();
+            let Some(entry) = guard.devices.get(&device) else {
+                return Ok(());
+            };
+            let fingerprint = DeviceKey::parse(&entry.key)
+                .map_err(|error| EngineError::TrustRequired(error.to_string()))?
+                .full_fingerprint();
+            if fingerprint != expected_key_fingerprint {
+                return Ok(());
+            }
+            let entry = guard
+                .devices
+                .get_mut(&device)
+                .ok_or_else(|| EngineError::NotFound("target device is not known".into()))?;
+            if entry.verified && previous != DeviceVerificationState::Verified {
+                entry.verified = false;
+            }
             Ok(())
         })
     }

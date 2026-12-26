@@ -1229,6 +1229,93 @@ fn uri_redaction_preserves_path_and_query_text_after_userinfo() {
 }
 
 #[test]
+fn uri_redaction_fails_closed_for_numeric_password_and_delimiter_runs() {
+    let policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any).unwrap();
+    let cases = [
+        (
+            "turn:alice:1234 @host:3478",
+            "turn:<redacted>@host:3478",
+            &["alice", "1234", "alice:1234"][..],
+        ),
+        (
+            "turn:alice/s3cr3t,more@host:3478",
+            "turn:<redacted>@host:3478",
+            &["alice", "s3cr3t", "more", "alice/s3cr3t"][..],
+        ),
+        (
+            "turn:alice\"x\"s3cr3t@host:3478",
+            "turn:<redacted>@host:3478",
+            &["alice", "s3cr3t"][..],
+        ),
+        (
+            "turn:alice/s3cr3t @host:3478",
+            "turn:<redacted>@host:3478",
+            &["alice", "s3cr3t", "alice/s3cr3t"][..],
+        ),
+        (
+            "turn:alice:1234/s3cr3t @host:3478",
+            "turn:<redacted>@host:3478",
+            &["alice", "s3cr3t", "1234"][..],
+        ),
+        (
+            "turn:alice/s3cr3t\t@host:3478",
+            "turn:<redacted>@host:3478",
+            &["alice", "s3cr3t", "alice/s3cr3t"][..],
+        ),
+        (
+            "turn:alice\"x\"s3cr3t\n@host:3478",
+            "turn:<redacted>@host:3478",
+            &["alice", "s3cr3t"][..],
+        ),
+    ];
+    for (uri, expected, secrets) in cases {
+        let provider_error = TurnProviderError::new(format!("relay failed for {uri}"));
+        let message = provider_error.to_string();
+        assert_eq!(
+            message,
+            format!("relay failed for {expected}"),
+            "{uri}: {message}"
+        );
+        let debug = format!("{provider_error:?}");
+        assert!(message.contains("<redacted>@host"), "{uri}: {message}");
+        assert!(debug.contains("<redacted>@host"), "{uri}: {debug}");
+        for secret in secrets {
+            assert!(!message.contains(secret), "{uri}: {message}");
+            assert!(!debug.contains(secret), "{uri}: {debug}");
+        }
+
+        let creds =
+            TurnCredentials::new([uri], "turn-user", "turn-secret", Duration::from_secs(60));
+        let creds_debug = format!("{creds:?}");
+        assert!(
+            creds_debug.contains("<redacted>@host"),
+            "{uri}: {creds_debug}"
+        );
+        for secret in secrets {
+            assert!(!creds_debug.contains(secret), "{uri}: {creds_debug}");
+        }
+
+        let error = policy
+            .validate_turn_credentials(&creds)
+            .expect_err("malformed credential URI must be rejected");
+        let text = format!("{error} {error:?}");
+        assert!(text.contains("<redacted>@host"), "{uri}: {text}");
+        for secret in secrets {
+            assert!(!text.contains(secret), "{uri}: {text}");
+        }
+        assert!(!text.contains("turn-secret"), "{uri}: {text}");
+    }
+
+    let contact =
+        TurnProviderError::new("relay failed for turn:turn.example.org:3478 contact email@host");
+    assert_eq!(
+        contact.to_string(),
+        "relay failed for turn:turn.example.org:3478 contact email@host"
+    );
+}
+
+#[test]
 fn disclosure_lists_configured_hosts_and_metadata_exposure() {
     let default = NetworkPolicy::default().disclosure();
     assert_eq!(default.stun_servers(), [DEFAULT_STUN_URI.to_owned()]);

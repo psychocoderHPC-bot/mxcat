@@ -24,6 +24,8 @@ struct VerifyEnv {
     env: EngineEnv,
     hub: Arc<LoopbackHub>,
     backend: Arc<LoopbackBackend>,
+    engine: Arc<RuntimeEngine>,
+    controlled: Option<Arc<ControlledStore>>,
     cancel: CancellationToken,
     handle: JoinHandle<Result<DaemonExitReport, DaemonError>>,
     client: IpcClient,
@@ -31,10 +33,24 @@ struct VerifyEnv {
 
 impl VerifyEnv {
     async fn new(label: &str, timeout: Duration) -> Self {
-        Self::new_with(label, timeout, |_| {}).await
+        Self::new_inner(label, timeout, false, |_| {}).await
     }
 
     async fn new_with<F>(label: &str, timeout: Duration, seed: F) -> Self
+    where
+        F: FnOnce(&dyn mxcat_runtime::StateStore),
+    {
+        Self::new_inner(label, timeout, false, seed).await
+    }
+
+    async fn new_controlled_with<F>(label: &str, timeout: Duration, seed: F) -> Self
+    where
+        F: FnOnce(&dyn mxcat_runtime::StateStore),
+    {
+        Self::new_inner(label, timeout, true, seed).await
+    }
+
+    async fn new_inner<F>(label: &str, timeout: Duration, controlled_store: bool, seed: F) -> Self
     where
         F: FnOnce(&dyn mxcat_runtime::StateStore),
     {
@@ -71,11 +87,22 @@ impl VerifyEnv {
         );
         hub.set_cross_signed_by_owner("CROSSSIGNED1", true);
         let paths = env.paths("verify");
-        {
+        let base_store = {
             let store = env.store(&paths);
             store.save_credentials(&credentials_for(USER, OWN)).unwrap();
             seed(store.as_ref());
-        }
+            store
+        };
+        let (store, controlled): (
+            Arc<dyn mxcat_runtime::StateStore>,
+            Option<Arc<ControlledStore>>,
+        ) = if controlled_store {
+            let controlled = ControlledStore::new(base_store);
+            let store: Arc<dyn mxcat_runtime::StateStore> = controlled.clone();
+            (store, Some(controlled))
+        } else {
+            (base_store, None)
+        };
         let backend = LoopbackBackend::new(hub.clone(), loopback_identity(USER, OWN, OWN_KEY));
         let engine = Arc::new(RuntimeEngine::with_backends_verification_timeout(
             backend.clone(),
@@ -85,8 +112,8 @@ impl VerifyEnv {
         let cancel = CancellationToken::new();
         let handle = spawn_engine_daemon(
             DaemonConfig::new(paths.clone()).unwrap(),
-            engine,
-            env.store(&paths),
+            engine.clone(),
+            store,
             cancel.clone(),
         )
         .await;
@@ -95,6 +122,8 @@ impl VerifyEnv {
             env,
             hub,
             backend,
+            engine,
+            controlled,
             cancel,
             handle,
             client,
@@ -1004,6 +1033,8 @@ async fn prompt_state_cancel_and_disconnect_cancel_backend() {
         env,
         hub,
         backend: _,
+        engine: _,
+        controlled: _,
         cancel,
         handle,
         mut client,
@@ -1285,6 +1316,8 @@ async fn client_disconnect_cancels_active_verification() {
         env,
         hub,
         backend: _,
+        engine: _,
+        controlled: _,
         cancel,
         handle,
         mut client,
@@ -1755,6 +1788,302 @@ async fn injected_refresh_error_during_done_completion_clears_active_entry() {
         .await
         .expect_err("failed completion must clear the active entry");
     assert_eq!(cleared.code, "NOT_FOUND");
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn already_verified_target_unrelated_trust_epoch_bump_keeps_backend_and_approval() {
+    let mut runtime = VerifyEnv::new("verify-unrelated-epoch", Duration::from_secs(30)).await;
+    runtime.client.call(IpcRequest::Devices).await.unwrap();
+    runtime
+        .client
+        .call(IpcRequest::Trust {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .expect("verified peer trusted");
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![
+            VerificationStatus::Accepted,
+            VerificationStatus::Prompt(sample_sas_prompt()),
+        ],
+    );
+    let paths = runtime.env.paths("verify");
+    let mut responder = ready_client(&paths).await;
+    responder
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut responder, "ELEMENT1").await;
+
+    let block = runtime.hub.block_next_mark_device_verified("ELEMENT1");
+    let response_task = tokio::spawn(async move {
+        responder
+            .call(IpcRequest::VerifyRespond {
+                device: "ELEMENT1".into(),
+                confirm: true,
+            })
+            .await
+    });
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "verification completion must pause inside backend mark_device_verified"
+    );
+
+    // Trusting another device bumps the shared trust epoch while the target
+    // mark is in flight, making this completion stale.
+    let unrelated = runtime
+        .client
+        .call(IpcRequest::Trust {
+            device: "ELEMENT2".into(),
+        })
+        .await
+        .expect("unrelated device trust must commit while mark is blocked");
+    assert!(matches!(
+        unrelated,
+        IpcResult::Trusted { ref device } if device == "ELEMENT2"
+    ));
+    block.release();
+    let error = response_task
+        .await
+        .unwrap()
+        .expect_err("stale completion must fail closed");
+    assert_eq!(error.code, "TRUST_REQUIRED");
+
+    assert_eq!(
+        runtime.hub.device_verified("ELEMENT1"),
+        Some(true),
+        "already-verified target must not be reset by an unrelated trust change"
+    );
+    let store = runtime.env.store(&paths);
+    let trust = store.load_device_trust().unwrap();
+    let record = trust.get("ELEMENT1").expect("target trust record retained");
+    assert!(record.verified && !record.verification_reset);
+    let approvals = store.load_approvals().unwrap();
+    assert!(
+        approvals
+            .approved_devices
+            .iter()
+            .any(|device| device.device_id == "ELEMENT1"),
+        "target approval must be preserved"
+    );
+    match runtime.client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let target = devices
+                .iter()
+                .find(|device| device.device_id == "ELEMENT1")
+                .expect("target listed");
+            assert!(target.verified);
+            assert!(target.approved);
+        }
+        other => panic!("unexpected devices result: {other:?}"),
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_verification_completion_does_not_reset_already_verified_target() {
+    let mut runtime =
+        VerifyEnv::new_controlled_with("verify-drop-approved", Duration::from_secs(30), |_| {})
+            .await;
+    runtime.client.call(IpcRequest::Devices).await.unwrap();
+    runtime
+        .client
+        .call(IpcRequest::Trust {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .expect("verified peer trusted");
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![
+            VerificationStatus::Accepted,
+            VerificationStatus::Prompt(sample_sas_prompt()),
+        ],
+    );
+    let paths = runtime.env.paths("verify");
+    let mut responder = ready_client(&paths).await;
+    responder
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut responder, "ELEMENT1").await;
+
+    let block = runtime.hub.block_next_mark_device_verified("ELEMENT1");
+    let response_task = tokio::spawn(async move {
+        responder
+            .call(IpcRequest::VerifyRespond {
+                device: "ELEMENT1".into(),
+                confirm: true,
+            })
+            .await
+    });
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "verification completion must pause inside backend mark_device_verified"
+    );
+
+    let controlled = runtime.controlled.as_ref().expect("controlled store");
+    controlled.arm_block_next_approval_save();
+    let gate_paths = paths.clone();
+    let gate_task = tokio::spawn(async move {
+        let mut client = ready_client(&gate_paths).await;
+        client
+            .call(IpcRequest::Trust {
+                device: "ELEMENT2".into(),
+            })
+            .await
+    });
+    assert!(
+        controlled.wait_for_blocked_approval_save(Duration::from_secs(3)),
+        "unrelated trust must hold the approval gate"
+    );
+    let closed_before = runtime.engine.connection_closed_count();
+    block.release();
+    assert!(
+        runtime
+            .engine
+            .wait_for_approval_gate_waiter(Duration::from_secs(3))
+            .await,
+        "completion must wait on the approval gate after marking the target"
+    );
+
+    response_task.abort();
+    let _ = response_task.await;
+    let engine = runtime.engine.clone();
+    wait_until(Duration::from_secs(3), || {
+        let engine = engine.clone();
+        async move { engine.connection_closed_count() > closed_before }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        runtime.hub.device_verified("ELEMENT1"),
+        Some(true),
+        "dropped completion must not reset an already-verified target"
+    );
+    let store = runtime.env.store(&paths);
+    let approvals = store.load_approvals().unwrap();
+    assert!(
+        approvals
+            .approved_devices
+            .iter()
+            .any(|device| device.device_id == "ELEMENT1"),
+        "dropped completion must preserve target approval"
+    );
+
+    controlled.release_blocked_approval_save();
+    gate_task
+        .await
+        .unwrap()
+        .expect("unrelated trust completes after release");
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn save_device_trust_failure_preserves_already_verified_target() {
+    let mut runtime = VerifyEnv::new_controlled_with(
+        "verify-save-trust-fail",
+        Duration::from_secs(30),
+        |store| {
+            store
+                .save_device_trust(&mxcat_runtime::DeviceTrustState {
+                    schema_version: 1,
+                    devices: vec![mxcat_runtime::DeviceTrustRecord {
+                        device_id: "ELEMENT1".into(),
+                        key: Some("curve-key-ELEMENT1".into()),
+                        verified: false,
+                        verification_reset: true,
+                    }],
+                })
+                .unwrap();
+        },
+    )
+    .await;
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![
+            VerificationStatus::Accepted,
+            VerificationStatus::Prompt(sample_sas_prompt()),
+        ],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
+    runtime
+        .controlled
+        .as_ref()
+        .expect("controlled store")
+        .set_fail_device_trust_save(true);
+    let error = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT1".into(),
+            confirm: true,
+        })
+        .await
+        .expect_err("device trust persistence failure must fail closed");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert_eq!(
+        runtime.hub.device_verified("ELEMENT1"),
+        Some(true),
+        "save failure must not reset an already-verified target"
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn save_device_trust_failure_restores_unverified_target() {
+    let mut runtime = VerifyEnv::new_controlled_with(
+        "verify-save-trust-restore",
+        Duration::from_secs(30),
+        |_| {},
+    )
+    .await;
+    runtime.hub.script_verification_polls(
+        "CROSSSIGNED1",
+        vec![
+            VerificationStatus::Accepted,
+            VerificationStatus::Prompt(sample_sas_prompt()),
+        ],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "CROSSSIGNED1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut runtime.client, "CROSSSIGNED1").await;
+    runtime
+        .controlled
+        .as_ref()
+        .expect("controlled store")
+        .set_fail_device_trust_save(true);
+    let error = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "CROSSSIGNED1".into(),
+            confirm: true,
+        })
+        .await
+        .expect_err("device trust persistence failure must fail closed");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert_eq!(
+        runtime.hub.device_verified("CROSSSIGNED1"),
+        Some(false),
+        "failed completion must restore the target's unverified pre-state"
+    );
     runtime.shutdown().await;
 }
 

@@ -13,9 +13,9 @@ use std::time::Duration;
 use common::*;
 use mxcat_runtime::{
     APPROVALS_FILE, CREDENTIALS_ENTRY, DaemonConfig, DaemonError, DaemonLock, FixedPeerUid,
-    IpcServer, IpcServerError, POLICIES_FILE, PassphraseKeyProvider, PathEnv, ProfileStateStore,
-    StateStore, StoreError, UnlockablePassphraseKeyProvider, atomic_write_private,
-    open_private_log_file, validate_profile_name,
+    IpcServer, IpcServerError, MAX_PRIVATE_STATE_BYTES, POLICIES_FILE, PassphraseKeyProvider,
+    PathEnv, ProfileStateStore, StateStore, StoreError, UnlockablePassphraseKeyProvider,
+    atomic_write_private, open_private_log_file, validate_profile_name,
 };
 
 #[tokio::test]
@@ -1167,6 +1167,62 @@ fn enrollment_replay_state_is_bounded_validated_atomic_and_rejects_symlinks() {
         fs::read(&outside).unwrap(),
         serde_json::to_vec(&valid).unwrap()
     );
+}
+
+#[test]
+fn oversized_private_policy_file_is_rejected_without_full_read() {
+    let env = TestEnv::new();
+    let paths = env.paths("oversized");
+    let store = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
+    let policies_path = paths.profile_state_dir.join(POLICIES_FILE);
+    let valid = serde_json::json!({
+        "schema_version": 1,
+        "policies": [sample_policy("foo")],
+    });
+    let mut bytes = serde_json::to_vec(&valid).unwrap();
+    assert!(bytes.len() < MAX_PRIVATE_STATE_BYTES as usize);
+    // Trailing JSON whitespace keeps the file parseable if it were read in
+    // full; the metadata limit must reject it before any read or parse.
+    bytes.resize(MAX_PRIVATE_STATE_BYTES as usize + 1, b' ');
+    fs::write(&policies_path, &bytes).unwrap();
+    set_mode(&policies_path, 0o600);
+
+    assert_eq!(store.load_service_policies(), Err(StoreError::Corrupt));
+    assert_eq!(
+        fs::metadata(&policies_path).unwrap().len(),
+        MAX_PRIVATE_STATE_BYTES + 1
+    );
+}
+
+#[test]
+fn oversized_device_trust_state_is_rejected_on_save_without_replacing_existing() {
+    use mxcat_runtime::{DeviceTrustRecord, DeviceTrustState};
+
+    let env = TestEnv::new();
+    let paths = env.paths("oversized-save");
+    let store = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
+    let empty = DeviceTrustState::empty();
+    store.save_device_trust(&empty).unwrap();
+
+    let devices = (0..4096)
+        .map(|index| DeviceTrustRecord {
+            device_id: format!("{index:04}-{}", "a".repeat(250)),
+            key: None,
+            verified: false,
+            verification_reset: false,
+        })
+        .collect();
+    let oversized = DeviceTrustState {
+        schema_version: empty.schema_version,
+        devices,
+    };
+    oversized.validate().unwrap();
+    assert!(serde_json::to_vec(&oversized).unwrap().len() as u64 > MAX_PRIVATE_STATE_BYTES);
+    assert!(matches!(
+        store.save_device_trust(&oversized),
+        Err(StoreError::Io(_))
+    ));
+    assert_eq!(store.load_device_trust().unwrap(), empty);
 }
 
 #[test]

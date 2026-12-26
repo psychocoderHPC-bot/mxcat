@@ -644,19 +644,37 @@ fn apply_adapter_device_directory_refresh(
     adapter: &mut MatrixAdapter,
     mut updates: Vec<DeviceUpdate>,
 ) -> Vec<DeviceUpdate> {
-    for update in &mut updates {
+    let initial_len = updates.len();
+    for index in 0..initial_len {
+        let update = updates[index].clone();
         if update.cancels_attempts()
             && let Some(device_id) = update.device_id.clone()
         {
-            adapter
+            let (_, revoked_devices) = adapter
                 .enrollment
-                .remove_approver(&mut adapter.directory, &device_id);
+                .remove_approver_with_revocations(&mut adapter.directory, &device_id);
+            for revoked_device in revoked_devices {
+                if let Some(existing) = updates
+                    .iter_mut()
+                    .find(|candidate| candidate.device_id.as_ref() == Some(&revoked_device))
+                {
+                    existing.approval_removed = true;
+                } else {
+                    updates.push(DeviceUpdate {
+                        device_id: Some(revoked_device),
+                        approval_removed: true,
+                        ..DeviceUpdate::default()
+                    });
+                }
+            }
         }
-        let _ = adapter.enrollment.handle_device_update(update);
     }
     let epoch = adapter.directory.epoch();
     for update in &mut updates {
         update.epoch = epoch;
+    }
+    for update in &updates {
+        let _ = adapter.enrollment.handle_device_update(update);
     }
     updates
 }
@@ -837,10 +855,10 @@ impl SdkMatrix {
         let registration = client_registration_data(vec![OAuthGrantType::AuthorizationCode {
             redirect_uris: vec![redirect.clone()],
         }])?;
-        let builder = self
-            .client
-            .oauth()
-            .login(redirect, device_id, Some(registration), None);
+        let builder =
+            self.client
+                .oauth()
+                .login(redirect, device_id.clone(), Some(registration), None);
         let data = builder
             .build()
             .await
@@ -850,6 +868,7 @@ impl SdkMatrix {
             url: data.url.to_string(),
             state: data.state,
             expected_user,
+            expected_device: device_id,
             homeserver: self.homeserver.base_url().to_owned(),
             state_dir: self.state_dir.clone(),
         })
@@ -2152,6 +2171,7 @@ pub struct SdkBrowserPkceLogin {
     url: String,
     state: matrix_sdk::authentication::oauth::CsrfToken,
     expected_user: Option<UserId>,
+    expected_device: Option<OwnedDeviceId>,
     homeserver: String,
     state_dir: PathBuf,
 }
@@ -2218,10 +2238,11 @@ impl SdkBrowserPkceLogin {
             }
             return Err(SdkError::LoginFailed);
         }
+        let expected_device = self.expected_device.as_ref().map(|device| device.as_str());
         complete_oauth_login(
             &self.client,
             self.expected_user.as_ref(),
-            None,
+            expected_device,
             &self.homeserver,
             &self.state_dir,
         )
@@ -3864,6 +3885,7 @@ mod tests {
             ),
             state: matrix_sdk::authentication::oauth::CsrfToken::new(secret_state.to_owned()),
             expected_user: None,
+            expected_device: None,
             homeserver: sdk.homeserver.base_url().to_owned(),
             state_dir: base.clone(),
         };
@@ -4298,6 +4320,73 @@ mod tests {
                 .contains("authorization: bearer test-fixture-new-access"),
             "fallback logout must be authenticated with the granted token: {}",
             requests[logout_index].headers
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_browser_pkce_mismatched_device_returns_account_mismatch_and_logs_out() {
+        let server = ScriptedMockServer::start(vec![
+            (
+                200,
+                r#"{"user_id":"@alice:example.org","device_id":"DEVICE2","is_guest":false}"#
+                    .to_owned(),
+            ),
+            (
+                200,
+                r#"{"user_id":"@alice:example.org","device_id":"DEVICE2","is_guest":false}"#
+                    .to_owned(),
+            ),
+        ]);
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let login = sdk
+            .start_browser_pkce_login(
+                "https://app.example.org/callback",
+                None,
+                Some(OwnedDeviceId::from("DEVICE1")),
+            )
+            .await
+            .expect("browser PKCE login starts");
+        let auth_url = reqwest::Url::parse(login.url()).expect("authorization URL");
+        let state = auth_url
+            .query_pairs()
+            .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+            .expect("state query parameter");
+        let redirect =
+            format!("https://app.example.org/callback?code=test-fixture-auth-code&state={state}");
+        let error = match login.finish(&redirect).await {
+            Ok(_) => panic!("mismatched device must fail login"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, SdkError::AccountMismatch),
+            "unexpected error: {error:?}"
+        );
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.ends_with("/oauth/token")),
+            "authorization code exchange must be attempted: {requests:?}"
+        );
+        let logout_requests: Vec<_> = requests
+            .iter()
+            .filter(|request| {
+                request.path.ends_with("/oauth/revoke") || request.path.ends_with("/logout")
+            })
+            .collect();
+        assert_eq!(
+            logout_requests.len(),
+            1,
+            "device mismatch must logout the server session: {requests:?}"
+        );
+        let logout = logout_requests[0];
+        assert!(
+            logout
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-fixture-new-access")
+                || logout.body.contains("test-fixture-new-access"),
+            "logout must revoke the granted access token: {logout:?}"
         );
     }
 
@@ -5208,6 +5297,26 @@ mod tests {
                 !adapter
                     .directory
                     .is_approved_with_key(&admin, &new_admin_key)
+            );
+            assert!(
+                updates
+                    .iter()
+                    .any(|update| update.device_id.as_ref() == Some(&admin) && update.key_changed),
+                "admin key change must remain reported for admin_first={admin_first}: {updates:?}"
+            );
+            let peer_update = updates
+                .iter()
+                .find(|update| update.device_id.as_ref() == Some(&peer))
+                .unwrap_or_else(|| {
+                    panic!("peer update missing for admin_first={admin_first}: {updates:?}")
+                });
+            assert!(
+                peer_update.approval_removed,
+                "peer must report revoked delegated approval for admin_first={admin_first}: {updates:?}"
+            );
+            assert!(
+                peer_update.cancels_attempts(),
+                "peer update must cancel attempts for admin_first={admin_first}: {updates:?}"
             );
             assert!(
                 updates

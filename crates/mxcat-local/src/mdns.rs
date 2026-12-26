@@ -564,8 +564,36 @@ impl MdnsDaemonGuard {
     }
 
     fn take_shutdown_receiver(&mut self) -> Option<mdns_sd::Receiver<DaemonStatus>> {
-        let daemon = self.daemon.take()?;
-        daemon.shutdown().ok()
+        shutdown_slot_with_retry(
+            &mut self.daemon,
+            |daemon| daemon.shutdown(),
+            sync_shutdown_retry_wait,
+        )
+    }
+
+    async fn take_shutdown_receiver_async(
+        &mut self,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Option<mdns_sd::Receiver<DaemonStatus>>, ()> {
+        for attempt in 0..SHUTDOWN_RETRY_LIMIT {
+            match attempt_daemon_shutdown(&mut self.daemon, |daemon| daemon.shutdown()) {
+                ShutdownAttempt::Accepted(receiver) => return Ok(Some(receiver)),
+                ShutdownAttempt::Stopped | ShutdownAttempt::Failed => return Ok(None),
+                ShutdownAttempt::Again => {
+                    if attempt + 1 >= SHUTDOWN_RETRY_LIMIT {
+                        break;
+                    }
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(());
+                    }
+                    tokio::time::sleep(shutdown_retry_delay(attempt)).await;
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(());
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn shutdown(&mut self) {
@@ -575,20 +603,92 @@ impl MdnsDaemonGuard {
     }
 
     async fn shutdown_async(&mut self) {
-        if let Some(receiver) = self.take_shutdown_receiver() {
+        let receiver = self
+            .take_shutdown_receiver_async(None)
+            .await
+            .unwrap_or(None);
+        if let Some(receiver) = receiver {
             let _ = tokio::time::timeout(DAEMON_RESPONSE_TIMEOUT, receiver.recv_async()).await;
         }
     }
 
     async fn shutdown_async_cancellable(&mut self, cancel: &CancellationToken) -> bool {
-        let Some(receiver) = self.take_shutdown_receiver() else {
-            return true;
+        let Ok(Some(receiver)) = self.take_shutdown_receiver_async(Some(cancel)).await else {
+            return !cancel.is_cancelled();
         };
         match await_daemon_response(receiver.recv_async(), cancel).await {
             DaemonResponse::Cancelled => false,
             DaemonResponse::Received(_) | DaemonResponse::TimedOut => true,
         }
     }
+}
+
+const SHUTDOWN_RETRY_LIMIT: u32 = 16;
+const SHUTDOWN_RETRY_BASE: Duration = Duration::from_millis(1);
+const SHUTDOWN_RETRY_MAX: Duration = Duration::from_millis(4);
+
+fn shutdown_retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(4);
+    let delay = SHUTDOWN_RETRY_BASE.saturating_mul(1u32 << shift);
+    delay.min(SHUTDOWN_RETRY_MAX)
+}
+
+fn sync_shutdown_retry_wait(attempt: u32) {
+    std::thread::yield_now();
+    if attempt > 0 {
+        std::thread::sleep(shutdown_retry_delay(attempt));
+    }
+}
+
+enum ShutdownAttempt<R> {
+    Accepted(R),
+    Stopped,
+    Again,
+    Failed,
+}
+
+fn attempt_daemon_shutdown<T, R>(
+    slot: &mut Option<T>,
+    shutdown: impl FnOnce(&T) -> mdns_sd::Result<R>,
+) -> ShutdownAttempt<R> {
+    let result = {
+        let Some(daemon) = slot.as_ref() else {
+            return ShutdownAttempt::Stopped;
+        };
+        shutdown(daemon)
+    };
+    match result {
+        Ok(receiver) => {
+            slot.take();
+            ShutdownAttempt::Accepted(receiver)
+        }
+        Err(mdns_sd::Error::DaemonShutdown) => {
+            // The daemon thread has already exited; releasing the handle is safe.
+            slot.take();
+            ShutdownAttempt::Stopped
+        }
+        Err(mdns_sd::Error::Again) => ShutdownAttempt::Again,
+        Err(_) => ShutdownAttempt::Failed,
+    }
+}
+
+fn shutdown_slot_with_retry<T, R>(
+    slot: &mut Option<T>,
+    mut shutdown: impl FnMut(&T) -> mdns_sd::Result<R>,
+    mut wait: impl FnMut(u32),
+) -> Option<R> {
+    for attempt in 0..SHUTDOWN_RETRY_LIMIT {
+        match attempt_daemon_shutdown(slot, |daemon| shutdown(daemon)) {
+            ShutdownAttempt::Accepted(receiver) => return Some(receiver),
+            ShutdownAttempt::Stopped | ShutdownAttempt::Failed => return None,
+            ShutdownAttempt::Again => {
+                if attempt + 1 < SHUTDOWN_RETRY_LIMIT {
+                    wait(attempt);
+                }
+            }
+        }
+    }
+    None
 }
 
 impl Drop for MdnsDaemonGuard {
@@ -1280,6 +1380,78 @@ fn spawn_pending_probes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_retains_daemon_handle_and_retries_while_queue_is_full() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        struct FakeDaemon {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for FakeDaemon {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut slot = Some(FakeDaemon {
+            dropped: dropped.clone(),
+        });
+        let attempts = AtomicU32::new(0);
+        let waits = AtomicU32::new(0);
+        let receiver = shutdown_slot_with_retry(
+            &mut slot,
+            |_| {
+                let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                if n < 3 {
+                    Err(mdns_sd::Error::Again)
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {
+                waits.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(receiver, Some(()));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(waits.load(Ordering::SeqCst), 2);
+        assert!(slot.is_none());
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut slot = Some(FakeDaemon {
+            dropped: dropped.clone(),
+        });
+        let attempts = AtomicU32::new(0);
+        let receiver: Option<()> = shutdown_slot_with_retry(
+            &mut slot,
+            |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(mdns_sd::Error::Again)
+            },
+            |_| {},
+        );
+        assert!(receiver.is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), SHUTDOWN_RETRY_LIMIT);
+        assert!(slot.is_some(), "handle must be retained after retries");
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "daemon handle must not be dropped when shutdown fails"
+        );
+    }
+
+    #[test]
+    fn shutdown_releases_handle_when_daemon_already_stopped() {
+        struct FakeDaemon;
+        let mut slot = Some(FakeDaemon);
+        let receiver: Option<()> =
+            shutdown_slot_with_retry(&mut slot, |_| Err(mdns_sd::Error::DaemonShutdown), |_| {});
+        assert!(receiver.is_none());
+        assert!(slot.is_none());
+    }
 
     #[test]
     fn random_labels_are_unique_bounded_and_ascii() {

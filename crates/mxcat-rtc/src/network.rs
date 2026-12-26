@@ -99,6 +99,40 @@ fn comma_is_token_boundary(bytes: &[u8], next: usize) -> bool {
     !token.contains(&b'@')
 }
 
+/// Look across whitespace for a malformed credential continuation token
+/// containing `@`. Bounded to that one token so ordinary contact text after a
+/// complete host:port remains untouched.
+fn whitespace_continuation_last_at(bytes: &[u8], whitespace_start: usize) -> Option<usize> {
+    let mut next = whitespace_start;
+    while next < bytes.len()
+        && (bytes[next].is_ascii_control() || bytes[next].is_ascii_whitespace())
+    {
+        next += 1;
+    }
+    if next >= bytes.len() || is_known_uri_scheme_at(bytes, next) {
+        return None;
+    }
+    let mut token_end = next;
+    let mut saw_at = false;
+    while token_end < bytes.len() && !is_lookahead_hard_stop(bytes[token_end]) {
+        let token_byte = bytes[token_end];
+        if saw_at && matches!(token_byte, b'/' | b'?' | b'#') {
+            break;
+        }
+        if !saw_at && token_end > next && is_known_uri_scheme_at(bytes, token_end) {
+            break;
+        }
+        if token_byte == b'@' {
+            saw_at = true;
+        }
+        token_end += 1;
+    }
+    bytes[next..token_end]
+        .iter()
+        .rposition(|byte| *byte == b'@')
+        .map(|offset| next + offset)
+}
+
 /// Find the last `@` belonging to the current malformed URI candidate.
 ///
 /// The lookahead is bounded to the current URI/token so a later unrelated
@@ -112,13 +146,8 @@ fn bounded_lookahead_last_at(
     if matches!(delimiter, b',' | b';') {
         return None;
     }
+    let authority_is_complete = authority_looks_complete(&bytes[authority_start..authority_end]);
     if delimiter.is_ascii_control() || delimiter.is_ascii_whitespace() {
-        // Only cross whitespace when the prefix is not a complete host:port
-        // authority and the following token looks like a credential
-        // continuation containing `@` (with or without an explicit port).
-        if authority_looks_complete(&bytes[authority_start..authority_end]) {
-            return None;
-        }
         let mut start = authority_end;
         while start < bytes.len()
             && (bytes[start].is_ascii_control() || bytes[start].is_ascii_whitespace())
@@ -126,6 +155,14 @@ fn bounded_lookahead_last_at(
             start += 1;
         }
         if start >= bytes.len() || is_known_uri_scheme_at(bytes, start) {
+            return None;
+        }
+        // Only cross whitespace when the prefix is not a complete host:port
+        // authority and the following token looks like a credential
+        // continuation containing `@` (with or without an explicit port). A
+        // token beginning with `@` is never an ordinary contact token, even
+        // when the prefix parsed as `name:digits` such as a numeric password.
+        if authority_is_complete && bytes[start] != b'@' {
             return None;
         }
         let mut end = start;
@@ -151,9 +188,40 @@ fn bounded_lookahead_last_at(
     }
 
     // `/`, `?`, `#` and `"` are invalid delimiters inside a malformed
-    // authority before `@`; scan the current token only. A run of quote
-    // delimiters can separate split credential fragments, so skip all
-    // consecutive quotes instead of only the first one.
+    // authority before `@`. When the pre-delimiter authority is not a
+    // complete host:port, fail closed across delimiter runs instead of
+    // stopping at fragments such as `/pass,more` or `"x"pass`.
+    if !authority_is_complete {
+        let mut end = authority_end;
+        let mut saw_at = false;
+        while end < bytes.len() {
+            let byte = bytes[end];
+            if byte.is_ascii_whitespace() {
+                return whitespace_continuation_last_at(bytes, end);
+            }
+            if byte.is_ascii_control() {
+                break;
+            }
+            if saw_at && matches!(byte, b'/' | b'?' | b'#') {
+                break;
+            }
+            if !saw_at && end > authority_end && is_known_uri_scheme_at(bytes, end) {
+                break;
+            }
+            if byte == b'@' {
+                saw_at = true;
+            }
+            end += 1;
+        }
+        return bytes[authority_end..end]
+            .iter()
+            .rposition(|byte| *byte == b'@')
+            .map(|offset| authority_end + offset);
+    }
+
+    // For a complete host:port, keep lookahead bounded to the current token.
+    // A run of quote delimiters can separate split credential fragments, so
+    // skip all consecutive quotes instead of only the first one.
     let mut end = authority_end;
     while end < bytes.len() && bytes[end] == b'"' {
         end += 1;
@@ -171,6 +239,9 @@ fn bounded_lookahead_last_at(
             saw_at = true;
         }
         end += 1;
+    }
+    if end < bytes.len() && bytes[end].is_ascii_whitespace() {
+        return whitespace_continuation_last_at(bytes, end);
     }
     bytes[authority_end..end]
         .iter()

@@ -511,6 +511,31 @@ async fn endpoint_policy_rejects_wildcard_public_multicast_and_zero_port() {
         DirectListener::bind(cfg).await,
         Err(LocalError::EndpointRejected(_))
     ));
+
+    let missing = TempDir::new("oversized-listener-config")
+        .path()
+        .join("missing-identity");
+    let oversized_service = ServiceConfig::new(
+        service("foo"),
+        Port::new(18080).unwrap(),
+        ServiceMode::Exclusive,
+    );
+    let mut cfg = ListenerConfig::new(
+        &missing,
+        "127.0.0.1:0".parse().unwrap(),
+        oversized_service.clone(),
+    );
+    cfg.max_sessions = usize::MAX;
+    assert!(matches!(
+        DirectListener::bind(cfg).await,
+        Err(LocalError::EndpointRejected(_))
+    ));
+    let mut cfg = ListenerConfig::new(&missing, "127.0.0.1:0".parse().unwrap(), oversized_service);
+    cfg.max_pending_handshakes = usize::MAX;
+    assert!(matches!(
+        DirectListener::bind(cfg).await,
+        Err(LocalError::EndpointRejected(_))
+    ));
     let client = DirectClient::from_identity_dir(&lab.connector_dir).unwrap();
     assert!(matches!(
         client

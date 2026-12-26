@@ -102,8 +102,10 @@ impl DtlsFingerprint {
     pub fn parse_sdp(sdp: &str) -> Result<Self, RtcError> {
         let mut parsed: Option<Self> = None;
         for line in sdp.lines() {
-            let line = line.trim();
-            let Some(rest) = line.strip_prefix("a=fingerprint:") else {
+            let Some(attribute) = sdp_attribute(line) else {
+                continue;
+            };
+            let Some(rest) = attribute.strip_prefix("fingerprint:") else {
                 continue;
             };
             let mut fields = rest.split_whitespace();
@@ -666,6 +668,10 @@ impl AdapterConfig {
     }
 }
 
+fn sdp_attribute(line: &str) -> Option<&str> {
+    line.trim().strip_prefix("a=").map(str::trim_start)
+}
+
 #[cfg(feature = "webrtc-backend")]
 fn validate_data_only_sdp(sdp: &str) -> Result<(), RtcError> {
     let mut has_version = false;
@@ -689,14 +695,16 @@ fn validate_data_only_sdp(sdp: &str) -> Result<(), RtcError> {
                 return Err(RtcError::NonDataSdp);
             }
             application_sections += 1;
-        } else if let Some(value) = line.strip_prefix("a=ice-ufrag:")
-            && !value.trim().is_empty()
-        {
-            has_ufrag = true;
-        } else if let Some(value) = line.strip_prefix("a=ice-pwd:")
-            && !value.trim().is_empty()
-        {
-            has_pwd = true;
+        } else if let Some(attribute) = sdp_attribute(line) {
+            if let Some(value) = attribute.strip_prefix("ice-ufrag:")
+                && !value.trim().is_empty()
+            {
+                has_ufrag = true;
+            } else if let Some(value) = attribute.strip_prefix("ice-pwd:")
+                && !value.trim().is_empty()
+            {
+                has_pwd = true;
+            }
         }
     }
     if !has_version {
@@ -752,7 +760,11 @@ fn sanitize_sdp(sdp: &str, policy: &NetworkPolicy, local: bool) -> Result<String
     let mut out = String::with_capacity(sdp.len());
     for line in sdp.split_inclusive('\n') {
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        let Some(rest) = trimmed.strip_prefix("a=candidate:") else {
+        let Some(attribute) = sdp_attribute(trimmed) else {
+            out.push_str(line);
+            continue;
+        };
+        let Some(rest) = attribute.strip_prefix("candidate:") else {
             out.push_str(line);
             continue;
         };
@@ -895,20 +907,20 @@ mod backend {
         }
     }
 
-    struct OfferCreationGuard<'a> {
-        inner: &'a RtcSessionInner,
+    struct OfferCreationGuard {
+        inner: Arc<RtcSessionInner>,
         mutating: bool,
         committed: bool,
     }
 
-    impl<'a> OfferCreationGuard<'a> {
-        fn reserve(inner: &'a RtcSessionInner) -> Result<Self, RtcError> {
+    impl OfferCreationGuard {
+        fn reserve(inner: &Arc<RtcSessionInner>) -> Result<Self, RtcError> {
             inner
                 .offer_created
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| RtcError::UnsolicitedReoffer)?;
             Ok(Self {
-                inner,
+                inner: Arc::clone(inner),
                 mutating: false,
                 committed: false,
             })
@@ -923,12 +935,18 @@ mod backend {
         }
     }
 
-    impl Drop for OfferCreationGuard<'_> {
+    impl Drop for OfferCreationGuard {
         fn drop(&mut self) {
+            if self.committed {
+                return;
+            }
             // A cancelled future that has not reached stack mutation can be
-            // retried; once local-description application starts, leave the
-            // offer reservation held rather than pretending retry is safe.
-            if !self.committed && !self.mutating {
+            // retried. Once local-description application starts, the stack may
+            // be partially mutated, so fail closed like a dropped remote
+            // description instead of only holding the offer reservation.
+            if self.mutating {
+                self.inner.fail_closed_offer_creation_drop();
+            } else {
                 self.inner.offer_created.store(false, Ordering::Release);
             }
         }
@@ -2032,6 +2050,32 @@ mod backend {
             let _ = self.shutdown_with_state(RtcConnectionState::Failed).await;
             self.abort_remote_description(expected_fingerprint);
             error
+        }
+
+        fn fail_closed_offer_creation_drop(self: &Arc<Self>) {
+            tracing::error!("offer creation future dropped after stack mutation; failing closed");
+            self.closed.store(true, Ordering::Release);
+            self.cancel.cancel();
+            self.remote
+                .lock()
+                .expect("remote description mutex poisoned")
+                .early_candidates
+                .clear();
+            {
+                let _state_guard = self.state_guard.lock().expect("state mutex poisoned");
+                if !matches!(
+                    *self.state_tx.borrow(),
+                    RtcConnectionState::Failed | RtcConnectionState::Closed
+                ) {
+                    self.state_tx.send_replace(RtcConnectionState::Failed);
+                }
+            }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let inner = Arc::clone(self);
+                handle.spawn(async move {
+                    let _ = inner.shutdown_with_state(RtcConnectionState::Failed).await;
+                });
+            }
         }
 
         fn fail_closed_remote_description_drop(
@@ -4144,8 +4188,66 @@ mod backend {
             assert!(weak.upgrade().is_none());
         }
 
+        #[test]
+        fn sdp_attribute_whitespace_is_normalized_for_validation_candidates_and_fingerprints() {
+            let fingerprint_a = "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F";
+            let fingerprint_b = "FF:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F";
+            let remote_sdp = format!(
+                "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=  ice-ufrag:u\r\na=\tice-pwd:p\r\na=  candidate:1 1 udp 2122260223 2001:db8::5 5000 typ host\r\na=  fingerprint:sha-256 {fingerprint_a}\r\n"
+            );
+            validate_data_only_sdp(&remote_sdp)
+                .expect("whitespace-prefixed ICE credentials must validate");
+            assert_eq!(
+                DtlsFingerprint::parse_sdp(&remote_sdp).expect("whitespace-prefixed fingerprint"),
+                DtlsFingerprint::new("sha-256", fingerprint_a).expect("expected fingerprint")
+            );
+
+            let v4 = NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, IpFamily::V4)
+                .unwrap();
+            let sanitized = sanitize_sdp(&remote_sdp, &v4, false).expect("sanitize remote SDP");
+            assert!(
+                !sanitized.contains("2001:db8::5"),
+                "whitespace-prefixed candidate must be filtered: {sanitized}"
+            );
+            let local_sanitized = sanitize_sdp(&remote_sdp, &v4, true).expect("sanitize local SDP");
+            assert!(
+                !local_sanitized.contains("candidate:"),
+                "whitespace-prefixed local candidate must be stripped: {local_sanitized}"
+            );
+
+            let subnet = IpSubnet::parse("127.0.0.1/32").unwrap();
+            let local = LocalRtcPolicy::loopback_for_tests(
+                "127.0.0.1".parse().unwrap(),
+                Some("lo".to_owned()),
+                [subnet],
+                [subnet],
+            )
+            .unwrap();
+            let local_policy = NetworkPolicy::local(local).unwrap();
+            let disallowed = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=  candidate:1 1 udp 2122260223 203.0.113.5 5000 typ host\r\n";
+            let error = sanitize_sdp(disallowed, &local_policy, false)
+                .expect_err("whitespace-prefixed disallowed candidate must fail closed");
+            assert!(
+                matches!(
+                    error,
+                    RtcError::LocalPolicy(LocalPolicyViolation::RemoteAddressDisallowed(_))
+                ),
+                "{error}"
+            );
+
+            let conflicting = format!(
+                "a=  fingerprint:sha-256 {fingerprint_b}\r\na=fingerprint:sha-256 {fingerprint_a}\r\n"
+            );
+            let error = DtlsFingerprint::parse_sdp(&conflicting)
+                .expect_err("whitespace-prefixed conflicting fingerprint must be rejected");
+            assert!(
+                matches!(error, RtcError::InvalidFingerprint(ref message) if message.contains("conflicting")),
+                "{error}"
+            );
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn offer_reservation_guard_releases_pre_mutation_and_holds_post_mutation() {
+        async fn offer_reservation_guard_releases_pre_mutation_and_fails_closed_post_mutation() {
             let session = host_only_session(720, SessionRole::Connector).await;
             {
                 let guard =
@@ -4163,14 +4265,64 @@ mod backend {
                 guard.enter_mutating();
                 drop(guard);
             }
-            assert!(
-                session.inner.offer_created.load(Ordering::Acquire),
-                "cancellation after stack mutation must not advertise retry"
-            );
+            assert_eq!(session.connection_state(), RtcConnectionState::Failed);
+            assert!(session.inner.closed.load(Ordering::Acquire));
+            assert!(session.inner.cancel.is_cancelled());
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if session
+                        .inner
+                        .pc
+                        .lock()
+                        .expect("peer connection mutex poisoned")
+                        .is_none()
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("post-mutation guard drop must run shutdown resource cleanup");
             assert!(matches!(
                 session.create_offer().await,
-                Err(RtcError::UnsolicitedReoffer)
+                Err(RtcError::Closed)
             ));
+            let expected = DtlsFingerprint::new(
+                "sha-256",
+                "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F",
+            )
+            .unwrap();
+            let answer = RemoteDescription {
+                version: SIGNAL_VERSION,
+                generation: session.generation(),
+                sdp_type: SdpType::Answer,
+                sdp: String::new(),
+            };
+            assert!(matches!(
+                session.accept_remote_description(&answer, &expected).await,
+                Err(RtcError::Closed)
+            ));
+            let _ = session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn cancelled_offer_creation_after_mutation_fails_closed() {
+            let session = host_only_session(722, SessionRole::Connector).await;
+            let timed_out = tokio::time::timeout(Duration::from_millis(10), async {
+                let mut guard =
+                    OfferCreationGuard::reserve(&session.inner).expect("reserve offer creation");
+                guard.enter_mutating();
+                std::future::pending::<()>().await;
+            })
+            .await;
+            assert!(
+                timed_out.is_err(),
+                "pending post-mutation future must time out"
+            );
+            assert_eq!(session.connection_state(), RtcConnectionState::Failed);
+            assert!(session.inner.closed.load(Ordering::Acquire));
+            assert!(session.inner.cancel.is_cancelled());
             let _ = session.close().await;
         }
 

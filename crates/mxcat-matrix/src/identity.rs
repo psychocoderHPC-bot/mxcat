@@ -905,7 +905,7 @@ impl DeviceCodeFlow {
             return DeviceCodeAction::Terminal(DeviceCodeStatus::Expired);
         }
         if now_ms < self.next_poll_ms {
-            return DeviceCodeAction::WaitUntil(self.next_poll_ms);
+            return DeviceCodeAction::WaitUntil(self.next_poll_ms.min(self.expires_at_ms));
         }
         DeviceCodeAction::PollNow
     }
@@ -1773,6 +1773,36 @@ impl DeviceDirectory {
         Ok(update)
     }
 
+    /// Restores a previously captured verification state after a failed
+    /// explicit verification mark. Approval, pinned key and session revocation
+    /// are left untouched so rollback only undoes the verification change.
+    pub fn restore_verification(
+        &mut self,
+        device_id: &DeviceId,
+        verification: VerificationState,
+    ) -> Result<DeviceUpdate, IdentityError> {
+        let mut update = DeviceUpdate {
+            device_id: Some(device_id.clone()),
+            ..DeviceUpdate::default()
+        };
+        let record = self
+            .devices
+            .get_mut(device_id)
+            .ok_or(IdentityError::UnknownDevice)?;
+        if record.session_revoked {
+            update.epoch = self.epoch;
+            return Ok(update);
+        }
+        if record.verification == verification {
+            update.epoch = self.epoch;
+            return Ok(update);
+        }
+        record.verification = verification;
+        update.verification_reset = verification == VerificationState::Reset;
+        update.epoch = self.epoch;
+        Ok(update)
+    }
+
     /// Marks Matrix verification reset (fresh verification required).
     pub fn reset_verification(
         &mut self,
@@ -1919,6 +1949,15 @@ impl DeviceDirectory {
     /// legacy transitive descendants. Local approvals remain intact. Returns
     /// the number of revoked grants.
     pub fn revoke_derived_grants(&mut self, approver_device: &DeviceId) -> usize {
+        self.revoke_derived_grants_with_ids(approver_device).len()
+    }
+
+    /// Revokes all delegated grants derived from an approver and returns the
+    /// affected device IDs in deterministic order.
+    pub(crate) fn revoke_derived_grants_with_ids(
+        &mut self,
+        approver_device: &DeviceId,
+    ) -> Vec<DeviceId> {
         let mut sources = BTreeSet::new();
         sources.insert(approver_device.clone());
         let mut revoked_ids = BTreeSet::new();
@@ -1943,15 +1982,15 @@ impl DeviceDirectory {
             }
             sources.extend(revoked_ids.iter().cloned());
         }
-        let mut revoked = 0;
+        let mut revoked = Vec::with_capacity(revoked_ids.len());
         for device_id in revoked_ids {
             if let Some(record) = self.devices.get_mut(&device_id) {
                 record.approval = ApprovalState::None;
                 record.pinned_key = None;
-                revoked += 1;
+                revoked.push(device_id);
             }
         }
-        if revoked > 0 {
+        if !revoked.is_empty() {
             self.bump_epoch();
         }
         revoked
@@ -2445,6 +2484,26 @@ mod tests {
         assert_eq!(
             cancelled.next_action(1_000),
             DeviceCodeAction::Terminal(DeviceCodeStatus::Cancelled)
+        );
+    }
+
+    #[test]
+    fn device_code_wait_until_is_clamped_to_expiry() {
+        let mut flow = DeviceCodeFlow::new(
+            "https://auth.example.org/device".into(),
+            None,
+            "ABCD-EFGH".into(),
+            "internal-device-code-secret".into(),
+            1_000,
+            Some(5_000),
+            0,
+        )
+        .unwrap();
+        assert_eq!(flow.expires_at_ms(), 1_000);
+        assert_eq!(flow.next_action(0), DeviceCodeAction::WaitUntil(1_000));
+        assert_eq!(
+            flow.next_action(1_000),
+            DeviceCodeAction::Terminal(DeviceCodeStatus::Expired)
         );
     }
 
