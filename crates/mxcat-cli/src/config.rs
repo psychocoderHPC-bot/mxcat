@@ -66,6 +66,9 @@ pub const ENV_NO_AUTO_START: &str = "MXCAT_NO_AUTO_START";
 /// Default configuration path relative to the XDG config directory.
 pub const DEFAULT_CONFIG_RELATIVE_PATH: &str = "mxcat/config.toml";
 
+/// Maximum configuration file size in bytes read into memory.
+pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
 /// Mandatory listener authorization method for v1. Configuration and
 /// environment values cannot lower it.
 pub const MANDATORY_AUTH_METHOD: &str = "device-v1";
@@ -613,20 +616,9 @@ fn load_config_file(
     let text = if explicit {
         read_explicit_config_file(path)?
     } else {
-        match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok((PartialSettings::default(), false));
-            }
-            Err(error) => {
-                return Err(ConfigError::new(
-                    CONFIG_INVALID,
-                    format!(
-                        "failed to read configuration file {}: {error}",
-                        path.display()
-                    ),
-                ));
-            }
+        match read_default_config_file(path)? {
+            Some(text) => text,
+            None => return Ok((PartialSettings::default(), false)),
         }
     };
     let table: toml::Table = text
@@ -637,7 +629,7 @@ fn load_config_file(
 }
 
 fn read_explicit_config_file(path: &Path) -> Result<String, ConfigError> {
-    let mut file = match mxcat_runtime::open_private_read(path) {
+    let file = match mxcat_runtime::open_private_read(path) {
         Ok(Some(file)) => file,
         Ok(None) => {
             return Err(ConfigError::new(
@@ -655,20 +647,145 @@ fn read_explicit_config_file(path: &Path) -> Result<String, ConfigError> {
             ));
         }
     };
-    let mut text = String::new();
-    {
-        use std::io::Read;
-        file.read_to_string(&mut text).map_err(|error| {
-            ConfigError::new(
+    read_bounded_config_text(path, file)
+}
+
+fn read_default_config_file(path: &Path) -> Result<Option<String>, ConfigError> {
+    let Some(file) = open_default_config_file(path)? else {
+        return Ok(None);
+    };
+    read_bounded_config_text(path, file).map(Some)
+}
+
+fn open_default_config_file(path: &Path) -> Result<Option<fs::File>, ConfigError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(config_read_error(path, &error)),
+    };
+    validate_default_config_meta(path, &meta)?;
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, open};
+    use nix::sys::stat::Mode;
+    let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
+    let fd = match open(path, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(error) => {
+            return Err(ConfigError::new(
                 CONFIG_INVALID,
                 format!(
-                    "failed to read configuration file {}: {error}",
+                    "failed to open configuration file {}: {error}",
                     path.display()
                 ),
-            )
-        })?;
+            ));
+        }
+    };
+    let file = fs::File::from(fd);
+    let opened_meta = file
+        .metadata()
+        .map_err(|error| config_read_error(path, &error))?;
+    validate_default_config_meta(path, &opened_meta)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != opened_meta.dev() || meta.ino() != opened_meta.ino() {
+            return Err(ConfigError::new(
+                CONFIG_INVALID,
+                format!(
+                    "configuration file {} changed while it was being opened",
+                    path.display()
+                ),
+            ));
+        }
     }
-    Ok(text)
+    Ok(Some(file))
+}
+
+fn validate_default_config_meta(path: &Path, meta: &fs::Metadata) -> Result<(), ConfigError> {
+    let reason = if meta.file_type().is_symlink() {
+        Some("refusing symlink at configuration path")
+    } else if !meta.is_file() {
+        Some("configuration path is not a regular file")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        return Err(ConfigError::new(
+            CONFIG_INVALID,
+            format!(
+                "configuration file {} must be a regular file owned by the current user with no symlink: {reason}",
+                path.display()
+            ),
+        ));
+    }
+    let uid = mxcat_runtime::current_uid().map_err(|error| config_read_error(path, &error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != uid {
+            return Err(ConfigError::new(
+                CONFIG_INVALID,
+                format!(
+                    "configuration file {} must be a regular file owned by the current user with no symlink: configuration file is owned by another user",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = uid;
+    Ok(())
+}
+
+fn read_bounded_config_text(path: &Path, mut file: fs::File) -> Result<String, ConfigError> {
+    let metadata_len = file
+        .metadata()
+        .map_err(|error| config_read_error(path, &error))?
+        .len();
+    if metadata_len > MAX_CONFIG_BYTES {
+        return Err(config_too_large_error(path));
+    }
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read;
+        file.by_ref()
+            .take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| config_read_error(path, &error))?;
+    }
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(config_too_large_error(path));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        ConfigError::new(
+            CONFIG_INVALID,
+            format!(
+                "failed to read configuration file {}: stream did not contain valid UTF-8",
+                path.display()
+            ),
+        )
+    })
+}
+
+fn config_too_large_error(path: &Path) -> ConfigError {
+    ConfigError::new(
+        CONFIG_INVALID,
+        format!(
+            "configuration file {} exceeds maximum size of {MAX_CONFIG_BYTES} bytes",
+            path.display()
+        ),
+    )
+}
+
+fn config_read_error(path: &Path, error: &dyn fmt::Display) -> ConfigError {
+    ConfigError::new(
+        CONFIG_INVALID,
+        format!(
+            "failed to read configuration file {}: {error}",
+            path.display()
+        ),
+    )
 }
 
 fn format_toml_error(path: &Path, text: &str, error: &toml::de::Error) -> ConfigError {

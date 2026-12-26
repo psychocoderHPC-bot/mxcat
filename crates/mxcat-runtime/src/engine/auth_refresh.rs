@@ -547,6 +547,10 @@ impl EngineInner {
         // operation lock so a fresh login that acquires the lock next cannot
         // be overwritten with a stale failure state.
         self.set_auth_refresh_status(status);
+        drop(_credential);
+        // Match logout cleanup: active actor jobs, sessions, listeners and
+        // core admissions must not outlive the cleared credentials.
+        self.cleanup_actor_after_session_clear().await;
         FailClosedOutcome::Applied {
             deletion_error,
             session: cleared_session,

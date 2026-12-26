@@ -547,6 +547,12 @@ impl RateState {
         Ok(())
     }
 
+    /// Whether the persisted monotonic timestamp lies ahead of `now_secs`,
+    /// indicating that the runtime clock origin was reset between runs.
+    pub const fn clock_origin_rolled_back(&self, now_secs: u64) -> bool {
+        self.last_seen_secs > now_secs
+    }
+
     fn effective_now(&self, now_secs: u64) -> u64 {
         now_secs.max(self.last_seen_secs)
     }

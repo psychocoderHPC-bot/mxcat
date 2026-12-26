@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use clap::Parser;
 use mxcat_cli::args::Cli;
@@ -20,7 +21,7 @@ use mxcat_cli::config::{
     CONFIG_INVALID, CONFIG_NOT_FOUND, ConfigError, ENV_CONFIG, ENV_DEVICE_NAME,
     ENV_DISCOVERY_TIMEOUT, ENV_FORBIDDEN, ENV_HANDSHAKE_TIMEOUT, ENV_HEARTBEAT, ENV_INVALID,
     ENV_LOG_LEVEL, ENV_NO_AUTO_START, ENV_NO_COLOR, ENV_PROFILE, ENV_STUN, ENV_TIMEOUT, ENV_TURN,
-    ENV_WAIT, INVALID_SETTINGS, MANDATORY_AUTH_METHOD, ResolvedInvocation,
+    ENV_WAIT, INVALID_SETTINGS, MANDATORY_AUTH_METHOD, MAX_CONFIG_BYTES, ResolvedInvocation,
     resolve_invocation_with_env,
 };
 use mxcat_cli::output::{
@@ -1022,6 +1023,52 @@ fn explicit_config_rejects_symlink_and_non_private_files() {
     let loaded = resolve(&parse(&["status"]), &[("HOME", path_str(home.path()))]);
     assert!(loaded.settings.config_loaded);
     assert_eq!(loaded.settings.heartbeat.as_millis(), 14_000);
+}
+
+#[test]
+fn default_config_fifo_is_rejected_promptly() {
+    let home = TempDir::new();
+    let config = home.path().join(".config/mxcat/config.toml");
+    fs::create_dir_all(config.parent().expect("config parent")).expect("create config parent");
+    nix::unistd::mkfifo(&config, nix::sys::stat::Mode::from_bits_truncate(0o600))
+        .expect("create FIFO default config");
+
+    let invocation = parse(&["status"]);
+    let home_path = home.path().to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let env = env_map(&[("HOME", path_str(&home_path))]);
+        tx.send(resolve_invocation_with_env(&invocation, &env).map(|_| ()))
+            .expect("send resolution result");
+    });
+    let result = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("FIFO default config must not block");
+    let error = result.expect_err("FIFO default config must be rejected");
+    assert_eq!(error.code(), CONFIG_INVALID);
+    assert!(error.message().contains("regular file"), "{error}");
+    worker.join().expect("resolution worker");
+}
+
+#[test]
+fn oversized_explicit_config_is_rejected() {
+    let temp = TempDir::new();
+    let oversized = temp.path().join("oversized.toml");
+    fs::write(&oversized, vec![b'#'; (MAX_CONFIG_BYTES + 1) as usize])
+        .expect("write oversized config");
+    set_private_mode(&oversized, 0o600);
+
+    let invocation = parse(&["status"]);
+    let error = resolve_err(&invocation, &[(ENV_CONFIG, path_str(&oversized))]);
+    assert_eq!(error.code(), CONFIG_INVALID);
+    assert!(error.message().contains("exceeds maximum size"), "{error}");
+
+    let cli_error = resolve_err(&parse(&["--config", path_str(&oversized), "status"]), &[]);
+    assert_eq!(cli_error.code(), CONFIG_INVALID);
+    assert!(
+        cli_error.message().contains("exceeds maximum size"),
+        "{cli_error}"
+    );
 }
 
 #[test]

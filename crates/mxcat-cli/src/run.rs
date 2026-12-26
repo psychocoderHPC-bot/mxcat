@@ -2293,7 +2293,16 @@ where
             }
             prompted = true;
             let detail = disclosure.render_text();
-            match confirm(disclosure).await {
+            let confirmation = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err(interrupted_event(
+                        "interrupted; STUN/TURN disclosure was not confirmed and no job or network gathering was started",
+                    ));
+                }
+                answer = confirm(disclosure) => answer,
+            };
+            match confirmation {
                 Ok(Some(true)) => {
                     set_network_consent(request, true);
                     continue;
@@ -3039,6 +3048,83 @@ mod tests {
         let missing = confirmation_result(Ok(Ok(None)), "TOTP profile")
             .expect_err("missing terminal must fail");
         assert_eq!(missing.code, totp::AUTH_INPUT_REQUIRED);
+    }
+
+    #[tokio::test]
+    async fn pending_disclosure_confirmation_is_interrupted_by_cancel() {
+        use mxcat_runtime::{
+            IPC_PROTOCOL_VERSION, IpFamilyWire, IpcResponse, NetworkDisclosureInfo, ResponseFrame,
+            TurnModeWire, decode_client_request_frame, read_frame_bytes, write_frame_body,
+        };
+        use tokio::net::UnixStream;
+
+        let (client_stream, mut server_stream) = UnixStream::pair().expect("unix stream pair");
+        let server = tokio::spawn(async move {
+            let body = read_frame_bytes(&mut server_stream)
+                .await
+                .expect("read request frame");
+            let frame = decode_client_request_frame(&body).expect("decode request frame");
+            let response = ResponseFrame {
+                protocol: IPC_PROTOCOL_VERSION,
+                id: frame.id.clone(),
+                response: IpcResponse::Ok {
+                    result: IpcResult::NetworkDisclosureRequired {
+                        disclosure: NetworkDisclosureInfo {
+                            stun_hosts: vec!["stun:stun.example.org:3478".to_owned()],
+                            turn_mode: TurnModeWire::Off,
+                            relay_only: false,
+                            ip_family: IpFamilyWire::Auto,
+                            contacts_external: true,
+                            observed_metadata: Vec::new(),
+                        },
+                    },
+                },
+            };
+            let body = serde_json::to_vec(&response).expect("serialize response frame");
+            write_frame_body(&mut server_stream, &body)
+                .await
+                .expect("write response frame");
+        });
+
+        let mut client = IpcClient::from_stream(client_stream);
+        let mut request = IpcRequest::Status { job: None };
+        let cancel = CancellationToken::new();
+        let prompt_started = Arc::new(tokio::sync::Notify::new());
+        let prompt_started_wait = Arc::clone(&prompt_started);
+        let cancel_task = cancel.clone();
+        let canceller = tokio::spawn(async move {
+            prompt_started_wait.notified().await;
+            cancel_task.cancel();
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            start_foreground_job_with_cancel(
+                &mut client,
+                &mut request,
+                move |_disclosure| {
+                    let prompt_started = Arc::clone(&prompt_started);
+                    async move {
+                        prompt_started.notify_one();
+                        std::future::pending::<io::Result<Option<bool>>>().await
+                    }
+                },
+                &cancel,
+            ),
+        )
+        .await
+        .expect("pending confirmation must be interrupted promptly");
+        let error = result.expect_err("cancelled confirmation must fail");
+        assert_eq!(error.code, "INTERRUPTED");
+        assert_eq!(error.exit_status, EXIT_INTERRUPTED);
+        assert!(
+            error
+                .message
+                .contains("STUN/TURN disclosure was not confirmed"),
+            "message: {}",
+            error.message
+        );
+        canceller.await.expect("cancel task");
+        server.await.expect("server task");
     }
 
     #[test]

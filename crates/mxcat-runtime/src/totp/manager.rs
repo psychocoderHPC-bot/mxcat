@@ -769,10 +769,27 @@ fn write_binding_marker(
     atomic_write_private(&marker_path(anchor_path), &bytes).map_err(|_| TotpRuntimeError::Storage)
 }
 
-fn restore_binding_marker(
+fn sync_parent_directory(parent: &Path) -> Result<(), TotpRuntimeError> {
+    #[cfg(unix)]
+    {
+        let dir = File::open(parent).map_err(|_| TotpRuntimeError::Storage)?;
+        dir.sync_all().map_err(|_| TotpRuntimeError::Storage)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+    }
+    Ok(())
+}
+
+fn restore_binding_marker_with<F>(
     anchor_path: &Path,
     previous: Option<&[u8]>,
-) -> Result<(), TotpRuntimeError> {
+    sync_parent: &mut F,
+) -> Result<(), TotpRuntimeError>
+where
+    F: FnMut(&Path) -> Result<(), TotpRuntimeError>,
+{
     match previous {
         Some(bytes) => {
             if let Some(parent) = anchor_path.parent() {
@@ -784,12 +801,23 @@ fn restore_binding_marker(
         None => {
             let path = marker_path(anchor_path);
             match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    let parent = anchor_path.parent().ok_or(TotpRuntimeError::Storage)?;
+                    sync_parent(parent)
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(_) => Err(TotpRuntimeError::Storage),
             }
         }
     }
+}
+
+fn restore_binding_marker(
+    anchor_path: &Path,
+    previous: Option<&[u8]>,
+) -> Result<(), TotpRuntimeError> {
+    let mut sync_parent = sync_parent_directory;
+    restore_binding_marker_with(anchor_path, previous, &mut sync_parent)
 }
 
 fn marker_from_data(data: &VaultData) -> BindingMarker {
@@ -1500,13 +1528,15 @@ impl TotpService {
                     },
                     Ok(None) => match anchor {
                         Ok(Some(anchor)) if anchor.data_generation > 0 => "rollback",
-                        _ => {
+                        Ok(None) => {
                             if vault.load_wrapped_key().ok().flatten().is_some() {
                                 "locked"
                             } else {
                                 "uninitialized"
                             }
                         }
+                        Err(TotpRuntimeError::Rollback) => "rollback",
+                        Err(_) | Ok(Some(_)) => "corrupt",
                     },
                 },
             };
@@ -2812,6 +2842,23 @@ fn record_rate_success(
     }
 }
 
+fn reset_rate_on_clock_rollback(data: &mut VaultData, now_rate_secs: u64) -> bool {
+    if data
+        .rate
+        .iter()
+        .any(|record| record.state.clock_origin_rolled_back(now_rate_secs))
+    {
+        tracing::warn!(
+            now_rate_secs,
+            "TOTP persisted rate clock is ahead of the current rate clock; resetting rate windows"
+        );
+        data.rate.clear();
+        true
+    } else {
+        false
+    }
+}
+
 /// Verify one code against the unlocked vault and record replay/rate state.
 /// Returns the verification outcome and whether the transaction mutated
 /// durable state and therefore must commit (including a threshold-crossing
@@ -2828,13 +2875,14 @@ fn verify_factor_in_data(
     if validate_wall_time(now_unix_secs).is_err() {
         return Ok((FactorVerification::Unavailable, false));
     }
+    let rate_reset = reset_rate_on_clock_rollback(data, now_rate_secs);
     if rate_check(data, factor, generation, subject, now_rate_secs).is_err() {
-        return Ok((FactorVerification::RateLimited, false));
+        return Ok((FactorVerification::RateLimited, rate_reset));
     }
     let seed = {
         let record = data.factor(factor).ok_or(TotpRuntimeError::SecretMissing)?;
         if record.generation != generation {
-            return Ok((FactorVerification::Unavailable, false));
+            return Ok((FactorVerification::Unavailable, rate_reset));
         }
         decode_seed_hex(&record.seed_hex)?
     };
