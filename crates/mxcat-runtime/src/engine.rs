@@ -943,36 +943,6 @@ impl EngineInner {
         }
     }
 
-    async fn clear_session_matching(
-        &self,
-        store: &dyn StateStore,
-        expected: Option<&StoredCredentials>,
-    ) -> Result<bool, EngineError> {
-        let _credential = self.credential_lock.lock().await;
-        let _operation = self.approval_gate.lock_raw().await;
-        let expected_fingerprint = {
-            let mut auth = self.auth.lock().expect("auth mutex poisoned");
-            if let Some(expected) = expected {
-                let matches = auth.credentials.as_ref().is_some_and(|live| {
-                    live.saved_at_ms == expected.saved_at_ms
-                        && live.access_token.expose() == expected.access_token.expose()
-                });
-                if !matches {
-                    return Ok(false);
-                }
-            }
-            let fingerprint = auth
-                .credentials
-                .as_ref()
-                .map(auth_refresh::credential_fingerprint);
-            auth.clear_session();
-            fingerprint
-        };
-        self.revoke_refresh_owner();
-        self.delete_credentials_fail_closed(store, expected_fingerprint)?;
-        Ok(true)
-    }
-
     /// Under the credential operation lock, clear the session only if the
     /// captured credential/trust state is still current and delete only that
     /// credential generation. Used to abort a restore whose await raced with
@@ -1051,24 +1021,17 @@ impl EngineInner {
         Ok(())
     }
 
-    /// Clear the local session, credentials and session-bound enrollment state
-    /// under the approval gate, advancing the trust epoch. Works even after
-    /// approval-state poisoning so cleanup remains fail-closed.
-    pub(crate) async fn clear_session(&self, store: &dyn StateStore) -> Result<bool, EngineError> {
-        self.clear_session_matching(store, None).await
-    }
-
     /// Clear the current session for logout and capture the exact backend
-    /// session binding and credential epoch that were cleared. The status
-    /// reset happens under `credential_lock` so a concurrent newer credential
-    /// install cannot be overwritten by a stale reset.
+    /// session binding that was cleared. The status reset happens under
+    /// `credential_lock` so a concurrent newer credential install cannot be
+    /// overwritten by a stale reset.
     pub(crate) async fn clear_session_for_logout(
         &self,
         store: &dyn StateStore,
         _credential: tokio::sync::MutexGuard<'_, ()>,
     ) -> ClearedSessionOutcome {
         let _operation = self.approval_gate.lock_raw().await;
-        let (had_credentials, session, expected_fingerprint, credentials_epoch) = {
+        let (had_credentials, session, expected_fingerprint) = {
             let mut auth = self.auth.lock().expect("auth mutex poisoned");
             let had_credentials = auth.credentials.is_some();
             let session = match (&auth.own_identity, auth.own_session_generation) {
@@ -1083,8 +1046,7 @@ impl EngineInner {
                 .as_ref()
                 .map(auth_refresh::credential_fingerprint);
             auth.clear_session();
-            let credentials_epoch = auth.credentials_epoch;
-            (had_credentials, session, fingerprint, credentials_epoch)
+            (had_credentials, session, fingerprint)
         };
         self.revoke_refresh_owner();
         let had_state = had_credentials || session.is_some();
@@ -1097,7 +1059,6 @@ impl EngineInner {
         ClearedSessionOutcome {
             result,
             session,
-            credentials_epoch,
             had_state,
         }
     }
@@ -1107,7 +1068,6 @@ impl EngineInner {
 pub(crate) struct ClearedSessionOutcome {
     pub(crate) result: Result<bool, EngineError>,
     pub(crate) session: Option<backend::InstalledSession>,
-    pub(crate) credentials_epoch: u64,
     pub(crate) had_state: bool,
 }
 

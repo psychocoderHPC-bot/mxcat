@@ -34,9 +34,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use tokio::sync::Mutex as AsyncMutex;
 
 use matrix_sdk::authentication::oauth::registration::{
     ApplicationType, ClientMetadata, Localized, OAuthGrantType,
@@ -688,6 +690,8 @@ pub struct SdkMatrix {
     device_update_tally: Arc<Mutex<DeviceUpdateTally>>,
     privacy_poisoned: AtomicBool,
     oauth_restore_attempted: AtomicBool,
+    refresh_lock: Arc<AsyncMutex<()>>,
+    refresh_generation: Arc<AtomicU64>,
 }
 
 impl SdkMatrix {
@@ -749,6 +753,8 @@ impl SdkMatrix {
             device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
             privacy_poisoned: AtomicBool::new(false),
             oauth_restore_attempted: AtomicBool::new(false),
+            refresh_lock: Arc::new(AsyncMutex::new(())),
+            refresh_generation: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -962,6 +968,7 @@ impl SdkMatrix {
         }
         if self.oauth_restore_attempted.load(Ordering::SeqCst)
             || self.client.session_meta().is_some()
+            || self.client.oauth().client_id().is_some()
         {
             return Err(SdkError::SessionAlreadyRestored);
         }
@@ -987,6 +994,7 @@ impl SdkMatrix {
             return Err(self.fail_stored_room_content());
         }
         let mut refreshed_credentials = None;
+        let mut restore_refresh_guard = None;
         let whoami = match self.whoami().await {
             Ok(whoami) => whoami,
             Err(SdkError::AuthenticationRequired) => {
@@ -995,14 +1003,22 @@ impl SdkMatrix {
                 // still valid. Attempt refresh before treating restore as a
                 // terminal login failure; transient refresh errors stay
                 // transient so stored credentials are not deleted.
-                match self.client.oauth().refresh_access_token().await {
+                let refresh_guard = self.refresh_lock.lock().await;
+                let refreshed_whoami = match self.client.oauth().refresh_access_token().await {
                     Ok(()) => {
                         // Capture the rotated credentials immediately: every
                         // later step can fail transiently, and losing the new
                         // refresh token would permanently invalidate the
                         // stored session.
-                        let updated = self.session_credentials(now_ms)?;
+                        let updated = match self.session_credentials(now_ms) {
+                            Ok(updated) => updated,
+                            Err(error) => {
+                                self.refresh_generation.fetch_add(1, Ordering::SeqCst);
+                                return Err(error);
+                            }
+                        };
                         if !same_credentials_identity(&updated, credentials) {
+                            self.refresh_generation.fetch_add(1, Ordering::SeqCst);
                             let _ = self.client.logout().await;
                             return Err(SdkError::AccountMismatch);
                         }
@@ -1010,6 +1026,7 @@ impl SdkMatrix {
                         match self.whoami().await {
                             Ok(whoami) => whoami,
                             Err(error) => {
+                                self.refresh_generation.fetch_add(1, Ordering::SeqCst);
                                 return Err(SdkError::RestoreAfterRefresh {
                                     refreshed: Box::new(
                                         refreshed_credentials
@@ -1027,7 +1044,16 @@ impl SdkMatrix {
                             RefreshClass::Transient(_) => SdkError::Network,
                         });
                     }
-                }
+                };
+                // Waiters that arrived while this cycle was in progress must
+                // see the completed refresh as current after the lock drops.
+                self.refresh_generation.fetch_add(1, Ordering::SeqCst);
+                // Keep the refresh lock held through final identity
+                // validation, logout, and the return path so a concurrent
+                // refresh cannot rotate the session concurrently and return
+                // already-consumed credentials.
+                restore_refresh_guard = Some(refresh_guard);
+                refreshed_whoami
             }
             Err(error) => return Err(error),
         };
@@ -1038,40 +1064,65 @@ impl SdkMatrix {
             let _ = self.client.logout().await;
             return Err(SdkError::AccountMismatch);
         }
-        if let Some(updated) = refreshed_credentials {
+        let outcome = if let Some(updated) = refreshed_credentials {
             Ok(Some(updated))
         } else {
             Ok(None)
-        }
+        };
+        drop(restore_refresh_guard);
+        outcome
     }
 
-    /// Refreshes the OAuth access token under the SDK's single refresh lock,
-    /// then confirms the refreshed session through `whoami` so the caller
-    /// validates the actual user, device, and guest status.
+    /// Refreshes the OAuth access token while holding the per-client refresh
+    /// lock across token rotation, credential capture, and `whoami`. Waiters
+    /// that arrive during another cycle reuse the freshly rotated session
+    /// instead of consuming its refresh token again.
     pub async fn refresh_oauth_session_async(
         &self,
         now_ms: u64,
     ) -> Result<Result<SdkSessionInfo, RefreshClass>, SdkError> {
+        let observed_generation = self.refresh_generation.load(Ordering::SeqCst);
+        let _refresh_guard = self.refresh_lock.lock().await;
+        if self.refresh_generation.load(Ordering::SeqCst) != observed_generation {
+            let credentials = self.session_credentials(now_ms)?;
+            let whoami = match self.whoami().await {
+                Ok(whoami) => whoami,
+                Err(error) => {
+                    return Err(SdkError::RestoreAfterRefresh {
+                        refreshed: Box::new(credentials),
+                        source: Box::new(error),
+                    });
+                }
+            };
+            return Ok(Ok(SdkSessionInfo {
+                whoami,
+                credentials,
+            }));
+        }
         match self.client.oauth().refresh_access_token().await {
             Ok(()) => {
-                let credentials = self.session_credentials(now_ms)?;
-                let whoami = match self.whoami().await {
-                    Ok(whoami) => whoami,
-                    Err(error) => {
-                        // The refresh token was already rotated and consumed.
-                        // Surface the new credentials with the confirmation
-                        // failure so the caller can persist them instead of
-                        // dropping the only valid refresh token.
-                        return Err(SdkError::RestoreAfterRefresh {
-                            refreshed: Box::new(credentials),
-                            source: Box::new(error),
-                        });
-                    }
+                let outcome = match self.session_credentials(now_ms) {
+                    Ok(credentials) => match self.whoami().await {
+                        Ok(whoami) => Ok(Ok(SdkSessionInfo {
+                            whoami,
+                            credentials,
+                        })),
+                        Err(error) => {
+                            // The refresh token was already rotated and
+                            // consumed. Surface the new credentials with the
+                            // confirmation failure so the caller can persist
+                            // them instead of dropping the only valid refresh
+                            // token.
+                            Err(SdkError::RestoreAfterRefresh {
+                                refreshed: Box::new(credentials),
+                                source: Box::new(error),
+                            })
+                        }
+                    },
+                    Err(error) => Err(error),
                 };
-                Ok(Ok(SdkSessionInfo {
-                    whoami,
-                    credentials,
-                }))
+                self.refresh_generation.fetch_add(1, Ordering::SeqCst);
+                outcome
             }
             Err(error) => Ok(Err(classify_refresh_error(&error))),
         }
@@ -3073,6 +3124,8 @@ mod tests {
             device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
             privacy_poisoned: AtomicBool::new(false),
             oauth_restore_attempted: AtomicBool::new(false),
+            refresh_lock: Arc::new(AsyncMutex::new(())),
+            refresh_generation: Arc::new(AtomicU64::new(0)),
         };
         let credentials = oauth_credentials("test-fixture-access-token", None);
         let error = reopened
@@ -3162,6 +3215,8 @@ mod tests {
             device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
             privacy_poisoned: AtomicBool::new(false),
             oauth_restore_attempted: AtomicBool::new(false),
+            refresh_lock: Arc::new(AsyncMutex::new(())),
+            refresh_generation: Arc::new(AtomicU64::new(0)),
         };
         (sdk, SdkTestDir(state_dir))
     }
@@ -3468,6 +3523,8 @@ mod tests {
             device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
             privacy_poisoned: AtomicBool::new(false),
             oauth_restore_attempted: AtomicBool::new(false),
+            refresh_lock: Arc::new(AsyncMutex::new(())),
+            refresh_generation: Arc::new(AtomicU64::new(0)),
         };
         LocalSdkHarness {
             sdk,
@@ -4320,6 +4377,247 @@ mod tests {
         }));
     }
 
+    struct RotatingRefreshState {
+        valid_refresh: String,
+        token_exchanges: usize,
+        delay_refresh_whoami: bool,
+    }
+
+    struct RotatingRefreshServer {
+        addr: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+        state: Arc<Mutex<RotatingRefreshState>>,
+        first_refresh_whoami: Arc<tokio::sync::Notify>,
+    }
+
+    impl RotatingRefreshServer {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .expect("bind rotating refresh mock server");
+            listener
+                .set_nonblocking(true)
+                .expect("make rotating refresh listener nonblocking");
+            let addr = listener.local_addr().expect("rotating refresh address");
+            let stop = Arc::new(AtomicBool::new(false));
+            let state = Arc::new(Mutex::new(RotatingRefreshState {
+                valid_refresh: "test-fixture-old-refresh".to_owned(),
+                token_exchanges: 0,
+                delay_refresh_whoami: false,
+            }));
+            let cond = Arc::new(std::sync::Condvar::new());
+            let first_refresh_whoami = Arc::new(tokio::sync::Notify::new());
+            let thread_stop = Arc::clone(&stop);
+            let thread_state = Arc::clone(&state);
+            let thread_cond = Arc::clone(&cond);
+            let thread_notify = Arc::clone(&first_refresh_whoami);
+            let handle = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let state = Arc::clone(&thread_state);
+                            let cond = Arc::clone(&thread_cond);
+                            let notify = Arc::clone(&thread_notify);
+                            std::thread::spawn(move || {
+                                serve_rotating_refresh_request(
+                                    stream, addr, &state, &cond, &notify,
+                                );
+                            });
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                handle: Some(handle),
+                state,
+                first_refresh_whoami,
+            }
+        }
+
+        fn valid_refresh_token(&self) -> String {
+            self.state.lock().unwrap().valid_refresh.clone()
+        }
+
+        fn token_exchanges(&self) -> usize {
+            self.state.lock().unwrap().token_exchanges
+        }
+    }
+
+    impl Drop for RotatingRefreshServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn serve_rotating_refresh_request(
+        mut stream: std::net::TcpStream,
+        addr: std::net::SocketAddr,
+        state: &Mutex<RotatingRefreshState>,
+        cond: &std::sync::Condvar,
+        first_refresh_whoami: &tokio::sync::Notify,
+    ) {
+        use std::io::Read;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(read) => {
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(position) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break position + 4;
+                    }
+                    if request.len() > 64 * 1024 {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+        let first_line = headers.lines().next().unwrap_or("");
+        let method = first_line.split_whitespace().next().unwrap_or("");
+        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+        let path = path.split('?').next().unwrap_or("/");
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while request.len() < header_end + content_length {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => request.extend_from_slice(&buffer[..read]),
+            }
+        }
+        let request_body = String::from_utf8_lossy(
+            &request[header_end..request.len().min(header_end + content_length)],
+        )
+        .into_owned();
+        let base = format!("http://{addr}");
+        let (status, body) = if path.ends_with("/versions") {
+            (
+                200,
+                r#"{"versions":["v1.11"],"unstable_features":{}}"#.to_owned(),
+            )
+        } else if path.ends_with("/whoami") {
+            let authorization = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_ascii_lowercase())
+                })
+                .unwrap_or_default();
+            let first_rotated_access = authorization
+                .strip_prefix("bearer ")
+                .is_some_and(|token| token == "test-fixture-access-1");
+            if first_rotated_access {
+                let mut guard = state.lock().unwrap();
+                if guard.delay_refresh_whoami {
+                    guard.delay_refresh_whoami = false;
+                    first_refresh_whoami.notify_one();
+                    let deadline = std::time::Instant::now() + Duration::from_millis(300);
+                    while guard.token_exchanges < 2 {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (next, _) = cond.wait_timeout(guard, remaining).unwrap();
+                        guard = next;
+                    }
+                }
+            }
+            (
+                200,
+                r#"{"user_id":"@alice:example.org","device_id":"LOCAL","is_guest":false}"#
+                    .to_owned(),
+            )
+        } else if path.ends_with("/keys/upload") {
+            (200, r#"{"one_time_key_counts":{}}"#.to_owned())
+        } else if path.ends_with("/keys/query") {
+            (200, r#"{"device_keys":{},"failures":{}}"#.to_owned())
+        } else if path.ends_with("/keys/claim") {
+            (200, r#"{"one_time_keys":{},"failures":{}}"#.to_owned())
+        } else if path.ends_with("/auth_metadata") {
+            let metadata = serde_json::json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/oauth/authorize"),
+                "token_endpoint": format!("{base}/oauth/token"),
+                "device_authorization_endpoint": format!("{base}/oauth/device"),
+                "registration_endpoint": format!("{base}/oauth/register"),
+                "revocation_endpoint": format!("{base}/oauth/revoke"),
+                "response_types_supported": ["code"],
+                "response_modes_supported": ["query", "fragment"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256"]
+            });
+            (200, metadata.to_string())
+        } else if method == "POST" && path.ends_with("/oauth/token") {
+            let refresh_token = request_body
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("refresh_token="))
+                .unwrap_or("");
+            let mut guard = state.lock().unwrap();
+            if refresh_token != guard.valid_refresh {
+                (400, r#"{"error":"invalid_grant"}"#.to_owned())
+            } else {
+                guard.token_exchanges += 1;
+                let generation = guard.token_exchanges;
+                let access_token = format!("test-fixture-access-{generation}");
+                let refresh_token = format!("test-fixture-refresh-{generation}");
+                guard.valid_refresh = refresh_token.clone();
+                if generation == 1 {
+                    guard.delay_refresh_whoami = true;
+                }
+                cond.notify_all();
+                (
+                    200,
+                    serde_json::json!({
+                        "access_token": access_token,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": refresh_token
+                    })
+                    .to_string(),
+                )
+            }
+        } else {
+            (200, "{}".to_owned())
+        };
+        let reason = match status {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            503 => "Service Unavailable",
+            _ => "Error",
+        };
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
     #[tokio::test]
     async fn sdk_double_restore_returns_typed_error_without_panicking() {
         let server = MockHomeserver::start_with_ignored_device_name_update(
@@ -4343,6 +4641,101 @@ mod tests {
                 .filter(|request| request.path.ends_with("/whoami"))
                 .count(),
             1
+        );
+
+        // Starting an OAuth login registers/auth data without a session; a
+        // later restore on that client must return the typed error instead of
+        // letting matrix-sdk panic on already-set auth data.
+        let oauth_server = ScriptedMockServer::start(Vec::new());
+        let (device_sdk, _device_temp) = fresh_local_sdk(oauth_server.addr).await;
+        let login = device_sdk
+            .start_device_code_login(None)
+            .await
+            .expect("device-code login starts");
+        assert!(device_sdk.client.oauth().client_id().is_some());
+        assert!(device_sdk.client.session_meta().is_none());
+        drop(login);
+        let error = device_sdk
+            .restore_oauth_session(&oauth_credentials("test-fixture-access-token", None), 3)
+            .await
+            .expect_err("restore after OAuth registration must not panic");
+        assert!(matches!(error, SdkError::SessionAlreadyRestored));
+        assert_eq!(
+            oauth_server
+                .requests()
+                .iter()
+                .filter(|request| request.path.ends_with("/whoami"))
+                .count(),
+            0
+        );
+
+        let (browser_sdk, _browser_temp) = fresh_local_sdk(oauth_server.addr).await;
+        let login = browser_sdk
+            .start_browser_pkce_login("https://app.example.org/callback", None, None)
+            .await
+            .expect("browser PKCE login starts");
+        assert!(browser_sdk.client.oauth().client_id().is_some());
+        assert!(browser_sdk.client.session_meta().is_none());
+        drop(login);
+        let error = browser_sdk
+            .restore_oauth_session(&oauth_credentials("test-fixture-access-token", None), 4)
+            .await
+            .expect_err("restore after browser PKCE registration must not panic");
+        assert!(matches!(error, SdkError::SessionAlreadyRestored));
+        assert_eq!(
+            oauth_server
+                .requests()
+                .iter()
+                .filter(|request| request.path.ends_with("/whoami"))
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_concurrent_refresh_keeps_returned_refresh_token_fresh() {
+        let server = RotatingRefreshServer::start();
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let credentials =
+            oauth_credentials("test-fixture-old-access", Some("test-fixture-old-refresh"));
+        sdk.restore_oauth_session(&credentials, 1)
+            .await
+            .expect("restore succeeds");
+        let barrier = tokio::sync::Barrier::new(2);
+        let first_refresh_whoami = &server.first_refresh_whoami;
+        let (first, second) = tokio::join!(
+            async {
+                barrier.wait().await;
+                sdk.refresh_oauth_session_async(2).await
+            },
+            async {
+                barrier.wait().await;
+                first_refresh_whoami.notified().await;
+                sdk.refresh_oauth_session_async(3).await
+            },
+        );
+        let first = first
+            .expect("first refresh call")
+            .expect("first refresh succeeds");
+        let second = second
+            .expect("second refresh call")
+            .expect("second refresh succeeds");
+        let current_refresh = server.valid_refresh_token();
+        assert_ne!(current_refresh.as_str(), "test-fixture-old-refresh");
+        assert_eq!(
+            first.credentials.refresh_token.as_deref(),
+            Some(current_refresh.as_str()),
+            "first concurrent refresh returned a consumed refresh token"
+        );
+        assert_eq!(
+            second.credentials.refresh_token.as_deref(),
+            Some(current_refresh.as_str()),
+            "second concurrent refresh returned a consumed refresh token"
+        );
+        assert_eq!(
+            server.token_exchanges(),
+            1,
+            "concurrent refresh waiters should share one token exchange"
         );
     }
 

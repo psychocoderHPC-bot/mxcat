@@ -2010,6 +2010,96 @@ mod production {
         cancel: CancellationToken,
     }
 
+    struct InboundControl {
+        cancel: CancellationToken,
+        epoch: u64,
+    }
+
+    /// Owns one checked-out inbound receiver while waiting for the next event
+    /// without holding the receiver-slot mutex across `recv().await`.
+    struct InboundReceiverGuard {
+        inbound_rx: Arc<Mutex<Option<mpsc::Receiver<SyncLoopEvent>>>>,
+        inbound_control: Arc<StdMutex<InboundControl>>,
+        rx: Option<mpsc::Receiver<SyncLoopEvent>>,
+        cancel: CancellationToken,
+        epoch: u64,
+    }
+
+    impl InboundReceiverGuard {
+        fn receiver(&mut self) -> &mut mpsc::Receiver<SyncLoopEvent> {
+            self.rx.as_mut().expect("inbound receiver present")
+        }
+
+        /// Returns the checked-out receiver only once the caller already holds
+        /// the slot lock. Keeping the receiver in the guard until then means
+        /// cancellation while waiting for the lock cannot drop it.
+        fn restore_into(&mut self, slot: &mut Option<mpsc::Receiver<SyncLoopEvent>>) {
+            let Some(rx) = self.rx.take() else {
+                return;
+            };
+            let control = self
+                .inbound_control
+                .lock()
+                .expect("inbound control mutex poisoned");
+            if control.epoch == self.epoch && !self.cancel.is_cancelled() && slot.is_none() {
+                *slot = Some(rx);
+            }
+        }
+
+        async fn restore(mut self) {
+            if self.rx.is_none() {
+                return;
+            }
+            let inbound_rx = Arc::clone(&self.inbound_rx);
+            let mut slot = inbound_rx.lock().await;
+            self.restore_into(&mut slot);
+        }
+    }
+
+    impl Drop for InboundReceiverGuard {
+        fn drop(&mut self) {
+            if self.rx.is_none() {
+                return;
+            }
+            // Prefer synchronous restore so an immediate following
+            // next_inbound or poison drain observes the receiver without
+            // waiting for a spawned task.
+            let inbound_rx = Arc::clone(&self.inbound_rx);
+            if let Ok(mut slot) = inbound_rx.try_lock() {
+                self.restore_into(&mut slot);
+                return;
+            }
+            let Some(rx) = self.rx.take() else {
+                return;
+            };
+            let inbound_rx = self.inbound_rx.clone();
+            let inbound_control = self.inbound_control.clone();
+            let cancel = self.cancel.clone();
+            let epoch = self.epoch;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    return_inbound_rx(inbound_rx, inbound_control, rx, cancel, epoch).await;
+                });
+            }
+        }
+    }
+
+    async fn return_inbound_rx(
+        inbound_rx: Arc<Mutex<Option<mpsc::Receiver<SyncLoopEvent>>>>,
+        inbound_control: Arc<StdMutex<InboundControl>>,
+        rx: mpsc::Receiver<SyncLoopEvent>,
+        cancel: CancellationToken,
+        epoch: u64,
+    ) {
+        let mut slot = inbound_rx.lock().await;
+        let control = inbound_control
+            .lock()
+            .expect("inbound control mutex poisoned");
+        if control.epoch == epoch && !cancel.is_cancelled() && slot.is_none() {
+            *slot = Some(rx);
+        }
+    }
+
     struct ActiveProductionVerification {
         device: String,
         key_fingerprint: Option<String>,
@@ -2049,17 +2139,91 @@ mod production {
         }
     }
 
+    const VERIFICATION_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+
+    trait VerificationCancelTarget: Send + 'static {
+        fn cancel_verification(
+            &mut self,
+        ) -> impl std::future::Future<Output = Result<(), SdkError>> + Send;
+    }
+
+    impl VerificationCancelTarget for SdkVerification {
+        fn cancel_verification(
+            &mut self,
+        ) -> impl std::future::Future<Output = Result<(), SdkError>> + Send {
+            self.cancel()
+        }
+    }
+
+    async fn bounded_verification_cancel<T>(
+        handle: &Arc<Mutex<T>>,
+    ) -> Result<Result<(), SdkError>, tokio::time::error::Elapsed>
+    where
+        T: VerificationCancelTarget,
+    {
+        tokio::time::timeout(VERIFICATION_CANCEL_TIMEOUT, async {
+            let mut verification = handle.lock().await;
+            verification.cancel_verification().await
+        })
+        .await
+    }
+
+    async fn cancel_verification_entry<T>(verification_id: String, handle: Arc<Mutex<T>>)
+    where
+        T: VerificationCancelTarget,
+    {
+        let attempt = bounded_verification_cancel(&handle).await;
+        match attempt {
+            Ok(Ok(())) => {
+                tracing::debug!(
+                    verification_id = %verification_id,
+                    "cancelled active Matrix verification during lifecycle change"
+                );
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    verification_id = %verification_id,
+                    %error,
+                    "failed to cancel active Matrix verification during lifecycle change"
+                );
+            }
+            Err(_) => {
+                tracing::debug!(
+                    verification_id = %verification_id,
+                    "timed out cancelling active Matrix verification; retrying when handle is available"
+                );
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {
+                        match bounded_verification_cancel(&handle).await {
+                            Ok(Ok(())) => {
+                                tracing::debug!(
+                                    verification_id = %verification_id,
+                                    "cancelled active Matrix verification after retry"
+                                );
+                            }
+                            Ok(Err(error)) => {
+                                tracing::debug!(
+                                    verification_id = %verification_id,
+                                    %error,
+                                    "retried Matrix verification cancellation failed"
+                                );
+                            }
+                            Err(_) => {
+                                tracing::debug!(
+                                    verification_id = %verification_id,
+                                    "timed out retrying Matrix verification cancellation; abandoning cancellation"
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
     async fn cancel_verification_entries(entries: Vec<(String, Arc<Mutex<SdkVerification>>)>) {
         for (verification_id, handle) in entries {
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                let mut verification = handle.lock().await;
-                let _ = verification.cancel().await;
-            })
-            .await;
-            tracing::debug!(
-                verification_id = %verification_id,
-                "cancelled active Matrix verification during lifecycle change"
-            );
+            cancel_verification_entry(verification_id, handle).await;
         }
     }
 
@@ -2071,9 +2235,12 @@ mod production {
             ..
         } = pending;
         cancel.cancel();
-        if tokio::time::timeout(Duration::from_millis(500), &mut task)
-            .await
-            .is_err()
+        // A poll_login task may already have been joined (output consumed)
+        // before cleanup ran; polling a completed JoinHandle again panics.
+        if !task.is_finished()
+            && tokio::time::timeout(Duration::from_millis(500), &mut task)
+                .await
+                .is_err()
         {
             task.abort();
             let _ = task.await;
@@ -2083,6 +2250,77 @@ mod production {
         // it before dropping the client; an unauthenticated client returns
         // immediately without network I/O.
         let _ = tokio::time::timeout(Duration::from_secs(2), sdk.logout()).await;
+    }
+
+    /// Owns the pending login removed from the slot while poll_login performs
+    /// awaits. Dropping it without disarming spawns detached cleanup so a
+    /// cancelled poll cannot leak an authenticated SDK session or stale active
+    /// cancel token.
+    struct PendingLoginCleanupGuard {
+        pending: Option<ProductionPendingLogin>,
+        active_login_cancel: Arc<Mutex<Option<ActiveLogin>>>,
+        #[cfg(test)]
+        pending_login_logout_calls: Arc<AtomicU64>,
+    }
+
+    impl PendingLoginCleanupGuard {
+        fn new(inner: &ProductionInner, pending: ProductionPendingLogin) -> Self {
+            Self {
+                pending: Some(pending),
+                active_login_cancel: inner.active_login_cancel.clone(),
+                #[cfg(test)]
+                pending_login_logout_calls: inner.pending_login_logout_calls.clone(),
+            }
+        }
+
+        fn pending(&self) -> &ProductionPendingLogin {
+            self.pending.as_ref().expect("pending login present")
+        }
+
+        fn pending_mut(&mut self) -> &mut ProductionPendingLogin {
+            self.pending.as_mut().expect("pending login present")
+        }
+
+        fn disarm(&mut self) -> ProductionPendingLogin {
+            self.pending.take().expect("pending login present")
+        }
+    }
+
+    impl Drop for PendingLoginCleanupGuard {
+        fn drop(&mut self) {
+            let Some(pending) = self.pending.take() else {
+                return;
+            };
+            pending.cancel.cancel();
+            let active_login_cancel = self.active_login_cancel.clone();
+            #[cfg(test)]
+            let pending_login_logout_calls = self.pending_login_logout_calls.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    {
+                        let mut active = active_login_cancel.lock().await;
+                        if active
+                            .as_ref()
+                            .is_some_and(|entry| entry.cancel.is_cancelled())
+                        {
+                            active.take();
+                        }
+                    }
+                    cleanup_pending_login(pending).await;
+                    #[cfg(test)]
+                    pending_login_logout_calls.fetch_add(1, Ordering::SeqCst);
+                });
+            } else {
+                pending.task.abort();
+                if let Ok(mut active) = active_login_cancel.try_lock()
+                    && active
+                        .as_ref()
+                        .is_some_and(|entry| entry.cancel.is_cancelled())
+                {
+                    active.take();
+                }
+            }
+        }
     }
 
     /// Fail-closed rollback for an install that started tearing down the
@@ -2141,8 +2379,10 @@ mod production {
         /// the pending-flow mutex across awaits, while still letting
         /// `cancel_login` cancel an in-flight poll through the active token.
         login_op_lock: Mutex<()>,
-        active_login_cancel: Mutex<Option<ActiveLogin>>,
-        inbound_rx: Mutex<Option<mpsc::Receiver<SyncLoopEvent>>>,
+        active_login_cancel: Arc<Mutex<Option<ActiveLogin>>>,
+        inbound_rx: Arc<Mutex<Option<mpsc::Receiver<SyncLoopEvent>>>>,
+        inbound_control: Arc<StdMutex<InboundControl>>,
+        inbound_wait_lock: Mutex<()>,
         sync_task: Mutex<Option<SyncLoopHandle>>,
         privacy_poisoned: AtomicBool,
         install_lock: Mutex<()>,
@@ -2185,8 +2425,13 @@ mod production {
                 login_store: Mutex::new(None),
                 pending_login: Mutex::new(None),
                 login_op_lock: Mutex::new(()),
-                active_login_cancel: Mutex::new(None),
-                inbound_rx: Mutex::new(None),
+                active_login_cancel: Arc::new(Mutex::new(None)),
+                inbound_rx: Arc::new(Mutex::new(None)),
+                inbound_control: Arc::new(StdMutex::new(InboundControl {
+                    cancel: CancellationToken::new(),
+                    epoch: 0,
+                })),
+                inbound_wait_lock: Mutex::new(()),
                 sync_task: Mutex::new(None),
                 privacy_poisoned: AtomicBool::new(false),
                 install_lock: Mutex::new(()),
@@ -2270,7 +2515,39 @@ mod production {
             if let Some(handle) = self.sync_task.lock().await.take() {
                 handle.shutdown().await;
             }
-            *self.inbound_rx.lock().await = None;
+            let mut slot = self.inbound_rx.lock().await;
+            *slot = None;
+            let mut control = self
+                .inbound_control
+                .lock()
+                .expect("inbound control mutex poisoned");
+            control.cancel.cancel();
+            control.epoch = control.epoch.wrapping_add(1);
+            control.cancel = CancellationToken::new();
+        }
+
+        async fn checkout_inbound_rx(&self) -> Result<InboundReceiverGuard, EngineError> {
+            let mut slot = self.inbound_rx.lock().await;
+            let Some(rx) = slot.take() else {
+                return Err(EngineError::BackendUnavailable(
+                    "no live Matrix session is attached".into(),
+                ));
+            };
+            let control = self
+                .inbound_control
+                .lock()
+                .expect("inbound control mutex poisoned");
+            let cancel = control.cancel.clone();
+            let epoch = control.epoch;
+            drop(control);
+            drop(slot);
+            Ok(InboundReceiverGuard {
+                inbound_rx: self.inbound_rx.clone(),
+                inbound_control: self.inbound_control.clone(),
+                rx: Some(rx),
+                cancel,
+                epoch,
+            })
         }
 
         fn take_verifications(
@@ -2868,31 +3145,37 @@ mod production {
                 Ok(Ok(info)) => {
                     let pending = guard.take().expect("pending login present");
                     drop(guard);
-                    let cancel = pending.cancel.clone();
-                    let _ = pending.task.await;
+                    let mut pending = PendingLoginCleanupGuard::new(self, pending);
+                    let cancel = pending.pending().cancel.clone();
+                    let _ = (&mut pending.pending_mut().task).await;
                     if cancel.is_cancelled() {
-                        let _ = pending.sdk.logout().await;
+                        let old = pending.disarm();
+                        self.discard_pending_login(old).await;
                         return Ok(LoginPollOutcome::Failed("login was cancelled".into()));
                     }
                     let own_user = info.whoami.user_id.clone();
                     let Some(own_device) = info.whoami.device_id.clone() else {
-                        let _ = pending.sdk.logout().await;
+                        let old = pending.disarm();
+                        self.discard_pending_login(old).await;
                         return Ok(LoginPollOutcome::AccountMismatch);
                     };
-                    let matches = own_user == pending.expected_user
+                    let matches = own_user == pending.pending().expected_user
                         && !info.whoami.is_guest
                         && pending
+                            .pending()
                             .expected_device
                             .as_ref()
                             .is_none_or(|expected| *expected == own_device);
                     if !matches {
-                        let _ = pending.sdk.logout().await;
+                        let old = pending.disarm();
+                        self.discard_pending_login(old).await;
                         return Ok(LoginPollOutcome::AccountMismatch);
                     }
-                    if let Some(device_name) = &pending.device_name {
+                    if let Some(device_name) = pending.pending().device_name.clone() {
                         match pending
+                            .pending()
                             .sdk
-                            .set_own_device_display_name(&own_device, device_name)
+                            .set_own_device_display_name(&own_device, &device_name)
                             .await
                         {
                             Ok(()) => {
@@ -2914,14 +3197,17 @@ mod production {
                         }
                     }
                     if cancel.is_cancelled() {
-                        let _ = pending.sdk.logout().await;
+                        let old = pending.disarm();
+                        self.discard_pending_login(old).await;
                         return Ok(LoginPollOutcome::Failed("login was cancelled".into()));
                     }
                     let credentials =
-                        match stored_from_sdk_session(&info, now_ms, &pending.homeserver) {
+                        match stored_from_sdk_session(&info, now_ms, &pending.pending().homeserver)
+                        {
                             Ok(credentials) => credentials,
                             Err(error) => {
-                                let _ = pending.sdk.logout().await;
+                                let old = pending.disarm();
+                                self.discard_pending_login(old).await;
                                 return Err(error);
                             }
                         };
@@ -2931,7 +3217,7 @@ mod production {
                         is_guest: info.whoami.is_guest,
                     };
                     let session = match self
-                        .install_live(pending.sdk.clone(), own_user, own_device)
+                        .install_live(pending.pending().sdk.clone(), own_user, own_device)
                         .await
                     {
                         Ok(session) => session,
@@ -2941,14 +3227,17 @@ mod production {
                             // release it rather than leaking an orphan session.
                             #[cfg(test)]
                             self.install_failure_cleanups.fetch_add(1, Ordering::SeqCst);
-                            let _ = pending.sdk.logout().await;
+                            let old = pending.disarm();
+                            self.discard_pending_login(old).await;
                             return Err(error);
                         }
                     };
                     if cancel.is_cancelled() {
                         let _ = self.logout_session(&session).await;
+                        let _ = pending.disarm();
                         return Ok(LoginPollOutcome::Failed("login was cancelled".into()));
                     }
+                    let _ = pending.disarm();
                     Ok(LoginPollOutcome::Success {
                         confirmation,
                         credentials,
@@ -3519,6 +3808,7 @@ mod production {
 
         pub fn next_inbound<'a>(&'a self) -> BackendFuture<'a, Option<InboundEvent>> {
             Box::pin(async move {
+                let _inbound_wait = self.inbound_wait_lock.lock().await;
                 let poisoned = self.privacy_poisoned.load(Ordering::SeqCst)
                     || self
                         .live_snapshot()
@@ -3561,135 +3851,147 @@ mod production {
                             .into(),
                     ));
                 }
-                loop {
-                    let loop_event = {
-                        let mut rx_guard = self.inbound_rx.lock().await;
-                        let Some(rx) = rx_guard.as_mut() else {
-                            return Err(EngineError::BackendUnavailable(
+                let mut inbound = self.checkout_inbound_rx().await?;
+                let cancel = inbound.cancel.clone();
+                let outcome = self.next_inbound_event(inbound.receiver(), &cancel).await;
+                inbound.restore().await;
+                outcome
+            })
+        }
+
+        async fn next_inbound_event(
+            &self,
+            rx: &mut mpsc::Receiver<SyncLoopEvent>,
+            cancel: &CancellationToken,
+        ) -> Result<Option<InboundEvent>, EngineError> {
+            loop {
+                let loop_event = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return Err(EngineError::BackendUnavailable(
+                            "no live Matrix session is attached".into(),
+                        ));
+                    }
+                    event = rx.recv() => match event {
+                        Some(event) => event,
+                        None => return Ok(None),
+                    },
+                };
+                match loop_event {
+                    SyncLoopEvent::Control(control) => {
+                        return self.deliver_control_event(control).await.map(Some);
+                    }
+                    SyncLoopEvent::Inbound(event) => {
+                        let event_type = event.event_type.clone();
+                        let sender_device = event
+                            .encryption
+                            .as_ref()
+                            .map(|metadata| metadata.sender_device_id.as_str().to_owned());
+                        tracing::debug!(
+                            event_type = %event_type,
+                            sender_device = ?sender_device,
+                            "received encrypted to-device event"
+                        );
+                        let live = self.live_snapshot().ok_or_else(|| {
+                            EngineError::BackendUnavailable(
                                 "no live Matrix session is attached".into(),
-                            ));
-                        };
-                        match rx.recv().await {
-                            Some(event) => event,
-                            None => return Ok(None),
-                        }
-                    };
-                    match loop_event {
-                        SyncLoopEvent::Control(control) => {
-                            return self.deliver_control_event(control).await.map(Some);
-                        }
-                        SyncLoopEvent::Inbound(event) => {
-                            let event_type = event.event_type.clone();
-                            let sender_device = event
-                                .encryption
-                                .as_ref()
-                                .map(|metadata| metadata.sender_device_id.as_str().to_owned());
-                            tracing::debug!(
-                                event_type = %event_type,
-                                sender_device = ?sender_device,
-                                "received encrypted to-device event"
-                            );
-                            let live = self.live_snapshot().ok_or_else(|| {
-                                EngineError::BackendUnavailable(
-                                    "no live Matrix session is attached".into(),
-                                )
-                            })?;
-                            let directory = live.directory_snapshot();
-                            let now = crate::engine::proto::now_ms();
-                            if event.event_type == EVENT_TYPE_ENROLLMENT {
-                                let decoded = {
-                                    let mut signaling =
-                                        live.signaling.lock().expect("signaling mutex poisoned");
-                                    match signaling.receive_enrollment(&directory, event, now) {
-                                        Ok(decoded) => {
-                                            tracing::debug!(
-                                                sender_device = %decoded.sender.device_id().as_str(),
-                                                kind = decoded.envelope.kind.as_str(),
-                                                approved = decoded.sender.approved(),
-                                                "received enrollment message"
-                                            );
-                                            decoded
-                                        }
-                                        Err(reason) => {
-                                            tracing::debug!(
-                                                %reason,
-                                                event_type = %event_type,
-                                                sender_device = ?sender_device,
-                                                "rejected inbound enrollment event"
-                                            );
-                                            continue;
-                                        }
-                                    }
-                                };
-                                let sender = decoded.sender;
-                                let sender_device = sender.device_id().as_str().to_owned();
-                                let sender_key = sender.key().as_str().to_owned();
-                                let sender_key_fingerprint = sender.key_sha256();
-                                return Ok(Some(InboundEvent::Enrollment(InboundEnrollment {
-                                    sender_device,
-                                    sender_key,
-                                    sender_key_fingerprint,
-                                    verified: true,
-                                    message: decoded.envelope,
-                                })));
-                            }
-                            if event.event_type != EVENT_TYPE_SIGNAL {
-                                tracing::debug!(
-                                    event_type = %event_type,
-                                    sender_device = ?sender_device,
-                                    "ignoring inbound event outside signal and enrollment families"
-                                );
-                                continue;
-                            }
+                            )
+                        })?;
+                        let directory = live.directory_snapshot();
+                        let now = crate::engine::proto::now_ms();
+                        if event.event_type == EVENT_TYPE_ENROLLMENT {
                             let decoded = {
                                 let mut signaling =
                                     live.signaling.lock().expect("signaling mutex poisoned");
-                                match signaling.receive_protocol(&directory, event, now) {
-                                    Ok(decoded) => decoded,
+                                match signaling.receive_enrollment(&directory, event, now) {
+                                    Ok(decoded) => {
+                                        tracing::debug!(
+                                            sender_device = %decoded.sender.device_id().as_str(),
+                                            kind = decoded.envelope.kind.as_str(),
+                                            approved = decoded.sender.approved(),
+                                            "received enrollment message"
+                                        );
+                                        decoded
+                                    }
                                     Err(reason) => {
                                         tracing::debug!(
                                             %reason,
                                             event_type = %event_type,
                                             sender_device = ?sender_device,
-                                            "rejected inbound protocol event"
+                                            "rejected inbound enrollment event"
                                         );
                                         continue;
                                     }
                                 }
                             };
-                            let kind = decoded.envelope.kind;
-                            let message = match envelope_to_message(decoded.envelope) {
-                                Ok(message) => message,
-                                Err(error) => {
+                            let sender = decoded.sender;
+                            let sender_device = sender.device_id().as_str().to_owned();
+                            let sender_key = sender.key().as_str().to_owned();
+                            let sender_key_fingerprint = sender.key_sha256();
+                            return Ok(Some(InboundEvent::Enrollment(InboundEnrollment {
+                                sender_device,
+                                sender_key,
+                                sender_key_fingerprint,
+                                verified: true,
+                                message: decoded.envelope,
+                            })));
+                        }
+                        if event.event_type != EVENT_TYPE_SIGNAL {
+                            tracing::debug!(
+                                event_type = %event_type,
+                                sender_device = ?sender_device,
+                                "ignoring inbound event outside signal and enrollment families"
+                            );
+                            continue;
+                        }
+                        let decoded = {
+                            let mut signaling =
+                                live.signaling.lock().expect("signaling mutex poisoned");
+                            match signaling.receive_protocol(&directory, event, now) {
+                                Ok(decoded) => decoded,
+                                Err(reason) => {
                                     tracing::debug!(
-                                        sender_device = %decoded.sender.device_id().as_str(),
-                                        kind = kind_name(kind),
-                                        %error,
-                                        "rejected inbound protocol envelope"
+                                        %reason,
+                                        event_type = %event_type,
+                                        sender_device = ?sender_device,
+                                        "rejected inbound protocol event"
                                     );
                                     continue;
                                 }
-                            };
-                            let sender = decoded.sender;
-                            tracing::debug!(
-                                sender_device = %sender.device_id().as_str(),
-                                kind = message.kind.as_str(),
-                                approved = sender.approved(),
-                                "received protocol message"
-                            );
-                            let key = sender.key();
-                            return Ok(Some(InboundEvent::Protocol(InboundProtocol {
-                                sender_device: sender.device_id().as_str().to_owned(),
-                                sender_key: key.as_str().to_owned(),
-                                sender_key_fingerprint: sender.key_sha256(),
-                                verified: true,
-                                approved: sender.approved(),
-                                message,
-                            })));
-                        }
+                            }
+                        };
+                        let kind = decoded.envelope.kind;
+                        let message = match envelope_to_message(decoded.envelope) {
+                            Ok(message) => message,
+                            Err(error) => {
+                                tracing::debug!(
+                                    sender_device = %decoded.sender.device_id().as_str(),
+                                    kind = kind_name(kind),
+                                    %error,
+                                    "rejected inbound protocol envelope"
+                                );
+                                continue;
+                            }
+                        };
+                        let sender = decoded.sender;
+                        tracing::debug!(
+                            sender_device = %sender.device_id().as_str(),
+                            kind = message.kind.as_str(),
+                            approved = sender.approved(),
+                            "received protocol message"
+                        );
+                        let key = sender.key();
+                        return Ok(Some(InboundEvent::Protocol(InboundProtocol {
+                            sender_device: sender.device_id().as_str().to_owned(),
+                            sender_key: key.as_str().to_owned(),
+                            sender_key_fingerprint: sender.key_sha256(),
+                            verified: true,
+                            approved: sender.approved(),
+                            message,
+                        })));
                     }
                 }
-            })
+            }
         }
 
         async fn fetch_turn_wire_with_refresh(
@@ -3823,18 +4125,21 @@ mod production {
                 .remove(verification_id);
         }
 
-        async fn remove_and_cancel_verification(&self, verification_id: &str) {
+        async fn remove_and_cancel_verification(
+            &self,
+            verification_id: &str,
+            fallback_handle: Option<&Arc<Mutex<SdkVerification>>>,
+        ) {
             let entry = self
                 .verifications
                 .lock()
                 .expect("verifications mutex poisoned")
                 .remove(verification_id);
-            if let Some(entry) = entry {
-                let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                    let mut verification = entry.handle.lock().await;
-                    let _ = verification.cancel().await;
-                })
-                .await;
+            let handle = entry
+                .map(|entry| entry.handle)
+                .or_else(|| fallback_handle.cloned());
+            if let Some(handle) = handle {
+                cancel_verification_entry(verification_id.to_owned(), handle).await;
             }
         }
 
@@ -3888,11 +4193,7 @@ mod production {
                         .is_some_and(|current| current.generation == live.generation)
                 };
                 if !live_is_current(self) {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                        let mut verification = entry.handle.lock().await;
-                        let _ = verification.cancel().await;
-                    })
-                    .await;
+                    cancel_verification_entry(flow_id.clone(), entry.handle.clone()).await;
                     return Err(EngineError::LoginRequired(
                         "Matrix session changed while SAS verification was starting; verify again"
                             .into(),
@@ -3903,7 +4204,7 @@ mod production {
                     .expect("verifications mutex poisoned")
                     .insert(flow_id.clone(), entry);
                 if !live_is_current(self) {
-                    self.remove_and_cancel_verification(&flow_id).await;
+                    self.remove_and_cancel_verification(&flow_id, None).await;
                     return Err(EngineError::LoginRequired(
                         "Matrix session changed while SAS verification was starting; verify again"
                             .into(),
@@ -3920,7 +4221,8 @@ mod production {
             Box::pin(async move {
                 let entry = self.verification_entry(&verification_id)?;
                 if let Err(error) = self.validate_verification_binding(&entry) {
-                    self.remove_and_cancel_verification(&verification_id).await;
+                    self.remove_and_cancel_verification(&verification_id, Some(&entry.handle))
+                        .await;
                     return Err(error);
                 }
                 let poll_result = {
@@ -3930,12 +4232,14 @@ mod production {
                 let matrix_snapshot = match poll_result {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
-                        self.remove_and_cancel_verification(&verification_id).await;
+                        self.remove_and_cancel_verification(&verification_id, Some(&entry.handle))
+                            .await;
                         return Err(map_verification_error(error));
                     }
                 };
                 if let Err(error) = self.validate_verification_binding(&entry) {
-                    self.remove_and_cancel_verification(&verification_id).await;
+                    self.remove_and_cancel_verification(&verification_id, Some(&entry.handle))
+                        .await;
                     return Err(error);
                 }
                 let terminal = matrix_snapshot.is_terminal();
@@ -3945,7 +4249,8 @@ mod production {
                 );
                 let snapshot = map_matrix_verification(&entry.device, matrix_snapshot);
                 if cancelled {
-                    self.remove_and_cancel_verification(&verification_id).await;
+                    self.remove_and_cancel_verification(&verification_id, Some(&entry.handle))
+                        .await;
                 } else if terminal {
                     self.remove_verification(&verification_id);
                 }
@@ -3960,7 +4265,8 @@ mod production {
             Box::pin(async move {
                 let entry = self.verification_entry(&verification_id)?;
                 if let Err(error) = self.validate_verification_binding(&entry) {
-                    self.remove_and_cancel_verification(&verification_id).await;
+                    self.remove_and_cancel_verification(&verification_id, Some(&entry.handle))
+                        .await;
                     return Err(error);
                 }
                 let confirm_result = {
@@ -3970,12 +4276,14 @@ mod production {
                 let matrix_snapshot = match confirm_result {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
-                        self.remove_and_cancel_verification(&verification_id).await;
+                        self.remove_and_cancel_verification(&verification_id, Some(&entry.handle))
+                            .await;
                         return Err(map_verification_error(error));
                     }
                 };
                 if let Err(error) = self.validate_verification_binding(&entry) {
-                    self.remove_and_cancel_verification(&verification_id).await;
+                    self.remove_and_cancel_verification(&verification_id, Some(&entry.handle))
+                        .await;
                     return Err(error);
                 }
                 let terminal = matrix_snapshot.is_terminal();
@@ -3985,7 +4293,8 @@ mod production {
                 );
                 let snapshot = map_matrix_verification(&entry.device, matrix_snapshot);
                 if cancelled {
-                    self.remove_and_cancel_verification(&verification_id).await;
+                    self.remove_and_cancel_verification(&verification_id, Some(&entry.handle))
+                        .await;
                 } else if terminal {
                     self.remove_verification(&verification_id);
                 }
@@ -4000,7 +4309,8 @@ mod production {
             Box::pin(async move {
                 let entry = self.verification_entry(&verification_id)?;
                 if let Err(error) = self.validate_verification_binding(&entry) {
-                    self.remove_and_cancel_verification(&verification_id).await;
+                    self.remove_and_cancel_verification(&verification_id, Some(&entry.handle))
+                        .await;
                     return Err(error);
                 }
                 let _guard = VerificationFlowGuard {
@@ -4019,8 +4329,8 @@ mod production {
                     }
                     Err(error) => {
                         self.remove_verification(&verification_id);
-                        let mut verification = entry.handle.lock().await;
-                        let _ = verification.cancel().await;
+                        cancel_verification_entry(verification_id.clone(), entry.handle.clone())
+                            .await;
                         Err(map_verification_error(error))
                     }
                 }
@@ -4029,15 +4339,8 @@ mod production {
 
         pub fn verification_cancel<'a>(&'a self, verification_id: String) -> BackendFuture<'a, ()> {
             Box::pin(async move {
-                let entry = self
-                    .verifications
-                    .lock()
-                    .expect("verifications mutex poisoned")
-                    .remove(&verification_id);
-                if let Some(entry) = entry {
-                    let mut verification = entry.handle.lock().await;
-                    let _ = verification.cancel().await;
-                }
+                self.remove_and_cancel_verification(&verification_id, None)
+                    .await;
                 Ok(())
             })
         }
@@ -4354,6 +4657,11 @@ mod production {
             }
             if let Ok(mut slot) = self.inbound_rx.try_lock() {
                 *slot = None;
+            }
+            if let Ok(mut control) = self.inbound_control.lock() {
+                control.cancel.cancel();
+                control.epoch = control.epoch.wrapping_add(1);
+                control.cancel = CancellationToken::new();
             }
             if let Ok(mut slot) = self.pending_login.try_lock()
                 && let Some(pending) = slot.take()
@@ -5881,6 +6189,350 @@ mod production {
             drop(inner);
             drop(live);
             let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
+        async fn stop_sync_completes_while_next_inbound_waits() {
+            let inner = Arc::new(ProductionInner::new());
+            let (tx, rx) = mpsc::channel(4);
+            *inner.inbound_rx.lock().await = Some(rx);
+            let waiter_inner = inner.clone();
+            let waiter = tokio::spawn(async move { waiter_inner.next_inbound().await });
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if inner.inbound_rx.lock().await.is_none() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("next_inbound must check out the receiver before waiting");
+            tokio::time::timeout(Duration::from_secs(1), inner.stop_sync())
+                .await
+                .expect("stop_sync must not deadlock against a waiting next_inbound");
+            let result = tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("inbound waiter must wake after stop_sync")
+                .expect("waiter join");
+            assert!(matches!(result, Err(EngineError::BackendUnavailable(_))));
+            drop(tx);
+            drop(inner);
+        }
+
+        #[tokio::test]
+        async fn cancelled_next_inbound_returns_receiver_for_following_wait() {
+            let inner = Arc::new(ProductionInner::new());
+            let (tx, rx) = mpsc::channel(4);
+            *inner.inbound_rx.lock().await = Some(rx);
+            let waiter_inner = inner.clone();
+            let waiter = tokio::spawn(async move { waiter_inner.next_inbound().await });
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if inner.inbound_rx.lock().await.is_none() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("next_inbound must check out the receiver before waiting");
+            waiter.abort();
+            let _ = waiter.await;
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if inner.inbound_rx.lock().await.is_some() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("aborted next_inbound must restore the checked-out receiver");
+            tx.send(SyncLoopEvent::Control(SyncControl::TrustRefreshed))
+                .await
+                .unwrap();
+            let event = inner
+                .next_inbound()
+                .await
+                .expect("restored receiver stays usable")
+                .expect("queued control event present");
+            assert!(matches!(
+                event,
+                InboundEvent::Sync(SyncControl::TrustRefreshed)
+            ));
+            drop(tx);
+            drop(inner);
+        }
+
+        #[tokio::test]
+        async fn aborted_next_inbound_restores_receiver_without_slot_polling() {
+            let inner = Arc::new(ProductionInner::new());
+            let (tx, rx) = mpsc::channel(4);
+            *inner.inbound_rx.lock().await = Some(rx);
+            let waiter_inner = inner.clone();
+            let waiter = tokio::spawn(async move { waiter_inner.next_inbound().await });
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if inner.inbound_rx.lock().await.is_none() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("next_inbound must check out the receiver before waiting");
+            waiter.abort();
+            let _ = waiter.await;
+            // Do not poll the receiver slot: Drop must synchronously put the
+            // receiver back before the next call can check it out.
+            tx.send(SyncLoopEvent::Control(SyncControl::TrustRefreshed))
+                .await
+                .unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(1), inner.next_inbound())
+                .await
+                .expect("next_inbound must not wait for an asynchronous restore task")
+                .expect("restored receiver stays usable")
+                .expect("queued control event present");
+            assert!(matches!(
+                event,
+                InboundEvent::Sync(SyncControl::TrustRefreshed)
+            ));
+            drop(tx);
+            drop(inner);
+        }
+
+        #[tokio::test]
+        async fn cancelled_contended_restore_keeps_checked_out_receiver() {
+            let inner = Arc::new(ProductionInner::new());
+            let (tx, rx) = mpsc::channel(4);
+            *inner.inbound_rx.lock().await = Some(rx);
+            let waiter_inner = inner.clone();
+            let waiter = tokio::spawn(async move { waiter_inner.next_inbound().await });
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if inner.inbound_rx.lock().await.is_none() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("next_inbound must check out the receiver before waiting");
+            // Hold the receiver slot so restore() blocks awaiting its lock.
+            let slot_hold = inner.inbound_rx.lock().await;
+            tx.send(SyncLoopEvent::Control(SyncControl::TrustRefreshed))
+                .await
+                .unwrap();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !waiter.is_finished(),
+                "waiter must be blocked restoring the receiver under contention"
+            );
+            waiter.abort();
+            let _ = waiter.await;
+            // Release contention; Drop's spawned fallback must still own and
+            // restore the receiver instead of having dropped it on cancel.
+            drop(slot_hold);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if inner.inbound_rx.lock().await.is_some() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cancelled contended restore must not drop the checked-out receiver");
+            tx.send(SyncLoopEvent::Control(SyncControl::TrustRefreshed))
+                .await
+                .unwrap();
+            let event = inner
+                .next_inbound()
+                .await
+                .expect("restored receiver stays usable")
+                .expect("queued control event present");
+            assert!(matches!(
+                event,
+                InboundEvent::Sync(SyncControl::TrustRefreshed)
+            ));
+            drop(tx);
+            drop(inner);
+        }
+
+        #[tokio::test]
+        async fn poll_login_abort_during_gated_install_cleans_up_pending_sdk() {
+            let base = std::env::temp_dir().join(format!(
+                "mxcat-runtime-login-gated-install-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let state_dir = base.join("profile");
+            let server = mxcat_matrix::identity::ServerName::parse("example.org").unwrap();
+            let config = SdkConfig::new(server, &state_dir, "passphrase")
+                .unwrap()
+                .with_homeserver_override("https://matrix.example.org")
+                .unwrap();
+            let sdk = Arc::new(
+                SdkMatrix::connect(&config)
+                    .await
+                    .expect("offline sdk connect"),
+            );
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(offline_session_info()));
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn(async {});
+            let inner = Arc::new(ProductionInner::new());
+            *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                sdk,
+                expected_user: UserId::parse("@alice:example.org").unwrap(),
+                expected_device: Some(MatrixDeviceId::parse("DEV").unwrap()),
+                device_name: None,
+                receiver: rx,
+                task,
+                cancel: cancel.clone(),
+                expires_at_ms: 10_000,
+                homeserver: "https://matrix.example.org".to_owned(),
+            });
+            *inner.active_login_cancel.lock().await = Some(ActiveLogin { cancel });
+            let gate = inner.block_next_install_refresh();
+            let poll_inner = inner.clone();
+            let poll = tokio::spawn(async move { poll_inner.poll_login(1).await });
+            assert!(
+                gate.wait_entered(Duration::from_secs(3)).await,
+                "poll_login must reach install_live directory refresh"
+            );
+            poll.abort();
+            let _ = poll.await;
+            gate.release();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if inner.pending_login_logout_calls.load(Ordering::SeqCst) == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("cancelled poll_login must run detached pending cleanup");
+            assert_eq!(inner.pending_login_logout_calls.load(Ordering::SeqCst), 1);
+            assert!(inner.pending_login.lock().await.is_none());
+            assert!(inner.active_login_cancel.lock().await.is_none());
+            assert!(inner.live_snapshot().is_none());
+            drop(inner);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        struct SlowCancelVerification {
+            cancelled: Arc<AtomicBool>,
+        }
+
+        impl VerificationCancelTarget for SlowCancelVerification {
+            fn cancel_verification(
+                &mut self,
+            ) -> impl std::future::Future<Output = Result<(), SdkError>> + Send {
+                self.cancelled.store(true, Ordering::SeqCst);
+                std::future::ready(Ok(()))
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn slow_verification_handle_timeout_retries_cancellation() {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let handle = Arc::new(Mutex::new(SlowCancelVerification {
+                cancelled: cancelled.clone(),
+            }));
+            let holder = handle.lock().await;
+            let cancel_task =
+                tokio::spawn(cancel_verification_entry("FLOW".into(), handle.clone()));
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(VERIFICATION_CANCEL_TIMEOUT + Duration::from_millis(10)).await;
+            tokio::time::timeout(Duration::from_secs(1), cancel_task)
+                .await
+                .expect("timeout path returns within test budget")
+                .expect("cancel task join");
+            assert!(
+                !cancelled.load(Ordering::SeqCst),
+                "held handle must block cancellation until timeout"
+            );
+            drop(holder);
+            for _ in 0..64 {
+                if cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                cancelled.load(Ordering::SeqCst),
+                "timed-out cancellation must retry and cancel after slow holder releases"
+            );
+        }
+
+        struct HangingCancelVerification {
+            attempts: Arc<AtomicU64>,
+        }
+
+        impl VerificationCancelTarget for HangingCancelVerification {
+            fn cancel_verification(
+                &mut self,
+            ) -> impl std::future::Future<Output = Result<(), SdkError>> + Send {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                std::future::pending()
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn hanging_verification_cancel_timeout_bounds_retry() {
+            let attempts = Arc::new(AtomicU64::new(0));
+            let handle = Arc::new(Mutex::new(HangingCancelVerification {
+                attempts: attempts.clone(),
+            }));
+            let cancel_task =
+                tokio::spawn(cancel_verification_entry("FLOW".into(), handle.clone()));
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            tokio::time::advance(VERIFICATION_CANCEL_TIMEOUT + Duration::from_millis(10)).await;
+            tokio::time::timeout(Duration::from_secs(1), cancel_task)
+                .await
+                .expect("timeout path returns within test budget")
+                .expect("cancel task join");
+            for _ in 0..16 {
+                if attempts.load(Ordering::SeqCst) == 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                2,
+                "timed-out cancellation must retry exactly once"
+            );
+            tokio::time::advance(VERIFICATION_CANCEL_TIMEOUT + Duration::from_millis(10)).await;
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                handle.try_lock().is_ok(),
+                "bounded retry must release the verification handle after its timeout"
+            );
+            tokio::time::advance(VERIFICATION_CANCEL_TIMEOUT * 3).await;
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                2,
+                "bounded retry must not spawn another untracked attempt"
+            );
         }
     }
 }

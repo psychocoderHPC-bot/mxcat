@@ -123,12 +123,15 @@ struct MockState {
     refresh_outcomes: VecDeque<RefreshOutcome>,
     start_requests: Vec<RecordedStart>,
     restore_requests: Vec<RecordedRestore>,
+    restore_errors: VecDeque<EngineError>,
     restore_failures: VecDeque<String>,
+    restore_error_refreshed_failures: VecDeque<(EngineError, StoredCredentials)>,
     restore_refresh_failures: VecDeque<(String, StoredCredentials)>,
     restore_refreshed: VecDeque<Option<StoredCredentials>>,
     poll_failures: VecDeque<String>,
     start_gates: VecDeque<LoginBlock>,
     poll_gates: VecDeque<LoginBlock>,
+    cancel_gates: VecDeque<LoginBlock>,
     directory_devices: Vec<DirectoryDevice>,
     synced_approvals: Vec<ApprovalState>,
     list_devices_gates: VecDeque<LoginBlock>,
@@ -160,12 +163,15 @@ impl MockLoginBackend {
                 refresh_outcomes: VecDeque::new(),
                 start_requests: Vec::new(),
                 restore_requests: Vec::new(),
+                restore_errors: VecDeque::new(),
                 restore_failures: VecDeque::new(),
+                restore_error_refreshed_failures: VecDeque::new(),
                 restore_refresh_failures: VecDeque::new(),
                 restore_refreshed: VecDeque::new(),
                 poll_failures: VecDeque::new(),
                 start_gates: VecDeque::new(),
                 poll_gates: VecDeque::new(),
+                cancel_gates: VecDeque::new(),
                 directory_devices: Vec::new(),
                 synced_approvals: Vec::new(),
                 list_devices_gates: VecDeque::new(),
@@ -234,6 +240,15 @@ impl MockLoginBackend {
             .push_back(message.to_owned());
     }
 
+    #[cfg(feature = "totp-v1")]
+    fn fail_next_restore_busy(&self, message: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .restore_errors
+            .push_back(EngineError::Busy(message.to_owned()));
+    }
+
     fn block_next_list_devices(&self) -> LoginBlock {
         let block = LoginBlock::new();
         self.state
@@ -284,6 +299,18 @@ impl MockLoginBackend {
             .push_back((message.to_owned(), credentials));
     }
 
+    fn fail_next_restore_error_with_refreshed(
+        &self,
+        error: EngineError,
+        credentials: StoredCredentials,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .restore_error_refreshed_failures
+            .push_back((error, credentials));
+    }
+
     fn fail_next_poll(&self, message: &str) {
         self.state
             .lock()
@@ -308,6 +335,16 @@ impl MockLoginBackend {
             .lock()
             .unwrap()
             .poll_gates
+            .push_back(block.clone());
+        block
+    }
+
+    fn block_next_cancel_login(&self) -> LoginBlock {
+        let block = LoginBlock::new();
+        self.state
+            .lock()
+            .unwrap()
+            .cancel_gates
             .push_back(block.clone());
         block
     }
@@ -492,7 +529,14 @@ impl MatrixBackend for MockLoginBackend {
 
     fn cancel_login<'a>(&'a self) -> BackendFuture<'a, ()> {
         Box::pin(async move {
-            self.state.lock().unwrap().cancel_calls += 1;
+            let gate = {
+                let mut guard = self.state.lock().unwrap();
+                guard.cancel_calls += 1;
+                guard.cancel_gates.pop_front()
+            };
+            if let Some(gate) = gate {
+                gate.block().await;
+            }
             Ok(())
         })
     }
@@ -501,8 +545,18 @@ impl MatrixBackend for MockLoginBackend {
         Box::pin(async move {
             let (gate, previous_generation) = {
                 let mut guard = self.state.lock().unwrap();
+                if let Some(error) = guard.restore_errors.pop_front() {
+                    return Err(RestoreFailure::from(error));
+                }
                 if let Some(message) = guard.restore_failures.pop_front() {
                     return Err(RestoreFailure::from(EngineError::LoginRequired(message)));
+                }
+                if let Some((error, refreshed)) = guard.restore_error_refreshed_failures.pop_front()
+                {
+                    return Err(RestoreFailure {
+                        error,
+                        refreshed_credentials: Some(refreshed),
+                    });
                 }
                 if let Some((message, refreshed)) = guard.restore_refresh_failures.pop_front() {
                     return Err(RestoreFailure {
@@ -3812,6 +3866,91 @@ async fn concurrent_duplicate_unlocks_keep_accepted_session_and_reject_noop() {
     fx.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aborted_duplicate_unlock_does_not_relock_concurrent_winner() {
+    let mut fx = start_policy_fixture("aborted-duplicate-unlock", false, true).await;
+    let gate = fx.backend.block_next_restore_session();
+    let paths_a = fx.paths.clone();
+    let unlock_a = tokio::spawn(async move {
+        let mut client = ready_client(&paths_a).await;
+        client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+            })
+            .await
+    });
+    assert!(
+        gate.wait_entered(Duration::from_secs(3)).await,
+        "first unlock restore must pause in the backend"
+    );
+    let paths_b = fx.paths.clone();
+    let unlock_b = tokio::spawn(async move {
+        let mut client = ready_client(&paths_b).await;
+        client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+            })
+            .await
+    });
+    assert!(
+        fx.engine
+            .wait_for_session_restore_lock_waiter(Duration::from_secs(3))
+            .await,
+        "second unlock must reach the serialized restore section"
+    );
+    unlock_b.abort();
+    assert!(unlock_b.await.expect_err("aborted").is_cancelled());
+    gate.release();
+    let first = unlock_a.await.expect("unlock a join").expect("unlock a");
+    assert!(matches!(first, IpcResult::Unlocked { user: Some(_), .. }));
+    assert!(
+        fx.store
+            .load_credentials()
+            .expect("load credentials")
+            .is_some(),
+        "aborted losing unlock must not re-lock the winner's store"
+    );
+    match fx.client.call(IpcRequest::Devices).await.expect("devices") {
+        IpcResult::Devices { devices } => assert!(!devices.is_empty()),
+        other => panic!("expected devices, got {other:?}"),
+    }
+    stop_fixture(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aborted_locked_unlock_relocks_store() {
+    let fx = start_policy_fixture("aborted-locked-unlock-relock", false, true).await;
+    let gate = fx.backend.block_next_restore_session();
+    let paths = fx.paths.clone();
+    let unlock = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+            })
+            .await
+    });
+    assert!(
+        gate.wait_entered(Duration::from_secs(3)).await,
+        "unlock restore must pause in the backend"
+    );
+    unlock.abort();
+    assert!(unlock.await.expect_err("aborted").is_cancelled());
+    let mut locked = false;
+    for _ in 0..200 {
+        if fx.store.is_locked() {
+            locked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        locked,
+        "aborted locked unlock must re-lock the profile store"
+    );
+    stop_fixture(fx).await;
+}
+
 fn assert_live_session_and_credentials_coherent(fx: &SeededFixture) -> (String, InstalledSession) {
     let stored = fx
         .store
@@ -5120,6 +5259,13 @@ async fn restore_time_refresh_failure_persists_rotated_credentials_for_retry() {
         .await
         .expect_err("transient post-refresh failure must fail the unlock");
     assert_eq!(error.code, "NETWORK_FAILURE");
+    assert!(
+        store.is_locked(),
+        "failed unlock must re-lock the profile store"
+    );
+    store
+        .unlock("passphrase")
+        .expect("unlock store to inspect persisted rotation");
     let persisted = store
         .load_credentials()
         .expect("load persisted rotation")
@@ -5423,6 +5569,99 @@ async fn backend_poll_error_clears_runtime_pending_flow() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_login_failure_cleanup_serializes_concurrent_login() {
+    let mut fixture = start_fixture("blocked-login-failure-cleanup").await;
+    let user = "@alice:example.org";
+    let passphrase = Some(SecretText::new("STORE-PASSPHRASE"));
+    fixture.backend.push_outcome(LoginPollOutcome::AccessDenied);
+    let started = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: passphrase.clone(),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("start login before denied cleanup");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fixture.clock.advance(1_000);
+    let gate = fixture.backend.block_next_cancel_login();
+    let paths = fixture.paths.clone();
+    let poll_id = login_id.clone();
+    let poll_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::LoginPoll { login_id: poll_id })
+            .await
+    });
+    assert!(
+        gate.wait_entered(Duration::from_secs(3)).await,
+        "denied login teardown must pause before backend cancel finishes"
+    );
+    fixture.backend.set_sync_success();
+    let busy = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: passphrase.clone(),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect_err("concurrent login during blocked failure cleanup must be busy");
+    assert_eq!(busy.code, "BUSY");
+    gate.release();
+    let denied = poll_task
+        .await
+        .expect("poll join")
+        .expect_err("denied login");
+    assert_eq!(denied.code, "LOGIN_DENIED");
+    assert!(
+        fixture.store.load_credentials().unwrap().is_none(),
+        "failed fresh login cleanup must not leave credentials"
+    );
+
+    let started = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase,
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("fresh login after blocked cleanup completes");
+    assert!(matches!(
+        started,
+        IpcResult::LoginStarted {
+            state,
+            login_id: None,
+            ..
+        } if state == "complete"
+    ));
+    let stored = fixture
+        .store
+        .load_credentials()
+        .unwrap()
+        .expect("fresh credentials persist after failed cleanup");
+    assert_eq!(stored.access_token.expose(), "SYNC-ACCESS-TOKEN");
+    assert!(
+        fixture.backend.live_session().is_some(),
+        "fresh login session must survive earlier failure cleanup"
+    );
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_login_start_returns_busy_and_keeps_single_paired_flow() {
     let mut fixture = start_fixture("concurrent-login-start").await;
     let user = "@alice:example.org";
@@ -5639,6 +5878,152 @@ async fn login_account_binding_survives_logout_and_rejects_account_switch() {
         .expect("same account re-login must stay allowed");
     assert!(matches!(relogin, IpcResult::LoginStarted { .. }));
     stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlock_mismatched_binding_relocks_store() {
+    let env = EngineEnv::new("unlock-mismatched-binding-relock");
+    let paths = env.paths("default");
+    let alice = "@alice:example.org";
+    let bob = "@bob:example.org";
+    {
+        let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+        let seed = ProfileStateStore::open(&paths, provider).expect("seed store");
+        seed.unlock("STORE-PASSPHRASE-SECRET-E")
+            .expect("unlock seed store");
+        seed.save_credentials(&StoredCredentials {
+            schema_version: CREDENTIALS_SCHEMA_VERSION,
+            user_id: alice.to_owned(),
+            device_id: "DEV1".to_owned(),
+            homeserver: "https://matrix.example.org".to_owned(),
+            access_token: SecretText::new("MISMATCH-SEED-TOKEN"),
+            refresh_token: None,
+            oauth_session_json: None,
+            access_token_expires_at_ms: None,
+            saved_at_ms: 1,
+        })
+        .expect("seed credentials");
+        seed.save_account_binding(&AccountBinding::new(bob))
+            .expect("seed conflicting binding");
+    }
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store: Arc<dyn StateStore> =
+        Arc::new(ProfileStateStore::open(&paths, provider).expect("reopen locked store"));
+    assert!(store.is_locked());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("daemon config"),
+        engine,
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let error = client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+        })
+        .await
+        .expect_err("mismatched binding must fail unlock");
+    assert_eq!(error.code, "ACCOUNT_MISMATCH");
+    assert!(
+        store.is_locked(),
+        "mismatched binding error must re-lock the profile store"
+    );
+    assert!(
+        backend.state.lock().unwrap().restore_requests.is_empty(),
+        "mismatched binding must fail before backend session restore"
+    );
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.expect("daemon join").expect("daemon result");
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = env;
+}
+
+#[cfg(feature = "totp-v1")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlock_restore_login_required_relocks_store_and_totp_vault() {
+    let mut fx = start_policy_fixture("unlock-restore-login-required-relock", false, true).await;
+    fx.backend
+        .fail_next_restore_login_required("local session deleted");
+    let error = fx
+        .client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+        })
+        .await
+        .expect_err("restore login failure must fail unlock");
+    assert_eq!(error.code, "LOGIN_REQUIRED");
+    assert!(
+        fx.store.load_credentials().unwrap().is_none(),
+        "restore login failure must clear credentials"
+    );
+    match fx
+        .client
+        .call(IpcRequest::TotpList)
+        .await
+        .expect("totp list")
+    {
+        IpcResult::TotpList { vault_state, .. } => assert_eq!(
+            vault_state, "locked",
+            "restore login failure must re-lock the TOTP vault"
+        ),
+        other => panic!("unexpected list result: {other:?}"),
+    }
+    stop_fixture(fx).await;
+}
+
+#[cfg(feature = "totp-v1")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlock_restore_busy_relocks_store_and_totp_vault_with_credentials_present() {
+    let mut fx = start_policy_fixture("unlock-restore-busy-relock", false, true).await;
+    fx.backend
+        .fail_next_restore_busy("Matrix session changed during restore; retry");
+    let error = fx
+        .client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+        })
+        .await
+        .expect_err("restore busy failure must fail unlock");
+    assert_eq!(error.code, "BUSY");
+    assert!(
+        fx.store.is_locked(),
+        "restore busy failure must re-lock the profile store"
+    );
+    match fx
+        .client
+        .call(IpcRequest::TotpList)
+        .await
+        .expect("totp list")
+    {
+        IpcResult::TotpList { vault_state, .. } => assert_eq!(
+            vault_state, "locked",
+            "restore busy failure must re-lock the TOTP vault"
+        ),
+        other => panic!("unexpected list result: {other:?}"),
+    }
+    let check = ProfileStateStore::open(
+        &fx.paths,
+        Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+    )
+    .expect("reopen store for verification");
+    check
+        .unlock("STORE-PASSPHRASE-SECRET-E")
+        .expect("unlock verification store");
+    assert!(
+        check.load_credentials().unwrap().is_some(),
+        "busy restore failure must preserve stored credentials"
+    );
+    stop_fixture(fx).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6568,6 +6953,86 @@ async fn rejected_relogin_prior_restore_persistence_failure_fails_closed() {
     let report = handle.await.expect("daemon join").expect("daemon result");
     assert_eq!(report.remaining_tasks, 0);
     let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_failure_with_refreshed_credentials_relocks_store() {
+    let cases = [
+        (
+            EngineError::LoginRequired("session revoked".into()),
+            "LOGIN_REQUIRED",
+        ),
+        (
+            EngineError::AccountMismatch("account changed".into()),
+            "LOGIN_REQUIRED",
+        ),
+        (EngineError::Busy("restore busy".into()), "BUSY"),
+    ];
+    for (index, (error, expected_code)) in cases.into_iter().enumerate() {
+        let env = EngineEnv::new(&format!("restore-failure-refreshed-relock-{index}"));
+        let paths = env.paths("default");
+        {
+            let seed = ProfileStateStore::open(
+                &paths,
+                Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+            )
+            .expect("open seed store");
+            seed.unlock("passphrase").expect("unlock seed store");
+            seed.save_credentials(&refreshed_credentials("OLD-TOKEN", 10))
+                .expect("seed credentials");
+        }
+        let store: Arc<dyn StateStore> = Arc::new(
+            ProfileStateStore::open(
+                &paths,
+                Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+            )
+            .expect("reopen locked store"),
+        );
+        let backend = Arc::new(MockLoginBackend::new());
+        backend.fail_next_restore_error_with_refreshed(
+            error,
+            refreshed_credentials("ROTATED-ON-FAILURE", 20),
+        );
+        let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+            backend.clone(),
+            Arc::new(UnavailableRtcBackend),
+            Arc::new(TestClock::new(1_000_000)),
+        ));
+        let cancel = CancellationToken::new();
+        let handle = spawn_engine_daemon(
+            DaemonConfig::new(paths.clone()).expect("daemon config"),
+            engine,
+            store.clone(),
+            cancel.clone(),
+        )
+        .await;
+        let mut client = ready_client(&paths).await;
+        let failure = client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("passphrase"),
+            })
+            .await
+            .expect_err("restore failure with refreshed credentials must fail unlock");
+        assert_eq!(failure.code, expected_code);
+        assert!(
+            !store.key_material_unlocked(),
+            "failed unlock must re-lock key material for {expected_code}"
+        );
+        if expected_code == "LOGIN_REQUIRED" {
+            assert!(
+                store
+                    .load_credentials()
+                    .expect("load credentials")
+                    .is_none(),
+                "login failure must clear rotated credentials"
+            );
+        }
+        drop(client);
+        cancel.cancel();
+        let report = handle.await.expect("daemon join").expect("daemon result");
+        assert_eq!(report.remaining_tasks, 0);
+        let _ = env;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

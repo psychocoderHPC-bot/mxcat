@@ -255,13 +255,6 @@ fn matrix_server_name(user: &str) -> Result<ServerName, EngineError> {
     ServerName::parse(server).map_err(|err| EngineError::InvalidRequest(err.to_string()))
 }
 
-async fn delete_local_session(
-    ctx: &EngineContext,
-    inner: &Arc<EngineInner>,
-) -> Result<(), EngineError> {
-    inner.clear_session(ctx.store.as_ref()).await.map(|_| ())
-}
-
 fn existing_session_is_coherent(inner: &Arc<EngineInner>) -> bool {
     let auth = inner.auth.lock().expect("auth mutex poisoned");
     let Some(credentials) = auth.credentials.as_ref() else {
@@ -276,20 +269,113 @@ fn existing_session_is_coherent(inner: &Arc<EngineInner>) -> bool {
         && credentials.device_id == live.identity.device_id
 }
 
+async fn capture_credential_state_snapshot(
+    ctx: &EngineContext,
+    inner: &Arc<EngineInner>,
+) -> Result<super::CredentialStateSnapshot, EngineError> {
+    let _credential = inner.credential_lock.lock().await;
+    let auth = inner.auth.lock().expect("auth mutex poisoned");
+    let stored = ctx.store.load_credentials().map_err(EngineError::Storage)?;
+    Ok(super::credential_snapshot_locked(&auth, stored.as_ref()))
+}
+
 /// Cleanup after a failed login attempt. When the profile already had a
 /// coherent bound session and only the new attempt failed, keep that session
 /// intact instead of wiping stored credentials while leaving its live backend
 /// attached. A freshly authenticated session that was already installed is
-/// logged out/discarded by the caller before this runs.
+/// logged out/discarded by the caller before this runs. Otherwise clear only
+/// the credential/trust generation observed when this failure began so a
+/// newer login or credential install is never wiped by stale cleanup.
 async fn clear_failed_login_session(
     ctx: &EngineContext,
     inner: &Arc<EngineInner>,
     preserve_existing_session: bool,
+    snapshot: &super::CredentialStateSnapshot,
 ) -> Result<(), EngineError> {
     if preserve_existing_session && existing_session_is_coherent(inner) {
         return Ok(());
     }
-    delete_local_session(ctx, inner).await
+    inner
+        .clear_session_if_unchanged(ctx.store.as_ref(), snapshot)
+        .await
+        .map(|_| ())
+}
+
+struct UnlockRelockGuard<'a> {
+    store: &'a dyn crate::store::StateStore,
+    totp: Option<Arc<crate::totp::TotpService>>,
+    inner: &'a Arc<EngineInner>,
+    snapshot: Option<super::CredentialStateSnapshot>,
+    observed_live: Option<InstalledSession>,
+    own_live: Option<InstalledSession>,
+    lock_store: bool,
+    lock_totp: bool,
+    armed: bool,
+}
+
+impl UnlockRelockGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn observe_snapshot(&mut self, snapshot: &super::CredentialStateSnapshot) {
+        self.snapshot = Some(snapshot.clone());
+    }
+
+    fn record_own_live(&mut self, session: Option<InstalledSession>) {
+        self.own_live = session;
+    }
+
+    fn refresh_own_snapshot(&mut self) -> Option<super::CredentialStateSnapshot> {
+        let Ok(auth) = self.inner.auth.lock() else {
+            self.snapshot = None;
+            return None;
+        };
+        let Ok(credentials) = self.store.load_credentials() else {
+            self.snapshot = None;
+            return None;
+        };
+        let snapshot = super::credential_snapshot_locked(&auth, credentials.as_ref());
+        self.snapshot = Some(snapshot.clone());
+        Some(snapshot)
+    }
+
+    fn live_matches(recorded: Option<&InstalledSession>, current: &InstalledSession) -> bool {
+        recorded.is_some_and(|session| session == current || session.matches(current))
+    }
+
+    fn newer_owner_exists(&self) -> bool {
+        if let Some(current) = self.inner.backend.live_session()
+            && !Self::live_matches(self.observed_live.as_ref(), &current)
+            && !Self::live_matches(self.own_live.as_ref(), &current)
+        {
+            return true;
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return false;
+        };
+        let Ok(auth) = self.inner.auth.lock() else {
+            return false;
+        };
+        auth.credentials.is_some()
+            && !super::credential_snapshot_unchanged(&auth, Some(self.store), snapshot)
+    }
+}
+
+impl Drop for UnlockRelockGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed || self.newer_owner_exists() {
+            return;
+        }
+        if self.lock_store {
+            self.store.lock();
+        }
+        if self.lock_totp
+            && let Some(totp) = &self.totp
+        {
+            totp.lock();
+        }
+    }
 }
 
 struct StoreRelockGuard<'a> {
@@ -514,6 +600,7 @@ async fn handle_rejected_login_candidate(
     passphrase: Option<&SecretText>,
     now: u64,
 ) -> Result<(), EngineError> {
+    let snapshot = capture_credential_state_snapshot(ctx, inner).await?;
     if let Some(session) = candidate {
         let candidate_is_prior = prior.is_some_and(|prior| session.matches(&prior.session));
         if !candidate_is_prior {
@@ -524,7 +611,7 @@ async fn handle_rejected_login_candidate(
     if preserve_existing && let Some(prior) = prior {
         return restore_prior_login_session(ctx, inner, prior, passphrase, now).await;
     }
-    clear_failed_login_session(ctx, inner, preserve_existing).await
+    clear_failed_login_session(ctx, inner, preserve_existing, &snapshot).await
 }
 
 fn validate_login_success(
@@ -962,8 +1049,8 @@ async fn login_poll(
     login_id: &str,
 ) -> Result<IpcResult, EngineError> {
     let now = inner.now_ms();
-    let mut cancel_backend = false;
-    let early = {
+    {
+        let _login_start = inner.login_start_lock.lock().await;
         let mut guard = inner.login.lock().await;
         let Some(pending) = guard.as_mut() else {
             return Err(EngineError::NotFound("no pending login flow".into()));
@@ -974,59 +1061,65 @@ async fn login_poll(
         let preserve_existing = pending.preserve_existing_session;
         match pending.next_action(now) {
             DeviceCodeAction::WaitUntil(_) => {
-                Some((login_pending_result(pending, now), preserve_existing))
+                return login_pending_result(pending, now);
             }
             DeviceCodeAction::Terminal(status) => {
                 let id = pending.id.clone();
                 *guard = None;
-                cancel_backend = true;
-                Some((
-                    match status {
-                        DeviceCodeStatus::Denied => {
-                            Err(EngineError::LoginDenied("authorization was denied".into()))
-                        }
-                        DeviceCodeStatus::Expired => {
-                            Err(EngineError::LoginExpired("device code expired".into()))
-                        }
-                        DeviceCodeStatus::Cancelled => {
-                            Err(EngineError::LoginCancelled("login was cancelled".into()))
-                        }
-                        _ => Err(EngineError::LoginDenied(format!(
-                            "login flow {id} already reached a terminal state"
-                        ))),
-                    },
-                    preserve_existing,
-                ))
+                let result = match status {
+                    DeviceCodeStatus::Denied => {
+                        Err(EngineError::LoginDenied("authorization was denied".into()))
+                    }
+                    DeviceCodeStatus::Expired => {
+                        Err(EngineError::LoginExpired("device code expired".into()))
+                    }
+                    DeviceCodeStatus::Cancelled => {
+                        Err(EngineError::LoginCancelled("login was cancelled".into()))
+                    }
+                    _ => Err(EngineError::LoginDenied(format!(
+                        "login flow {id} already reached a terminal state"
+                    ))),
+                };
+                let denied = matches!(result, Err(EngineError::LoginDenied(_)));
+                drop(guard);
+                // Keep login_start_lock held across backend cancellation and
+                // failure cleanup so a concurrent login cannot start a flow
+                // that this stale teardown cancels or clears. Cancellation
+                // must not depend on capturing the cleanup snapshot.
+                let _ = inner.backend.cancel_login().await;
+                if denied {
+                    let snapshot = capture_credential_state_snapshot(ctx, inner).await?;
+                    clear_failed_login_session(ctx, inner, preserve_existing, &snapshot).await?;
+                }
+                return result;
             }
-            DeviceCodeAction::PollNow => None,
+            DeviceCodeAction::PollNow => {}
         }
-    };
-    if let Some((result, preserve_existing)) = early {
-        if cancel_backend {
-            let denied = matches!(result, Err(EngineError::LoginDenied(_)));
-            let _ = inner.backend.cancel_login().await;
-            if denied {
-                clear_failed_login_session(ctx, inner, preserve_existing).await?;
-            }
-        }
-        return result;
     }
     let outcome = match inner.backend.poll_login(now).await {
         Ok(outcome) => outcome,
         Err(error) => {
-            {
+            let _login_start = inner.login_start_lock.lock().await;
+            let removed = {
                 let mut guard = inner.login.lock().await;
                 if guard.as_ref().is_some_and(|pending| pending.id == login_id) {
                     *guard = None;
+                    true
+                } else {
+                    false
                 }
+            };
+            if removed {
+                let _ = inner.backend.cancel_login().await;
             }
-            let _ = inner.backend.cancel_login().await;
             return Err(error);
         }
     };
+    let _login_start = inner.login_start_lock.lock().await;
     let mut guard = inner.login.lock().await;
     let Some(pending) = guard.as_mut() else {
         drop(guard);
+        drop(_login_start);
         if let LoginPollOutcome::Success { session, .. } = &outcome {
             let _ = inner.backend.logout_session(session).await;
         }
@@ -1036,6 +1129,7 @@ async fn login_poll(
     };
     if pending.id != login_id {
         drop(guard);
+        drop(_login_start);
         if let LoginPollOutcome::Success { session, .. } = &outcome {
             let _ = inner.backend.logout_session(session).await;
         }
@@ -1062,7 +1156,8 @@ async fn login_poll(
             *guard = None;
             drop(guard);
             let _ = inner.backend.cancel_login().await;
-            clear_failed_login_session(ctx, inner, preserve_existing).await?;
+            let snapshot = capture_credential_state_snapshot(ctx, inner).await?;
+            clear_failed_login_session(ctx, inner, preserve_existing, &snapshot).await?;
             Err(EngineError::LoginDenied("authorization was denied".into()))
         }
         LoginPollOutcome::ExpiredToken => {
@@ -1078,7 +1173,8 @@ async fn login_poll(
             *guard = None;
             drop(guard);
             let _ = inner.backend.cancel_login().await;
-            clear_failed_login_session(ctx, inner, preserve_existing).await?;
+            let snapshot = capture_credential_state_snapshot(ctx, inner).await?;
+            clear_failed_login_session(ctx, inner, preserve_existing, &snapshot).await?;
             Err(EngineError::LoginAccountMismatch(
                 "authorization returned a different account or device; session cancelled".into(),
             ))
@@ -1111,8 +1207,9 @@ async fn login_poll(
                 });
             if let Err(error) = validation {
                 *guard = None;
-                // Keep the login mutex held through cleanup so logout/lock
-                // cannot clear credentials while a prior session is restored.
+                // Keep the login mutex and start lock held through cleanup so
+                // logout/lock or a new login cannot clear credentials while a
+                // prior session is restored.
                 handle_rejected_login_candidate(
                     ctx,
                     inner,
@@ -1188,6 +1285,7 @@ async fn login_poll(
             match commit {
                 Ok(true) => {
                     drop(guard);
+                    drop(_login_start);
                     let _ = inner.backend.discard_session(&session).await;
                     return Err(EngineError::Busy(
                         "session state changed during login; retry".into(),
@@ -1197,8 +1295,9 @@ async fn login_poll(
                     drop(guard);
                 }
                 Err(error) => {
-                    // Hold the login mutex through cleanup so a racing
-                    // logout/lock cannot clear the prior session midway.
+                    // Hold the login mutex and start lock through cleanup so a
+                    // racing logout/lock or login cannot clear the prior
+                    // session midway.
                     handle_rejected_login_candidate(
                         ctx,
                         inner,
@@ -1231,6 +1330,7 @@ async fn login_poll(
 /// Cancel a pending login flow owned by a daemon connection on disconnect.
 /// Mirrors explicit cancel without surfacing errors to the disconnected peer.
 pub(crate) async fn cancel_login_for_connection(inner: &Arc<EngineInner>, connection_id: u64) {
+    let _login_start = inner.login_start_lock.lock().await;
     let pending = {
         let mut guard = inner.login.lock().await;
         if guard
@@ -1249,6 +1349,7 @@ pub(crate) async fn cancel_login_for_connection(inner: &Arc<EngineInner>, connec
 }
 
 async fn login_cancel(inner: &Arc<EngineInner>, login_id: &str) -> Result<IpcResult, EngineError> {
+    let _login_start = inner.login_start_lock.lock().await;
     let mut guard = inner.login.lock().await;
     let Some(mut pending) = guard.take() else {
         return Ok(IpcResult::LoginCancelled {
@@ -1277,15 +1378,31 @@ async fn unlock(
     // around both store.lock and TOTP.lock, so store and TOTP key state move
     // as one atomic transition. The restore section keeps its existing
     // session_restore_lock -> credential_lock serialization.
-    let (credentials, snapshot, binding_missing) = {
+    let (relock_guard, credentials, mut snapshot, binding_missing) = {
         let _credential = inner.credential_lock.lock().await;
+        let lock_store = !ctx.store.key_material_unlocked();
+        let totp = if crate::totp::enabled() {
+            Some(inner.ensure_totp(&ctx.paths))
+        } else {
+            None
+        };
+        let lock_totp = totp.as_ref().is_some_and(|totp| !totp.is_unlocked());
         ctx.store
             .unlock(passphrase.expose())
             .map_err(EngineError::Storage)?;
-        if crate::totp::enabled() {
-            inner
-                .ensure_totp(&ctx.paths)
-                .unlock(passphrase.expose())
+        let mut relock_guard = UnlockRelockGuard {
+            store: ctx.store.as_ref(),
+            totp,
+            inner,
+            snapshot: None,
+            observed_live: inner.backend.live_session(),
+            own_live: None,
+            lock_store,
+            lock_totp,
+            armed: true,
+        };
+        if let Some(totp) = &relock_guard.totp {
+            totp.unlock(passphrase.expose())
                 .map_err(EngineError::Totp)?;
         }
         let persisted_binding = ctx
@@ -1316,6 +1433,7 @@ async fn unlock(
             stored_credentials = Some(pending.clone());
         }
         let Some(credentials) = stored_credentials else {
+            relock_guard.disarm();
             return Ok(IpcResult::Unlocked {
                 user: None,
                 device: None,
@@ -1337,9 +1455,13 @@ async fn unlock(
         }
         let missing = persisted_binding.is_none();
         let snapshot = super::credential_snapshot_locked(&auth, Some(&credentials));
-        (credentials, snapshot, missing)
+        relock_guard.observe_snapshot(&snapshot);
+        (relock_guard, credentials, snapshot, missing)
     };
     let _restore = inner.session_restore_lock.lock().await;
+    // Rebind after acquiring the restore lock so RAII relocking runs before
+    // serialization is released on every error path.
+    let mut relock_guard = relock_guard;
     {
         let _credential = inner.credential_lock.lock().await;
         let _operation = inner.approval_gate.lock_raw().await;
@@ -1349,6 +1471,9 @@ async fn unlock(
             drop(auth);
             drop(_operation);
             drop(_credential);
+            if has_credentials {
+                relock_guard.disarm();
+            }
             return Err(if has_credentials {
                 EngineError::Busy("session state changed during unlock; retry".into())
             } else {
@@ -1382,7 +1507,12 @@ async fn unlock(
                 )
                 .await
                 {
-                    Ok(()) => error,
+                    Ok(()) => {
+                        if let Some(refreshed_snapshot) = relock_guard.refresh_own_snapshot() {
+                            snapshot = refreshed_snapshot;
+                        }
+                        error
+                    }
                     Err(persist_error) => {
                         let _ = inner
                             .clear_session_if_unchanged(ctx.store.as_ref(), &snapshot)
@@ -1404,6 +1534,9 @@ async fn unlock(
                             .lock()
                             .map(|auth| auth.credentials.is_some())
                             .unwrap_or(false);
+                        if has_credentials {
+                            relock_guard.disarm();
+                        }
                         return Err(if has_credentials {
                             EngineError::Busy("session state changed during unlock; retry".into())
                         } else {
@@ -1429,6 +1562,9 @@ async fn unlock(
                         )
                     };
                     if !unchanged {
+                        if has_credentials {
+                            relock_guard.disarm();
+                        }
                         return Err(if has_credentials {
                             EngineError::Busy("session state changed during unlock; retry".into())
                         } else {
@@ -1447,6 +1583,7 @@ async fn unlock(
         session: restored_session,
         refreshed_credentials,
     } = restored;
+    relock_guard.record_own_live(restored_session.clone());
     let now = inner.now_ms();
     let mut installed_credentials = credentials.clone();
     let mut persistence_error: Option<EngineError> = None;
@@ -1539,12 +1676,16 @@ async fn unlock(
         if let Some(session) = &restored_session {
             let _ = inner.backend.discard_session(session).await;
         }
+        if has_credentials {
+            relock_guard.disarm();
+        }
         return Err(if has_credentials {
             EngineError::Busy("session state changed during unlock; retry".into())
         } else {
             EngineError::LoginRequired("session state changed during unlock; login required".into())
         });
     }
+    relock_guard.disarm();
     Ok(IpcResult::Unlocked {
         user: Some(installed_credentials.user_id),
         device: Some(installed_credentials.device_id),
@@ -2500,8 +2641,8 @@ async fn logout(
     cancel_pending_login(inner).await;
     // Invalidate session-bound trust and pending enrollment state under the
     // approval gate before actor cleanup or remote network I/O. Capture the
-    // exact cleared backend session binding and credential epoch so a fresh
-    // login that installs a new session during logout is never logged out.
+    // exact cleared backend session binding so a fresh login that installs a
+    // new session during logout is never logged out.
     let credential = inner.credential_lock.lock().await;
     drop(_login_start);
     let outcome = inner
@@ -2526,8 +2667,13 @@ async fn logout(
                 Ok(Some(_)) => outcome.result.is_err(),
                 Err(_) => outcome.result.is_err(),
             };
+            // A concurrent empty logout/failed cleanup can advance the epoch
+            // without installing a newer session. Decide from the actual
+            // credential, identity and session binding state instead; the
+            // guarded logout_session call still matches the exact generation.
             auth.credentials.is_none()
-                && auth.credentials_epoch == outcome.credentials_epoch
+                && auth.own_identity.is_none()
+                && auth.own_session_generation.is_none()
                 && store_clear
         };
         if still_cleared {

@@ -2383,6 +2383,11 @@ impl Daemon {
         }
     }
 
+    async fn shutdown_engine_after_failed_start(&self) {
+        let deadline = tokio::time::Instant::now() + self.config.shutdown_timeout;
+        let _ = self.engine.shutdown_with_deadline(deadline).await;
+    }
+
     /// Run until cancelled, idle for the configured timeout, or a signal.
     pub async fn run(self) -> Result<DaemonExitReport, DaemonError> {
         self.run_until(CancellationToken::new()).await
@@ -2410,17 +2415,24 @@ impl Daemon {
                     .map(|credentials| credentials.user_id.clone())
             });
         self.engine.attach_store(self.store.clone());
-        self.engine
-            .restore(restored)
-            .await
-            .map_err(DaemonError::Restore)?;
+        if let Err(error) = self.engine.restore(restored).await {
+            self.shutdown_engine_after_failed_start().await;
+            return Err(DaemonError::Restore(error));
+        }
 
-        let server = IpcServer::bind(
+        let server = match IpcServer::bind(
             &paths.socket_path,
             self.config.expected_uid,
             self.config.peer_uid_source.clone(),
         )
-        .await?;
+        .await
+        {
+            Ok(server) => server,
+            Err(error) => {
+                self.shutdown_engine_after_failed_start().await;
+                return Err(DaemonError::Socket(error));
+            }
+        };
 
         let shutdown = Shutdown::new();
         let token = shutdown.token();

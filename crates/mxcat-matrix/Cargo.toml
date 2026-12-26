@@ -12,7 +12,7 @@ repository.workspace = true
 
 [features]
 default = []
-sdk = ["dep:matrix-sdk"]
+sdk = ["dep:matrix-sdk", "dep:tokio"]
 
 [dependencies]
 getrandom.workspace = true
@@ -23,9 +23,10 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.31.4", features = ["fs", "user"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }

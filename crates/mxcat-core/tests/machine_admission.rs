@@ -2401,6 +2401,78 @@ fn expired_duplicate_reservation_is_closed_and_not_regranted() {
 }
 
 #[test]
+fn expired_active_duplicate_and_new_reservation_enforce_lease_once() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, _) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        tick(0),
+        &service,
+        generation,
+        request(1),
+        peer_a.clone(),
+    );
+
+    let old = machine.step(
+        tick(120_000),
+        Input::Event(Event::Reserve {
+            service: service.clone(),
+            request_id: request(1),
+            generation,
+            peer: peer_a.clone(),
+        }),
+    );
+    assert_eq!(count_release(&old), 1);
+    assert_eq!(
+        old.iter()
+            .filter(|effect| matches!(
+                effect,
+                Effect::CloseSession {
+                    session_id: closed,
+                    reason: CloseReason::LeaseExpired,
+                    ..
+                } if *closed == session_id
+            ))
+            .count(),
+        1
+    );
+    assert!(
+        !old.iter()
+            .any(|effect| matches!(effect, Effect::SendGrant { .. }))
+    );
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Closed)
+    );
+    assert_eq!(
+        machine.closed_reason(&session_id),
+        Some(CloseReason::LeaseExpired)
+    );
+    assert_eq!(machine.available_slots(&service), Some(1));
+
+    let new = machine.step(
+        tick(120_000),
+        Input::Event(Event::Reserve {
+            service: service.clone(),
+            request_id: request(2),
+            generation,
+            peer: peer_a,
+        }),
+    );
+    assert_eq!(count_release(&new), 0);
+    assert!(!new.iter().any(is_busy));
+    assert!(
+        new.iter()
+            .any(|effect| matches!(effect, Effect::SendGrant { .. }))
+    );
+    assert_eq!(machine.available_slots(&service), Some(0));
+}
+
+#[test]
 fn control_plane_grace_expired_duplicate_reservation_is_rejected() {
     let mut machine = SessionMachine::new();
     let service = name("svc");

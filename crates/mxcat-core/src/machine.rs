@@ -2614,6 +2614,41 @@ impl SessionMachine {
             });
             return effects;
         }
+        // Enforce expired active leases at this event's timestamp before
+        // duplicate and capacity decisions use stale admission state.
+        let mut effects = Vec::new();
+        let active_sessions: Vec<(SessionId, Generation, ServiceName, RequestId)> = self
+            .admissions
+            .values()
+            .filter(|admission| admission.state == AdmissionState::Active)
+            .map(|admission| {
+                (
+                    admission.session_id.clone(),
+                    admission.generation,
+                    admission.service.clone(),
+                    admission.request_id.clone(),
+                )
+            })
+            .collect();
+        let mut expired_duplicate = false;
+        for (session_id, admission_generation, admission_service, admission_request) in
+            active_sessions
+        {
+            if let Some(expired_effects) =
+                self.enforce_active_lease(now, &session_id, admission_generation)
+            {
+                if admission_service == service
+                    && admission_generation == generation
+                    && admission_request == request_id
+                {
+                    expired_duplicate = true;
+                }
+                effects.extend(expired_effects);
+            }
+        }
+        if expired_duplicate {
+            return effects;
+        }
         let existing = self
             .admissions
             .values()
@@ -2625,10 +2660,11 @@ impl SessionMachine {
             .cloned();
         if let Some(admission) = existing {
             if admission.peer != peer {
-                return error_effect_detail(
+                effects.extend(error_effect_detail(
                     ErrorCode::AuthDenied,
                     "conflicting duplicate reservation for the same request",
-                );
+                ));
+                return effects;
             }
             let expired = match admission.state {
                 AdmissionState::Reserved | AdmissionState::Negotiating => admission
@@ -2642,8 +2678,11 @@ impl SessionMachine {
                 _ => None,
             };
             if let Some(reason) = expired {
-                let mut effects =
-                    self.close_admission(&admission.session_id, reason, CloseEmission::Normal);
+                effects.extend(self.close_admission(
+                    &admission.session_id,
+                    reason,
+                    CloseEmission::Normal,
+                ));
                 if reason == CloseReason::AuthorizationTimeout {
                     effects.extend(error_effect_detail(
                         ErrorCode::AuthDenied,
@@ -2657,7 +2696,7 @@ impl SessionMachine {
                 }
                 return effects;
             }
-            return vec![Effect::SendGrant {
+            effects.push(Effect::SendGrant {
                 service,
                 request_id,
                 generation,
@@ -2667,22 +2706,27 @@ impl SessionMachine {
                 handshake_limit,
                 heartbeat,
                 lease_timeout,
-            }];
+            });
+            return effects;
         }
         if !self.control_plane.admissions_allowed()
             || self.occupied_slots(&service, generation) >= max_clients
         {
-            return vec![Effect::SendBusy {
+            effects.push(Effect::SendBusy {
                 service,
                 request_id,
                 generation,
                 peer: peer.device_id().clone(),
                 retry_after: BUSY_RETRY_DELAY,
-            }];
+            });
+            return effects;
         }
         let session_id = match self.next_session_id() {
             Ok(session_id) => session_id,
-            Err(error) => return error_effect(&error),
+            Err(error) => {
+                effects.extend(error_effect(&error));
+                return effects;
+            }
         };
         let admission = SessionAdmission {
             session_id: session_id.clone(),
@@ -2710,7 +2754,7 @@ impl SessionMachine {
         };
         let peer_id = admission.peer.device_id().clone();
         self.admissions.insert(session_id.clone(), admission);
-        vec![Effect::SendGrant {
+        effects.push(Effect::SendGrant {
             service,
             request_id,
             generation,
@@ -2720,7 +2764,8 @@ impl SessionMachine {
             handshake_limit,
             heartbeat,
             lease_timeout,
-        }]
+        });
+        effects
     }
 
     fn handle_negotiation_started(
