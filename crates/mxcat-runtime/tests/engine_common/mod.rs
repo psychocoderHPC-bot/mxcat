@@ -133,6 +133,8 @@ pub struct ControlledStore {
     delete_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
     is_locked_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
     store_lock_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
+    load_credentials_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
+    save_credentials_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
 }
 
 impl ControlledStore {
@@ -165,6 +167,14 @@ impl ControlledStore {
                 Condvar::new(),
             )),
             store_lock_block: Arc::new((
+                Mutex::new(ControlledStoreBlock::default()),
+                Condvar::new(),
+            )),
+            load_credentials_block: Arc::new((
+                Mutex::new(ControlledStoreBlock::default()),
+                Condvar::new(),
+            )),
+            save_credentials_block: Arc::new((
                 Mutex::new(ControlledStoreBlock::default()),
                 Condvar::new(),
             )),
@@ -516,6 +526,102 @@ impl ControlledStore {
         }
     }
 
+    pub fn arm_block_next_load_credentials(&self) {
+        let mut state = self.load_credentials_block.0.lock().unwrap();
+        state.armed = true;
+        state.skip_calls = 0;
+        state.entered = false;
+        state.released = false;
+    }
+
+    pub fn wait_for_blocked_load_credentials(&self, timeout: Duration) -> bool {
+        let (lock, condvar) = &*self.load_credentials_block;
+        let mut state = lock.lock().unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if state.entered {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = condvar.wait_timeout(state, remaining).unwrap();
+            state = next;
+            if result.timed_out() && !state.entered {
+                return false;
+            }
+        }
+    }
+
+    pub fn release_blocked_load_credentials(&self) {
+        let mut state = self.load_credentials_block.0.lock().unwrap();
+        state.released = true;
+        self.load_credentials_block.1.notify_all();
+    }
+
+    fn block_load_credentials_if_armed(&self) {
+        let (lock, condvar) = &*self.load_credentials_block;
+        let mut state = lock.lock().unwrap();
+        if !state.armed {
+            return;
+        }
+        state.armed = false;
+        state.entered = true;
+        condvar.notify_all();
+        while !state.released {
+            state = condvar.wait(state).unwrap();
+        }
+    }
+
+    pub fn arm_block_next_save_credentials(&self) {
+        let mut state = self.save_credentials_block.0.lock().unwrap();
+        state.armed = true;
+        state.skip_calls = 0;
+        state.entered = false;
+        state.released = false;
+    }
+
+    pub fn wait_for_blocked_save_credentials(&self, timeout: Duration) -> bool {
+        let (lock, condvar) = &*self.save_credentials_block;
+        let mut state = lock.lock().unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if state.entered {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = condvar.wait_timeout(state, remaining).unwrap();
+            state = next;
+            if result.timed_out() && !state.entered {
+                return false;
+            }
+        }
+    }
+
+    pub fn release_blocked_save_credentials(&self) {
+        let mut state = self.save_credentials_block.0.lock().unwrap();
+        state.released = true;
+        self.save_credentials_block.1.notify_all();
+    }
+
+    fn block_save_credentials_if_armed(&self) {
+        let (lock, condvar) = &*self.save_credentials_block;
+        let mut state = lock.lock().unwrap();
+        if !state.armed {
+            return;
+        }
+        state.armed = false;
+        state.entered = true;
+        condvar.notify_all();
+        while !state.released {
+            state = condvar.wait(state).unwrap();
+        }
+    }
+
     fn block_is_locked_if_armed(&self) {
         let (lock, condvar) = &*self.is_locked_block;
         let mut state = lock.lock().unwrap();
@@ -565,10 +671,12 @@ impl ControlledStore {
 
 impl StateStore for ControlledStore {
     fn load_credentials(&self) -> Result<Option<StoredCredentials>, StoreError> {
+        self.block_load_credentials_if_armed();
         self.inner.load_credentials()
     }
 
     fn save_credentials(&self, credentials: &StoredCredentials) -> Result<(), StoreError> {
+        self.block_save_credentials_if_armed();
         if self.fail_credentials_save.load(Ordering::SeqCst) {
             return Err(StoreError::Io("injected credentials save failure".into()));
         }

@@ -14,8 +14,8 @@ use tokio_util::task::TaskTracker;
 
 use super::{
     AdmitError, HandshakeError, SessionConfig, SessionError, SessionExpiry, SessionStopReason,
-    SessionStreamState, StopController, StreamSlot, authorized_now, expiry_expired, recv_handshake,
-    send_handshake, send_open_err, validate_live_session,
+    SessionStreamState, StopController, StreamSlot, authorized_now, checked_deadline,
+    expiry_expired, recv_handshake, send_handshake, send_open_err, validate_live_session,
 };
 use crate::budget::DaemonQueueBudget;
 use crate::dial::{DialContext, DialError, OpenErrCode, dial_pinned_target};
@@ -352,7 +352,7 @@ async fn run_listener_stream(
     mut channel: StreamChannel,
     id: u64,
 ) -> Result<(), SessionError> {
-    let deadline = Instant::now() + rt.config.open_deadline;
+    let deadline = checked_deadline(rt.config.open_deadline)?;
     let first = match recv_handshake(&mut channel, deadline, &rt.cancel, rt.expiry.as_deref()).await
     {
         Ok(Some(frame)) => frame,

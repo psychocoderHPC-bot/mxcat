@@ -142,6 +142,7 @@ struct MockState {
     refresh_calls: usize,
     logout_calls: usize,
     discard_calls: usize,
+    pending_flow_id: Option<String>,
     start_expires_ms: u64,
     live_identity: Option<OwnIdentity>,
     live_generation: u64,
@@ -182,6 +183,7 @@ impl MockLoginBackend {
                 refresh_calls: 0,
                 logout_calls: 0,
                 discard_calls: 0,
+                pending_flow_id: None,
                 start_expires_ms: 60_000,
                 live_identity: None,
                 live_generation: 0,
@@ -375,8 +377,10 @@ impl MatrixBackend for MockLoginBackend {
         Box::pin(async move {
             mxcat_matrix::identity::UserId::parse(&request.user)
                 .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
+            let flow_id = request.flow_id.clone();
             let (gate, result) = {
                 let mut guard = self.state.lock().unwrap();
+                guard.pending_flow_id = Some(flow_id);
                 guard.start_requests.push(RecordedStart {
                     user: request.user.clone(),
                     homeserver: request.homeserver.clone(),
@@ -477,23 +481,29 @@ impl MatrixBackend for MockLoginBackend {
         })
     }
 
-    fn poll_login<'a>(&'a self, _now_ms: u64) -> BackendFuture<'a, LoginPollOutcome> {
+    fn poll_login<'a>(
+        &'a self,
+        _now_ms: u64,
+        flow_id: &'a str,
+    ) -> BackendFuture<'a, LoginPollOutcome> {
         Box::pin(async move {
-            let (gate, failure) = {
+            let gate = {
                 let mut guard = self.state.lock().unwrap();
                 guard.poll_calls += 1;
-                (
-                    guard.poll_gates.pop_front(),
-                    guard.poll_failures.pop_front(),
-                )
+                guard.poll_gates.pop_front()
             };
             if let Some(gate) = gate {
                 gate.block().await;
             }
-            if let Some(message) = failure {
+            let mut guard = self.state.lock().unwrap();
+            if guard.pending_flow_id.as_deref() != Some(flow_id) {
+                return Ok(LoginPollOutcome::Failed(
+                    "login flow was replaced; stale poll ignored".into(),
+                ));
+            }
+            if let Some(message) = guard.poll_failures.pop_front() {
                 return Err(EngineError::Backend(message));
             }
-            let mut guard = self.state.lock().unwrap();
             let mut outcome = guard
                 .outcomes
                 .pop_front()
@@ -6385,6 +6395,97 @@ async fn poll_racing_logout_cannot_install_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_login_poll_cannot_logout_replacement_flow_session() {
+    let mut fixture = start_fixture("stale-poll-replacement-flow").await;
+    let user = "@alice:example.org";
+    let passphrase = Some(SecretText::new("STORE-PASSPHRASE"));
+    let started = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: passphrase.clone(),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("start flow A");
+    let a_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fixture.clock.advance(1_000);
+    let gate = fixture.backend.block_next_poll_login();
+    let paths = fixture.paths.clone();
+    let poll_id = a_id.clone();
+    let poll_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::LoginPoll { login_id: poll_id })
+            .await
+    });
+    assert!(
+        gate.wait_entered(Duration::from_secs(3)).await,
+        "stale poll must pause after the early runtime flow-id check"
+    );
+    // An unbound stale poll would consume this outcome as the replacement
+    // flow's Success, attach it, and then log the new session out.
+    fixture.backend.push_outcome(success_outcome(
+        user,
+        "DEV-NEW",
+        "https://matrix.example.org",
+        "STALE-POLL-TOKEN",
+    ));
+    fixture.backend.set_sync_success();
+    let completed = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase,
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("replacement flow B completes synchronously");
+    assert!(matches!(
+        completed,
+        IpcResult::LoginStarted {
+            state,
+            login_id: None,
+            ..
+        } if state == "complete"
+    ));
+    let replacement_live = fixture
+        .backend
+        .live_session()
+        .expect("replacement login must install its live session");
+    assert_eq!(replacement_live.identity.user_id, user);
+
+    gate.release();
+    let stale = poll_task
+        .await
+        .expect("poll join")
+        .expect_err("stale flow A poll must not complete");
+    assert_eq!(stale.code, "NOT_FOUND");
+    assert_eq!(
+        fixture.backend.live_session(),
+        Some(replacement_live),
+        "stale poll must not log out the replacement flow's session"
+    );
+    let stored = fixture
+        .store
+        .load_credentials()
+        .unwrap()
+        .expect("replacement credentials must remain installed");
+    assert_eq!(stored.access_token.expose(), "SYNC-ACCESS-TOKEN");
+    assert_eq!(fixture.backend.logout_calls(), 0);
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_relogin_success_validation_failure_preserves_seeded_session() {
     let mut fx = start_seeded_fixture(
         "relogin-preserve-validation",
@@ -7033,6 +7134,135 @@ async fn restore_failure_with_refreshed_credentials_relocks_store() {
         assert_eq!(report.remaining_tasks, 0);
         let _ = env;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlock_rotated_restore_failure_does_not_adopt_concurrent_login_snapshot() {
+    let env = EngineEnv::new("unlock-rotation-login-race");
+    let paths = env.paths("default");
+    {
+        let seed = ProfileStateStore::open(
+            &paths,
+            Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+        )
+        .expect("open seed store");
+        seed.unlock("passphrase").expect("unlock seed store");
+        seed.save_credentials(&refreshed_credentials("OLD-TOKEN", 10))
+            .expect("seed credentials");
+    }
+    let base = ProfileStateStore::open(
+        &paths,
+        Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+    )
+    .expect("reopen locked store");
+    let controlled = ControlledStore::new(Arc::new(base));
+    let store: Arc<dyn StateStore> = controlled.clone();
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    backend.fail_next_restore_error_with_refreshed(
+        EngineError::LoginRequired("session revoked".into()),
+        refreshed_credentials("ROTATED-ON-FAILURE", 20),
+    );
+    backend.set_sync_success();
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("daemon config"),
+        engine.clone(),
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let client = ready_client(&paths).await;
+
+    // Start a fresh login first and pause it in start_login after its initial
+    // credential load completed and credential_lock was released.
+    let start_gate = backend.block_next_start_login();
+    let login_paths = paths.clone();
+    let login_task = tokio::spawn(async move {
+        let mut client = ready_client(&login_paths).await;
+        client
+            .call(IpcRequest::Login {
+                user: "@alice:example.org".to_owned(),
+                homeserver: None,
+                passphrase: Some(SecretText::new("passphrase")),
+                strict_isolation: false,
+                device_name: None,
+            })
+            .await
+    });
+    assert!(
+        start_gate.wait_entered(Duration::from_secs(3)).await,
+        "fresh login must pause in start_login"
+    );
+
+    // Now run unlock; its rotated restore-failure save holds credential_lock.
+    controlled.arm_block_next_save_credentials();
+    let unlock_paths = paths.clone();
+    let unlock_task = tokio::spawn(async move {
+        let mut client = ready_client(&unlock_paths).await;
+        client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("passphrase"),
+            })
+            .await
+    });
+    assert!(
+        controlled.wait_for_blocked_save_credentials(Duration::from_secs(3)),
+        "rotated restore-failure persistence must hold credential_lock across save"
+    );
+
+    // Release the login start gate so the fresh login reaches its commit and
+    // queues on credential_lock behind the rotated save.
+    start_gate.release();
+    assert!(
+        engine
+            .wait_for_credential_lock_waiter(Duration::from_secs(3))
+            .await,
+        "fresh login commit must queue on credential_lock behind rotated persistence"
+    );
+    controlled.release_blocked_save_credentials();
+
+    let login_result = tokio::time::timeout(Duration::from_secs(3), login_task)
+        .await
+        .expect("fresh login timeout")
+        .expect("fresh login join")
+        .expect("fresh login must commit while unlock cleanup is pending");
+    assert!(matches!(
+        login_result,
+        IpcResult::LoginStarted {
+            state,
+            login_id: None,
+            ..
+        } if state == "complete"
+    ));
+    let unlock_result = tokio::time::timeout(Duration::from_secs(3), unlock_task)
+        .await
+        .expect("unlock timeout")
+        .expect("unlock join");
+    let error = unlock_result.expect_err("racing fresh login must supersede unlock cleanup");
+    assert_eq!(error.code, "BUSY");
+    let stored = store
+        .load_credentials()
+        .expect("load credentials")
+        .expect("fresh login credentials must remain persisted");
+    assert_eq!(stored.access_token.expose(), "SYNC-ACCESS-TOKEN");
+    let live = backend
+        .live_session()
+        .expect("fresh login session must remain installed");
+    assert_eq!(live.identity.user_id, "@alice:example.org");
+    assert_eq!(live.identity.device_id, "DEV-NEW");
+    assert!(store.key_material_unlocked());
+
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.expect("daemon join").expect("daemon result");
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = env;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

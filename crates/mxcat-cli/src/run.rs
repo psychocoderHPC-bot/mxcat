@@ -1096,16 +1096,13 @@ where
     }
 }
 
-async fn prompt_required_confirmation(
-    prompt: &str,
+fn confirmation_result(
+    result: Result<io::Result<Option<bool>>, client::PromptInterrupted>,
     unchanged: &str,
-    cancel: &CancellationToken,
 ) -> Result<(), ErrorEvent> {
-    let result = client::prompt_local_confirmation_async(prompt, cancel.clone())
-        .await
-        .map_err(|client::PromptInterrupted| {
-            interrupted_event("interrupted; local confirmation was cancelled")
-        })?;
+    let result = result.map_err(|client::PromptInterrupted| {
+        interrupted_event("interrupted; local confirmation was cancelled")
+    })?;
     match result {
         Ok(Some(true)) => Ok(()),
         Ok(Some(false)) => Err(ErrorEvent::new(
@@ -1116,11 +1113,23 @@ async fn prompt_required_confirmation(
             totp::AUTH_INPUT_REQUIRED,
             "a controlling terminal is required for local administrative confirmation",
         )),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(interrupted_event(
+            "interrupted; local confirmation was cancelled",
+        )),
         Err(_) => Err(ErrorEvent::new(
             totp::INVALID_REQUEST,
             "failed to read local confirmation from the controlling terminal",
         )),
     }
+}
+
+async fn prompt_required_confirmation(
+    prompt: &str,
+    unchanged: &str,
+    cancel: &CancellationToken,
+) -> Result<(), ErrorEvent> {
+    let result = client::prompt_local_confirmation_async(prompt, cancel.clone()).await;
+    confirmation_result(result, unchanged)
 }
 
 async fn cancel_pending_enrollment(client: &mut IpcClient, enrollment_id: String, nonce: String) {
@@ -2779,6 +2788,41 @@ mod tests {
             assert_eq!(event.exit_status, 9);
             assert!(event.message.contains(text), "message: {}", event.message);
         }
+    }
+
+    #[test]
+    fn required_confirmation_maps_interrupted_read_to_interrupted_exit_130() {
+        let interrupted = confirmation_result(
+            Ok(Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "injected interrupted read",
+            ))),
+            "TOTP profile",
+        )
+        .expect_err("interrupted confirmation read must fail");
+        assert_eq!(interrupted.code, "INTERRUPTED");
+        assert_eq!(interrupted.exit_status, EXIT_INTERRUPTED);
+
+        let cancelled = confirmation_result(Err(client::PromptInterrupted), "TOTP profile")
+            .expect_err("cancelled confirmation must fail");
+        assert_eq!(cancelled.code, "INTERRUPTED");
+        assert_eq!(cancelled.exit_status, EXIT_INTERRUPTED);
+
+        let other = confirmation_result(
+            Ok(Err(io::Error::other("injected terminal read failure"))),
+            "TOTP profile",
+        )
+        .expect_err("terminal read failure must fail");
+        assert_eq!(other.code, totp::INVALID_REQUEST);
+        assert_eq!(other.exit_status, 2);
+
+        assert!(confirmation_result(Ok(Ok(Some(true))), "TOTP profile").is_ok());
+        let declined = confirmation_result(Ok(Ok(Some(false))), "TOTP profile")
+            .expect_err("declined confirmation must fail");
+        assert_eq!(declined.code, "AUTH_DENIED");
+        let missing = confirmation_result(Ok(Ok(None)), "TOTP profile")
+            .expect_err("missing terminal must fail");
+        assert_eq!(missing.code, totp::AUTH_INPUT_REQUIRED);
     }
 
     #[test]

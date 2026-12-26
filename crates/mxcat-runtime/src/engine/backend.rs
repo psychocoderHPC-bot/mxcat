@@ -130,6 +130,9 @@ pub struct LoginStartRequest {
     /// Optional validated Matrix device display name set after login confirms
     /// the new device; `None` leaves the server-assigned name unchanged.
     pub device_name: Option<DeviceDisplayName>,
+    /// Opaque runtime login flow identifier bound to this backend attempt so
+    /// a stale poll cannot consume or log out a replacement flow.
+    pub flow_id: String,
     /// Current wall time in milliseconds.
     pub now_ms: u64,
 }
@@ -142,6 +145,7 @@ impl std::fmt::Debug for LoginStartRequest {
             .field("passphrase", &self.passphrase)
             .field("state_dir", &self.state_dir)
             .field("device_name", &self.device_name)
+            .field("flow_id", &self.flow_id)
             .field("now_ms", &self.now_ms)
             .finish()
     }
@@ -597,8 +601,12 @@ pub trait MatrixBackend: Send + Sync {
     /// Start a device-code login flow for one Matrix user.
     fn start_login<'a>(&'a self, request: LoginStartRequest) -> BackendFuture<'a, LoginStart>;
 
-    /// Poll the pending device-code flow once.
-    fn poll_login<'a>(&'a self, _now_ms: u64) -> BackendFuture<'a, LoginPollOutcome> {
+    /// Poll the pending device-code flow once for the exact runtime flow id.
+    fn poll_login<'a>(
+        &'a self,
+        _now_ms: u64,
+        _flow_id: &'a str,
+    ) -> BackendFuture<'a, LoginPollOutcome> {
         Box::pin(async { Ok(LoginPollOutcome::Pending) })
     }
 
@@ -867,14 +875,18 @@ impl MatrixBackend for ProductionMatrixBackend {
         }
     }
 
-    fn poll_login<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, LoginPollOutcome> {
+    fn poll_login<'a>(
+        &'a self,
+        now_ms: u64,
+        flow_id: &'a str,
+    ) -> BackendFuture<'a, LoginPollOutcome> {
         #[cfg(feature = "matrix-sdk")]
         {
-            self.inner.poll_login(now_ms)
+            self.inner.poll_login_for(now_ms, flow_id)
         }
         #[cfg(not(feature = "matrix-sdk"))]
         {
-            let _ = now_ms;
+            let _ = (now_ms, flow_id);
             Box::pin(async {
                 Err(EngineError::BackendUnavailable(
                     "matrix-sdk feature is not enabled".into(),
@@ -1995,6 +2007,7 @@ mod production {
     }
 
     struct ProductionPendingLogin {
+        flow_id: String,
         sdk: Arc<SdkMatrix>,
         expected_user: UserId,
         expected_device: Option<MatrixDeviceId>,
@@ -2977,6 +2990,7 @@ mod production {
                         let old_pending = {
                             let mut guard = self.pending_login.lock().await;
                             let old = guard.replace(ProductionPendingLogin {
+                                flow_id: request.flow_id.clone(),
                                 sdk,
                                 expected_user: user_id,
                                 expected_device: Some(expected_device),
@@ -3058,6 +3072,7 @@ mod production {
                         let old_pending = {
                             let mut guard = self.pending_login.lock().await;
                             let old = guard.replace(ProductionPendingLogin {
+                                flow_id: request.flow_id.clone(),
                                 sdk,
                                 expected_user: user_id,
                                 expected_device: None,
@@ -3099,10 +3114,27 @@ mod production {
             })
         }
 
+        #[cfg_attr(not(test), allow(dead_code))]
         pub fn poll_login<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, LoginPollOutcome> {
+            self.poll_login_bound(now_ms, None)
+        }
+
+        pub fn poll_login_for<'a>(
+            &'a self,
+            now_ms: u64,
+            flow_id: &'a str,
+        ) -> BackendFuture<'a, LoginPollOutcome> {
+            self.poll_login_bound(now_ms, Some(flow_id))
+        }
+
+        fn poll_login_bound<'a>(
+            &'a self,
+            now_ms: u64,
+            expected_flow_id: Option<&'a str>,
+        ) -> BackendFuture<'a, LoginPollOutcome> {
             Box::pin(async move {
                 let _login_op = self.login_op_lock.lock().await;
-                let outcome = self.poll_login_locked(now_ms).await;
+                let outcome = self.poll_login_locked(now_ms, expected_flow_id).await;
                 let pending_finished = self.pending_login.lock().await.is_none();
                 if !matches!(
                     outcome,
@@ -3122,11 +3154,22 @@ mod production {
             })
         }
 
-        async fn poll_login_locked(&self, now_ms: u64) -> Result<LoginPollOutcome, EngineError> {
+        async fn poll_login_locked(
+            &self,
+            now_ms: u64,
+            expected_flow_id: Option<&str>,
+        ) -> Result<LoginPollOutcome, EngineError> {
             let mut guard = self.pending_login.lock().await;
             let Some(pending) = guard.as_mut() else {
                 return Ok(LoginPollOutcome::Failed("no pending login".into()));
             };
+            if let Some(expected) = expected_flow_id
+                && pending.flow_id != expected
+            {
+                return Ok(LoginPollOutcome::Failed(
+                    "login flow was replaced; stale poll ignored".into(),
+                ));
+            }
             let cancelled = pending.cancel.is_cancelled();
             let expired = now_ms >= pending.expires_at_ms;
             if cancelled || expired {
@@ -4965,6 +5008,7 @@ mod production {
             let inner = ProductionInner::new();
             inner.fail_next_install.store(true, Ordering::SeqCst);
             *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                flow_id: "test-flow".to_owned(),
                 sdk: Arc::new(sdk),
                 expected_user: user_id,
                 expected_device: Some(device_id),
@@ -5017,6 +5061,7 @@ mod production {
             let (_tx, rx) = oneshot::channel();
             let inner = ProductionInner::new();
             *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                flow_id: "test-flow".to_owned(),
                 sdk,
                 expected_user: UserId::parse("@alice:example.org").unwrap(),
                 expected_device: Some(MatrixDeviceId::parse("DEV").unwrap()),
@@ -5117,6 +5162,7 @@ mod production {
                     passphrase: Some(SecretText::new("passphrase".to_owned())),
                     state_dir: Some(state_dir.clone()),
                     device_name: None,
+                    flow_id: "test-flow".to_owned(),
                     now_ms: 1,
                 })
                 .await
@@ -6036,6 +6082,7 @@ mod production {
             let _ = tx.send(Ok(offline_session_info()));
             let task = tokio::spawn(async {});
             *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                flow_id: "test-flow".to_owned(),
                 sdk: live.sdk.clone(),
                 expected_user: UserId::parse("@alice:example.org").unwrap(),
                 expected_device: Some(MatrixDeviceId::parse("DEV").unwrap()),
@@ -6066,6 +6113,7 @@ mod production {
             let _ = tx.send(Ok(offline_session_info()));
             let task = tokio::spawn(async {});
             *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                flow_id: "test-flow".to_owned(),
                 sdk: live.sdk.clone(),
                 expected_user: UserId::parse("@alice:example.org").unwrap(),
                 expected_device: Some(MatrixDeviceId::parse("DEV").unwrap()),
@@ -6148,6 +6196,7 @@ mod production {
                 std::future::pending::<()>().await;
             });
             *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                flow_id: "test-flow".to_owned(),
                 sdk: live.sdk.clone(),
                 expected_user: UserId::parse("@alice:example.org").unwrap(),
                 expected_device: Some(MatrixDeviceId::parse("DEV").unwrap()),
@@ -6389,6 +6438,7 @@ mod production {
             let task = tokio::spawn(async {});
             let inner = Arc::new(ProductionInner::new());
             *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                flow_id: "test-flow".to_owned(),
                 sdk,
                 expected_user: UserId::parse("@alice:example.org").unwrap(),
                 expected_device: Some(MatrixDeviceId::parse("DEV").unwrap()),

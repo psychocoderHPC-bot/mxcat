@@ -889,6 +889,214 @@ async fn local_connect_peer_reset_is_negotiation_and_malformed_frame_is_protocol
 
 #[cfg(feature = "webrtc-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_local_session_bound_cancel_transitions_cleanly_without_negotiation_failure() {
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+    let mut listener_daemon = DaemonHandle::start(&env, "local-cancel-listener").await;
+    let mut connector_daemon = DaemonHandle::start(&env, "local-cancel-connector").await;
+
+    let listener_job = accepted_job(
+        listener_daemon
+            .call(IpcRequest::LocalListen {
+                job: local_listen(
+                    &lab.listener_dir,
+                    direct_signal(
+                        true,
+                        Some("127.0.0.1:0".into()),
+                        None,
+                        Some("lo"),
+                        &lab.listener_dir,
+                        true,
+                    ),
+                    target_port,
+                ),
+            })
+            .await,
+    );
+    let listener_status = listener_daemon
+        .wait_job(&listener_job, |job| job.signaling_endpoint.is_some())
+        .await;
+    let listener_addr: SocketAddr = listener_status
+        .signaling_endpoint
+        .expect("listener signaling endpoint")
+        .parse()
+        .expect("listener signaling address");
+
+    // Terminate both TLS legs on loopback so the test can inject a valid
+    // session-bound cancel envelope into the otherwise opaque active session.
+    let listener_identity =
+        mxcat_local::Identity::load(&lab.listener_dir).expect("listener identity");
+    let acceptor = mxcat_local::tls::build_server_tls(&listener_identity).expect("server tls");
+    let connector_identity =
+        mxcat_local::Identity::load(&lab.connector_dir).expect("connector identity");
+    let (client_tls, server_name, expected_listener) =
+        mxcat_local::tls::build_client_tls(&connector_identity).expect("client tls");
+    let connector_names = vec![lab.connector_san.clone()];
+    let proxy_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind signaling relay");
+    let proxy_addr = proxy_listener.local_addr().expect("relay address");
+    let (inject_tx, mut inject_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let proxy = tokio::spawn(async move {
+        let (tcp, _) = proxy_listener.accept().await.map_err(|e| e.to_string())?;
+        let (connector_stream, _) = mxcat_local::tls::accept_tls(&acceptor, tcp, &connector_names)
+            .await
+            .map_err(|e| e.to_string())?;
+        let listener_tcp = TcpStream::connect(listener_addr)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (listener_stream, _) = mxcat_local::tls::connect_tls(
+            &client_tls,
+            &server_name,
+            &expected_listener,
+            listener_tcp,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let (mut connector_read, mut connector_write) = tokio::io::split(connector_stream);
+        let (mut listener_read, mut listener_write) = tokio::io::split(listener_stream);
+        let mut binding: Option<(mxcat_protocol::ServiceName, mxcat_protocol::AttemptId)> = None;
+        let mut injected = false;
+        loop {
+            tokio::select! {
+                biased;
+                trigger = inject_rx.recv(), if !injected => {
+                    if trigger.is_none() {
+                        return Ok(());
+                    }
+                    let (service, attempt) = binding.clone().ok_or_else(|| {
+                        "relay observed no session attempt binding".to_owned()
+                    })?;
+                    let mut cancel =
+                        mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::Cancel, service)
+                            .map_err(|e| e.to_string())?;
+                    cancel.attempt = Some(attempt);
+                    let payload =
+                        mxcat_local::encode_envelope(&cancel).map_err(|e| e.to_string())?;
+                    mxcat_local::write_frame(&mut connector_write, &payload)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    mxcat_local::write_frame(&mut listener_write, &payload)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    injected = true;
+                }
+                payload = mxcat_local::read_frame(&mut connector_read) => {
+                    let payload = match payload {
+                        Ok(payload) => payload,
+                        Err(mxcat_local::FrameError::UnexpectedEof) => return Ok(()),
+                        Err(error) => return Err(error.to_string()),
+                    };
+                    let envelope =
+                        mxcat_local::decode_envelope(&payload).map_err(|e| e.to_string())?;
+                    if let Some(attempt) = &envelope.attempt {
+                        binding = Some((envelope.service.clone(), attempt.clone()));
+                    }
+                    mxcat_local::write_frame(&mut listener_write, &payload)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                payload = mxcat_local::read_frame(&mut listener_read) => {
+                    let payload = match payload {
+                        Ok(payload) => payload,
+                        Err(mxcat_local::FrameError::UnexpectedEof) => return Ok(()),
+                        Err(error) => return Err(error.to_string()),
+                    };
+                    let envelope =
+                        mxcat_local::decode_envelope(&payload).map_err(|e| e.to_string())?;
+                    if let Some(attempt) = &envelope.attempt {
+                        binding = Some((envelope.service.clone(), attempt.clone()));
+                    }
+                    mxcat_local::write_frame(&mut connector_write, &payload)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    });
+
+    let connect = local_connect(
+        &lab.connector_dir,
+        direct_signal(
+            false,
+            None,
+            Some(proxy_addr.to_string()),
+            Some("lo"),
+            &lab.connector_dir,
+            true,
+        ),
+        Some(format!("127.0.0.1:{}", free_port())),
+    );
+    let connector_job = accepted_job(
+        connector_daemon
+            .call(IpcRequest::LocalConnect { job: connect })
+            .await,
+    );
+    connector_daemon
+        .wait_job(&connector_job, |job| job.state == "active")
+        .await;
+    listener_daemon
+        .wait_job(&listener_job, |job| {
+            job.state == "active" && job.sessions == Some(1)
+        })
+        .await;
+
+    inject_tx
+        .send(())
+        .await
+        .expect("trigger bound cancel injection");
+    let connector_end = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match connector_daemon
+                .client
+                .next_event()
+                .await
+                .expect("connector event")
+            {
+                IpcEvent::JobEnded { job, error, .. } if job == connector_job => break error,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("connector job did not end after bound cancel");
+    assert!(
+        connector_end.is_none(),
+        "bound cancel must end the connector job cleanly: {connector_end:?}"
+    );
+
+    let listener_after = tokio::time::timeout(
+        Duration::from_secs(5),
+        listener_daemon.wait_job(&listener_job, |job| {
+            job.state == "listening" && job.sessions == Some(0) && job.accepted == Some(1)
+        }),
+    )
+    .await
+    .expect("listener did not return to listening after bound cancel");
+    assert_ne!(
+        listener_after.last_error_code.as_deref(),
+        Some("NEGOTIATION_FAILED"),
+        "bound cancel produced a spurious negotiation failure"
+    );
+
+    listener_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .expect("stop listener");
+    listener_daemon.wait_job_gone(&listener_job).await;
+    proxy.abort();
+    let _ = proxy.await;
+    listener_daemon.shutdown().await;
+    connector_daemon.shutdown().await;
+    target_cancel.cancel();
+    let _ = target_task.await;
+}
+
+#[cfg(feature = "webrtc-backend")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_direct_loopback_forwarding_status_redaction_and_reconnect() {
     let lab = lab::Lab::new();
     let env = common::TestEnv::new();

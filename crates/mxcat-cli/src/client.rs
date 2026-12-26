@@ -476,6 +476,88 @@ pub fn controlling_tty_available() -> bool {
         .is_ok_and(|file| file.is_terminal())
 }
 
+/// Bounded confirmation line read from the terminal before zeroization.
+struct ConfirmationLine {
+    bytes: Vec<u8>,
+    invalid: bool,
+}
+
+/// Read one confirmation line from the terminal, polling in 50 ms slices so
+/// cancellation is observed promptly. Both poll and read interruptions are
+/// retried after rechecking cancellation; returns `Ok(None)` when cancelled.
+fn read_confirmation_line<T>(
+    tty: &mut T,
+    cancel: &CancellationToken,
+) -> io::Result<Option<ConfirmationLine>>
+where
+    T: Read + AsFd,
+{
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
+    let mut bytes = Vec::new();
+    let mut invalid = false;
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        {
+            let mut fds = [PollFd::new(tty.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, PollTimeout::from(50u16)) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(error) => return Err(io::Error::from(error)),
+            }
+        }
+        let mut buffer = [0u8; 64];
+        let read = match tty.read(&mut buffer) {
+            Ok(0) => return Ok(Some(ConfirmationLine { bytes, invalid })),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        for byte in &buffer[..read] {
+            if *byte == b'\n' {
+                return Ok(Some(ConfirmationLine { bytes, invalid }));
+            }
+            if *byte == b'\r' || invalid {
+                continue;
+            }
+            if bytes.len() >= 64 {
+                invalid = true;
+                bytes.fill(0);
+                bytes.clear();
+                continue;
+            }
+            bytes.push(*byte);
+        }
+    }
+}
+
+/// Display a confirmation prompt with echo disabled on an already-open
+/// terminal and read an explicit yes/no answer.
+fn prompt_tty_confirmation_on<T>(
+    tty: &mut T,
+    prompt_text: &str,
+    cancel: &CancellationToken,
+) -> io::Result<Option<bool>>
+where
+    T: Read + Write + AsFd,
+{
+    let guard = write_prompt_with_echo_off(tty, prompt_text)?;
+    let line = read_confirmation_line(tty, cancel)?;
+    drop(guard);
+    let _ = tty.write_all(b"\n");
+    let _ = tty.flush();
+    let Some(mut line) = line else {
+        return Ok(None);
+    };
+    let accepted =
+        !line.invalid && parse_confirmation_answer(&String::from_utf8_lossy(&line.bytes));
+    line.bytes.fill(0);
+    Ok(Some(accepted))
+}
+
 /// Display a prompt on the controlling terminal and read an explicit yes/no
 /// answer with echo disabled. The blocking implementation polls in 50 ms slices
 /// so a cancellation flag set by the async caller stops it promptly and restores
@@ -484,8 +566,6 @@ fn prompt_tty_confirmation(
     prompt_text: &str,
     cancel: &CancellationToken,
 ) -> io::Result<Option<bool>> {
-    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-
     if cancel.is_cancelled() {
         return Ok(None);
     }
@@ -500,56 +580,7 @@ fn prompt_tty_confirmation(
     if !tty.is_terminal() {
         return Ok(None);
     }
-    let _guard = write_prompt_with_echo_off(&mut tty, prompt_text)?;
-    let mut bytes = Vec::new();
-    let mut invalid = false;
-    let mut read_line = || -> io::Result<bool> {
-        loop {
-            if cancel.is_cancelled() {
-                return Ok(false);
-            }
-            {
-                let mut fds = [PollFd::new(tty.as_fd(), PollFlags::POLLIN)];
-                match poll(&mut fds, PollTimeout::from(50u16)) {
-                    Ok(0) => continue,
-                    Ok(_) => {}
-                    Err(nix::errno::Errno::EINTR) => continue,
-                    Err(error) => return Err(io::Error::from(error)),
-                }
-            }
-            let mut buffer = [0u8; 64];
-            let read = tty.read(&mut buffer)?;
-            if read == 0 {
-                return Ok(true);
-            }
-            for byte in &buffer[..read] {
-                if *byte == b'\n' {
-                    return Ok(true);
-                }
-                if *byte == b'\r' || invalid {
-                    continue;
-                }
-                if bytes.len() >= 64 {
-                    invalid = true;
-                    bytes.fill(0);
-                    bytes.clear();
-                    continue;
-                }
-                bytes.push(*byte);
-            }
-        }
-    };
-    let completed = read_line()?;
-    drop(read_line);
-    drop(_guard);
-    let _ = tty.write_all(b"\n");
-    let _ = tty.flush();
-    if !completed {
-        return Ok(None);
-    }
-    let accepted = !invalid && parse_confirmation_answer(&String::from_utf8_lossy(&bytes));
-    bytes.fill(0);
-    Ok(Some(accepted))
+    prompt_tty_confirmation_on(&mut tty, prompt_text, cancel)
 }
 
 /// Prompt for an explicit local administrative confirmation on the
@@ -1020,6 +1051,104 @@ mod tests {
         let restored = tcgetattr(writer.probe.as_fd()).expect("termios restored");
         assert!(restored.local_flags.contains(LocalFlags::ECHO));
         assert_eq!(restored.local_flags, original.local_flags);
+    }
+
+    struct InterruptingTty {
+        inner: std::fs::File,
+        interrupt_next_read: bool,
+        cancel_on_interrupt: Option<CancellationToken>,
+        reads: usize,
+    }
+
+    impl Read for InterruptingTty {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            if self.interrupt_next_read {
+                self.interrupt_next_read = false;
+                if let Some(cancel) = &self.cancel_on_interrupt {
+                    cancel.cancel();
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "injected interrupted read",
+                ));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for InterruptingTty {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl AsFd for InterruptingTty {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.inner.as_fd()
+        }
+    }
+
+    fn interrupting_tty(
+        cancel_on_interrupt: Option<CancellationToken>,
+    ) -> (std::fs::File, InterruptingTty, std::fs::File, Termios) {
+        let pty = nix::pty::openpty(None, None).expect("open pty");
+        let master = std::fs::File::from(pty.master);
+        let inner = std::fs::File::from(pty.slave);
+        let probe = inner.try_clone().expect("clone pty slave probe");
+        let original = tcgetattr(probe.as_fd()).expect("original termios");
+        (
+            master,
+            InterruptingTty {
+                inner,
+                interrupt_next_read: true,
+                cancel_on_interrupt,
+                reads: 0,
+            },
+            probe,
+            original,
+        )
+    }
+
+    #[test]
+    fn confirmation_prompt_retries_interrupted_read() {
+        let (mut master, mut tty, probe, original) = interrupting_tty(None);
+        master.write_all(b"y\r\n").expect("write pty input");
+        master.flush().expect("flush pty input");
+        let cancel = CancellationToken::new();
+        let result = prompt_tty_confirmation_on(&mut tty, "Confirm? [y/N] ", &cancel)
+            .expect("confirmation prompt");
+        assert_eq!(result, Some(true));
+        assert!(
+            tty.reads >= 2,
+            "interrupted read was not retried: reads={}",
+            tty.reads
+        );
+        let restored = tcgetattr(probe.as_fd()).expect("restored termios");
+        assert_eq!(restored.local_flags, original.local_flags);
+        assert!(restored.local_flags.contains(LocalFlags::ECHO));
+    }
+
+    #[test]
+    fn confirmation_prompt_rechecks_cancellation_after_interrupted_read() {
+        let cancel = CancellationToken::new();
+        let (mut master, mut tty, probe, original) = interrupting_tty(Some(cancel.clone()));
+        master.write_all(b"y\n").expect("write pty input");
+        master.flush().expect("flush pty input");
+        let result = prompt_tty_confirmation_on(&mut tty, "Confirm? [y/N] ", &cancel)
+            .expect("confirmation prompt");
+        assert_eq!(result, None);
+        assert_eq!(
+            tty.reads, 1,
+            "cancelled prompt should stop before another read"
+        );
+        let restored = tcgetattr(probe.as_fd()).expect("restored termios");
+        assert_eq!(restored.local_flags, original.local_flags);
+        assert!(restored.local_flags.contains(LocalFlags::ECHO));
     }
 
     #[test]

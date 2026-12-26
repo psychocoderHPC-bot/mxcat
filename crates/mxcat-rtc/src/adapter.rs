@@ -1022,6 +1022,76 @@ mod backend {
         }
     }
 
+    /// Reserves an outgoing stream identifier until channel registration commits.
+    ///
+    /// Dropping the guard before [`commit`](Self::commit) releases the identifier
+    /// and closes any channel already attached to the reservation, so a
+    /// cancelled or failed open does not burn an ID or leak a backend channel.
+    struct StreamIdReservation {
+        inner: Arc<RtcSessionInner>,
+        id: u64,
+        committed: bool,
+        channel: Option<Channel>,
+    }
+
+    impl StreamIdReservation {
+        fn reserve(inner: &Arc<RtcSessionInner>, id: u64) -> Result<Self, RtcError> {
+            let mut streams = inner
+                .streams
+                .lock()
+                .expect("stream bookkeeping mutex poisoned");
+            streams.prune_dead();
+            streams.track_id(id)?;
+            Ok(Self {
+                inner: Arc::clone(inner),
+                id,
+                committed: false,
+                channel: None,
+            })
+        }
+
+        fn attach_channel(&mut self, channel: &Channel) {
+            self.channel = Some(channel.clone());
+        }
+
+        async fn close_channel(&mut self) {
+            if let Some(channel) = self.channel.take() {
+                let _ = channel.close().await;
+            }
+        }
+
+        fn commit(mut self) {
+            self.committed = true;
+            self.channel = None;
+        }
+    }
+
+    impl Drop for StreamIdReservation {
+        fn drop(&mut self) {
+            if self.committed {
+                return;
+            }
+            self.inner
+                .streams
+                .lock()
+                .expect("stream bookkeeping mutex poisoned")
+                .remove_id(self.id);
+            if let Some(channel) = self.channel.take()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                handle.spawn(async move {
+                    let _ = channel.close().await;
+                });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    struct StreamCreatePause {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
     struct GatheringTracker {
         relay_candidates: usize,
         allowed_candidates: usize,
@@ -1076,6 +1146,8 @@ mod backend {
         local_policy_error: Mutex<Option<LocalPolicyViolation>>,
         local_path_validated: AtomicBool,
         local_monitor_started: AtomicBool,
+        #[cfg(test)]
+        stream_create_pause: Mutex<Option<Arc<StreamCreatePause>>>,
     }
 
     impl RtcSessionInner {
@@ -1111,6 +1183,19 @@ mod backend {
 
         fn local_policy(&self) -> Option<&LocalRtcPolicy> {
             self.policy.local_policy()
+        }
+
+        #[cfg(test)]
+        async fn pause_stream_creation_if_requested(&self) {
+            let pause = self
+                .stream_create_pause
+                .lock()
+                .expect("stream create pause mutex poisoned")
+                .clone();
+            if let Some(pause) = pause {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+            }
         }
 
         fn record_local_violation(&self, violation: LocalPolicyViolation) {
@@ -2299,6 +2384,8 @@ mod backend {
                 local_policy_error: Mutex::new(None),
                 local_path_validated: AtomicBool::new(false),
                 local_monitor_started: AtomicBool::new(false),
+                #[cfg(test)]
+                stream_create_pause: Mutex::new(None),
             });
 
             let handler = Arc::new(SessionHandler {
@@ -2773,38 +2860,12 @@ mod backend {
             if !matches!(self.inner.fingerprint_state(), FingerprintState::Verified) {
                 return Err(RtcError::FingerprintNotVerified);
             }
-            {
-                let mut streams = self
-                    .inner
-                    .streams
-                    .lock()
-                    .expect("stream bookkeeping mutex poisoned");
-                streams.prune_dead();
-                streams.track_id(id)?;
-            }
-            let lease = match BudgetLease::reserve(&self.inner.budget, &self.inner.limits) {
-                Ok(lease) => lease,
-                Err(err) => {
-                    self.inner
-                        .streams
-                        .lock()
-                        .expect("stream bookkeeping mutex poisoned")
-                        .remove_id(id);
-                    return Err(err);
-                }
-            };
-            let pc = match self.inner.pc() {
-                Ok(pc) => pc,
-                Err(err) => {
-                    self.inner
-                        .streams
-                        .lock()
-                        .expect("stream bookkeeping mutex poisoned")
-                        .remove_id(id);
-                    return Err(err);
-                }
-            };
-            let dc = match pc
+            let mut reservation = StreamIdReservation::reserve(&self.inner, id)?;
+            let lease = BudgetLease::reserve(&self.inner.budget, &self.inner.limits)?;
+            let pc = self.inner.pc()?;
+            #[cfg(test)]
+            self.inner.pause_stream_creation_if_requested().await;
+            let dc = pc
                 .create_data_channel(
                     &stream_label(id),
                     Some(RTCDataChannelInit {
@@ -2813,34 +2874,20 @@ mod backend {
                     }),
                 )
                 .await
-            {
-                Ok(dc) => dc,
-                Err(err) => {
-                    self.inner
-                        .streams
-                        .lock()
-                        .expect("stream bookkeeping mutex poisoned")
-                        .remove_id(id);
-                    drop(lease);
-                    return Err(RtcError::Webrtc(err.to_string()));
-                }
-            };
+                .map_err(|err| RtcError::Webrtc(err.to_string()))?;
             let channel = match Channel::from_webrtc_with_lease(
                 ChannelKind::Stream { id },
-                dc,
+                Arc::clone(&dc),
                 self.inner.limits.stream_channel_config(),
                 Some(Arc::new(lease)),
             ) {
                 Ok(channel) => channel,
                 Err(err) => {
-                    self.inner
-                        .streams
-                        .lock()
-                        .expect("stream bookkeeping mutex poisoned")
-                        .remove_id(id);
+                    let _ = dc.close().await;
                     return Err(err.into());
                 }
             };
+            reservation.attach_channel(&channel);
             let registered = {
                 let mut streams = self
                     .inner
@@ -2851,7 +2898,6 @@ mod backend {
                 if self.inner.closed.load(Ordering::Acquire)
                     || self.inner.local_policy_error().is_some()
                 {
-                    streams.remove_id(id);
                     false
                 } else {
                     streams.channels.push(channel.downgrade());
@@ -2860,9 +2906,10 @@ mod backend {
             };
             if !registered {
                 let err = self.inner.local_policy_or(RtcError::Closed);
-                let _ = channel.close().await;
+                reservation.close_channel().await;
                 return Err(err);
             }
+            reservation.commit();
             Ok(channel)
         }
 
@@ -3891,6 +3938,68 @@ mod backend {
             assert_eq!(bookkeeping.channels.len(), 16);
             bookkeeping.prune_dead();
             assert!(bookkeeping.channels.is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn cancelled_stream_creation_releases_reserved_id_and_allows_retry() {
+            let session = host_only_session(730, SessionRole::Connector).await;
+            fake_verified_admission(&session);
+            let pause = Arc::new(StreamCreatePause {
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            *session
+                .inner
+                .stream_create_pause
+                .lock()
+                .expect("stream create pause mutex poisoned") = Some(Arc::clone(&pause));
+
+            let create = {
+                let session = session.clone();
+                tokio::spawn(async move { session.create_stream_channel(7).await })
+            };
+            tokio::time::timeout(Duration::from_secs(2), pause.entered.notified())
+                .await
+                .expect("stream creation did not reach the data-channel await");
+            {
+                let streams = session
+                    .inner
+                    .streams
+                    .lock()
+                    .expect("stream bookkeeping mutex poisoned");
+                assert!(streams.used_ids.contains(&7));
+            }
+            assert_eq!(session.active_stream_count(), 1);
+
+            create.abort();
+            let _ = create.await;
+
+            {
+                let streams = session
+                    .inner
+                    .streams
+                    .lock()
+                    .expect("stream bookkeeping mutex poisoned");
+                assert!(
+                    !streams.used_ids.contains(&7),
+                    "cancelled stream creation must release the reserved id"
+                );
+            }
+            assert_eq!(session.active_stream_count(), 0);
+
+            *session
+                .inner
+                .stream_create_pause
+                .lock()
+                .expect("stream create pause mutex poisoned") = None;
+            let channel = session
+                .create_stream_channel(7)
+                .await
+                .expect("retry the same id after a cancelled creation");
+            assert_eq!(channel.label(), "mxcat.v1.tcp.7");
+            assert_eq!(session.active_stream_count(), 1);
+            channel.close().await.expect("close retried channel");
+            let _ = session.close().await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -209,7 +209,11 @@ impl MatrixBackend for RefreshBackend {
         })
     }
 
-    fn poll_login<'a>(&'a self, _now_ms: u64) -> BackendFuture<'a, LoginPollOutcome> {
+    fn poll_login<'a>(
+        &'a self,
+        _now_ms: u64,
+        _flow_id: &'a str,
+    ) -> BackendFuture<'a, LoginPollOutcome> {
         Box::pin(async { Ok(LoginPollOutcome::Pending) })
     }
 

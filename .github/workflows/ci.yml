@@ -195,6 +195,8 @@ jobs:
         run: bash scripts/check-docs.sh
       - name: Run check-docs self-test
         run: bash tests/scripts/check_docs_selftest.sh
+      - name: Example script self-tests
+        run: bash tests/scripts/local_http_demo_selftest.sh
       - name: Run bench-loopback self-test
         run: bash tests/scripts/bench_loopback_selftest.sh
       - name: Check Markdown links with lychee
