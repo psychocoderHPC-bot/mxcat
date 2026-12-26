@@ -998,6 +998,7 @@ mod backend {
             self.relay_candidates = 0;
             self.allowed_candidates = 0;
             self.gathering_completed = false;
+            self.complete_signaled = false;
         }
     }
 
@@ -1332,102 +1333,133 @@ mod backend {
             if self.verification_started.swap(true, Ordering::AcqRel) {
                 return;
             }
-            let inner = Arc::clone(self);
+            // Verification holds only a weak reference and upgrades per poll
+            // iteration so dropping the last RtcSession handle releases the
+            // session and its peer connection instead of pinning them until
+            // the fingerprint timeout expires.
+            let weak = Arc::downgrade(self);
+            let cancel = self.cancel.clone();
             tokio::spawn(async move {
-                let _ = inner.verify_fingerprint_impl().await;
+                let _ = Self::verify_fingerprint_impl(weak, cancel).await;
             });
         }
 
-        async fn verify_fingerprint_impl(self: &Arc<Self>) -> Result<(), RtcError> {
-            let Some(expected) = self
-                .remote
-                .lock()
-                .expect("remote description mutex poisoned")
-                .expected_fingerprint
-                .clone()
-            else {
-                let message = "no expected remote DTLS fingerprint installed".to_owned();
-                self.fingerprint_tx
-                    .send_replace(FingerprintState::Failed(message.clone()));
-                let _ = Arc::clone(self)
-                    .shutdown_with_state(RtcConnectionState::Failed)
-                    .await;
-                return Err(RtcError::FingerprintVerificationFailed(message));
+        async fn verify_fingerprint_impl(
+            weak: Weak<Self>,
+            cancel: CancellationToken,
+        ) -> Result<(), RtcError> {
+            let (expected, pc, deadline) = {
+                let Some(inner) = weak.upgrade() else {
+                    return Err(RtcError::Closed);
+                };
+                let expected = inner
+                    .remote
+                    .lock()
+                    .expect("remote description mutex poisoned")
+                    .expected_fingerprint
+                    .clone();
+                let Some(expected) = expected else {
+                    let message = "no expected remote DTLS fingerprint installed".to_owned();
+                    inner
+                        .fingerprint_tx
+                        .send_replace(FingerprintState::Failed(message.clone()));
+                    let _ = inner.shutdown_with_state(RtcConnectionState::Failed).await;
+                    return Err(RtcError::FingerprintVerificationFailed(message));
+                };
+                let pc = match inner.pc() {
+                    Ok(pc) => pc,
+                    Err(err) => return Err(err),
+                };
+                if inner.local_policy().is_some()
+                    && let Err(err) = inner.enforce_local_path().await
+                {
+                    inner
+                        .fingerprint_tx
+                        .send_replace(FingerprintState::Failed(err.to_string()));
+                    return Err(err);
+                }
+                let deadline = Instant::now() + inner.fingerprint_verify_timeout;
+                (expected, pc, deadline)
             };
-            let pc = match self.pc() {
-                Ok(pc) => pc,
-                Err(err) => return Err(err),
-            };
-            if self.local_policy().is_some()
-                && let Err(err) = self.enforce_local_path().await
-            {
-                self.fingerprint_tx
-                    .send_replace(FingerprintState::Failed(err.to_string()));
-                return Err(err);
-            }
-            let deadline = Instant::now() + self.fingerprint_verify_timeout;
             loop {
-                if self.closed.load(Ordering::Acquire) {
+                let Some(inner) = weak.upgrade() else {
+                    return Err(RtcError::Closed);
+                };
+                if inner.closed.load(Ordering::Acquire) {
                     return Err(RtcError::Closed);
                 }
-                let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
+                drop(inner);
+                let report = tokio::select! {
+                    _ = cancel.cancelled() => return Err(RtcError::Closed),
+                    report = pc.get_stats(Instant::now(), StatsSelector::None) => report,
+                };
+                let Some(inner) = weak.upgrade() else {
+                    return Err(RtcError::Closed);
+                };
+                if inner.closed.load(Ordering::Acquire) {
+                    return Err(RtcError::Closed);
+                }
                 if let Some(raw) = remote_certificate_fingerprint(&report) {
                     let actual = match DtlsFingerprint::from_stat_value(&raw) {
                         Ok(actual) => actual,
                         Err(err) => {
                             let message = err.to_string();
-                            self.fingerprint_tx
+                            inner
+                                .fingerprint_tx
                                 .send_replace(FingerprintState::Failed(message.clone()));
-                            let _ = Arc::clone(self)
-                                .shutdown_with_state(RtcConnectionState::Failed)
-                                .await;
+                            let _ = inner.shutdown_with_state(RtcConnectionState::Failed).await;
                             return Err(RtcError::FingerprintVerificationFailed(message));
                         }
                     };
                     if actual == expected {
-                        if self.local_policy().is_some()
-                            && let Err(err) = self.enforce_local_path().await
+                        if inner.local_policy().is_some()
+                            && let Err(err) = inner.enforce_local_path().await
                         {
-                            self.fingerprint_tx
+                            inner
+                                .fingerprint_tx
                                 .send_replace(FingerprintState::Failed(err.to_string()));
                             return Err(err);
                         }
                         tracing::debug!(
-                            role = ?self.role,
-                            generation = self.generation.get(),
+                            role = ?inner.role,
+                            generation = inner.generation.get(),
                             "remote DTLS fingerprint verified"
                         );
-                        self.fingerprint_tx.send_replace(FingerprintState::Verified);
+                        inner
+                            .fingerprint_tx
+                            .send_replace(FingerprintState::Verified);
                         return Ok(());
                     }
                     tracing::debug!(
-                        role = ?self.role,
-                        generation = self.generation.get(),
+                        role = ?inner.role,
+                        generation = inner.generation.get(),
                         "remote DTLS fingerprint mismatch"
                     );
                     let message = "negotiated remote DTLS fingerprint mismatch".to_owned();
-                    self.fingerprint_tx
+                    inner
+                        .fingerprint_tx
                         .send_replace(FingerprintState::Failed(message.clone()));
-                    let _ = Arc::clone(self)
-                        .shutdown_with_state(RtcConnectionState::Failed)
-                        .await;
+                    let _ = inner.shutdown_with_state(RtcConnectionState::Failed).await;
                     return Err(RtcError::FingerprintMismatch);
                 }
                 if Instant::now() >= deadline {
                     tracing::debug!(
-                        role = ?self.role,
-                        generation = self.generation.get(),
+                        role = ?inner.role,
+                        generation = inner.generation.get(),
                         "remote DTLS fingerprint verification timed out"
                     );
                     let message = "remote DTLS certificate fingerprint unavailable".to_owned();
-                    self.fingerprint_tx
+                    inner
+                        .fingerprint_tx
                         .send_replace(FingerprintState::Failed(message.clone()));
-                    let _ = Arc::clone(self)
-                        .shutdown_with_state(RtcConnectionState::Failed)
-                        .await;
+                    let _ = inner.shutdown_with_state(RtcConnectionState::Failed).await;
                     return Err(RtcError::FingerprintVerificationFailed(message));
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                drop(inner);
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(RtcError::Closed),
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
             }
         }
 
@@ -3525,6 +3557,129 @@ mod backend {
                 1
             );
             let _ = session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn restarted_gathering_emits_candidate_and_second_complete() {
+            let session = local_loopback_session(703).await;
+            session.inner.handle_local_candidate(ice_candidate_event(
+                RTCIceCandidateType::Host,
+                "127.0.0.1",
+                5000,
+                "0.0.0.0",
+                0,
+            ));
+            session
+                .inner
+                .handle_gathering_state(RTCIceGatheringState::Complete);
+            assert!(matches!(
+                session.next_signaling_event().await.expect("first event"),
+                SignalingEvent::LocalCandidate(_)
+            ));
+            assert!(matches!(
+                session
+                    .next_signaling_event()
+                    .await
+                    .expect("first complete"),
+                SignalingEvent::IceGatheringComplete { .. }
+            ));
+            session
+                .inner
+                .handle_gathering_state(RTCIceGatheringState::Gathering);
+            session.inner.handle_local_candidate(ice_candidate_event(
+                RTCIceCandidateType::Host,
+                "127.0.0.1",
+                5001,
+                "0.0.0.0",
+                0,
+            ));
+            session
+                .inner
+                .handle_gathering_state(RTCIceGatheringState::Complete);
+            assert!(matches!(
+                session
+                    .next_signaling_event()
+                    .await
+                    .expect("restarted candidate"),
+                SignalingEvent::LocalCandidate(_)
+            ));
+            assert!(matches!(
+                session
+                    .next_signaling_event()
+                    .await
+                    .expect("second complete"),
+                SignalingEvent::IceGatheringComplete { .. }
+            ));
+            let _ = session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn dropping_session_cancels_pending_fingerprint_verification() {
+            let policy =
+                NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, IpFamily::Any)
+                    .unwrap();
+            let session = RtcSession::new_listener(
+                AdapterConfig::loopback_for_tests(Generation::new(710), policy)
+                    .with_fingerprint_verify_timeout(Duration::from_secs(60)),
+            )
+            .await
+            .expect("listener");
+            let expected = DtlsFingerprint::new(
+                "sha-256",
+                "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F",
+            )
+            .unwrap();
+            session
+                .inner
+                .begin_remote_description(&expected)
+                .expect("expected fingerprint");
+            let weak = Arc::downgrade(&session.inner);
+            session.inner.start_verification();
+            assert!(session.inner.verification_started.load(Ordering::Acquire));
+            // Let the verifier enter its polling loop before dropping the handle.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(session);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if weak.upgrade().is_none() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("session inner must be released promptly after drop");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn dropping_strict_local_policy_session_releases_inner_during_verification() {
+            let session = local_loopback_session(711).await;
+            let expected = DtlsFingerprint::new(
+                "sha-256",
+                "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F",
+            )
+            .unwrap();
+            session
+                .inner
+                .begin_remote_description(&expected)
+                .expect("expected fingerprint");
+            let weak = Arc::downgrade(&session.inner);
+            session.inner.start_verification();
+            assert!(session.inner.verification_started.load(Ordering::Acquire));
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            drop(session);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if weak.upgrade().is_none() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("strict local-policy session inner must be released promptly after drop");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1157,6 +1157,13 @@ fn json_events_schema_and_error_mapping() {
     assert!(recovery_for_error_code("AMBIGUOUS_SELECTION").contains("discover"));
     assert!(recovery_for_error_code("BUSY").contains("--wait"));
     assert!(recovery_for_error_code("TARGET_ADDRESS_DENIED").contains("private"));
+    for code in ["INVALID_REQUEST", "NOT_FOUND"] {
+        let recovery = recovery_for_error_code(code).to_ascii_lowercase();
+        assert!(
+            !recovery.contains("totp") && !recovery.contains("2fa"),
+            "generic recovery for {code} must be identifier-neutral"
+        );
+    }
     assert_eq!(exit_status_for_error_code(CONFIG_NOT_FOUND), 2);
     assert_eq!(exit_status_for_error_code(CONFIG_INVALID), 2);
     assert_eq!(exit_status_for_error_code(ENV_INVALID), 2);
