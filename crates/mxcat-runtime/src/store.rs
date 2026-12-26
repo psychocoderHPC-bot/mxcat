@@ -804,11 +804,12 @@ impl EnrollmentReplayState {
         Ok(())
     }
 
-    /// Remove entries expired at or before `now_ms`; returns whether anything
-    /// was removed.
+    /// Remove entries expired before `now_ms`; returns whether anything was
+    /// removed. Entries expiring exactly at `now_ms` are retained so replay
+    /// protection covers the full freshness boundary.
     pub fn prune_expired(&mut self, now_ms: u64) -> bool {
         let before = self.entries.len();
-        self.entries.retain(|entry| entry.expires_at_ms > now_ms);
+        self.entries.retain(|entry| entry.expires_at_ms >= now_ms);
         self.entries.len() != before
     }
 }
@@ -1883,6 +1884,10 @@ pub trait StateStore: Send + Sync {
     fn save_account_binding(&self, binding: &AccountBinding) -> Result<(), StoreError> {
         binding.validate()
     }
+    /// Remove any persistent profile account binding.
+    fn delete_account_binding(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Load durable consumed-enrollment replay state.
     fn load_enrollment_replay(&self) -> Result<EnrollmentReplayState, StoreError> {
         Ok(EnrollmentReplayState::empty())
@@ -2242,6 +2247,25 @@ impl StateStore for ProfileStateStore {
         self.write_json(&self.account_binding_path(), binding)
     }
 
+    fn delete_account_binding(&self) -> Result<(), StoreError> {
+        let path = self.account_binding_path();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StoreError::Symlink);
+                }
+                if !meta.is_file() {
+                    return Err(StoreError::NotRegularFile);
+                }
+                fs::remove_file(&path)?;
+                sync_dir(&self.root)?;
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn load_enrollment_replay(&self) -> Result<EnrollmentReplayState, StoreError> {
         if let Some(reason) = self.approval_poison_reason()? {
             return Err(StoreError::ApprovalStatePoisoned(reason));
@@ -2462,6 +2486,11 @@ impl StateStore for MemoryStateStore {
     fn save_account_binding(&self, binding: &AccountBinding) -> Result<(), StoreError> {
         binding.validate()?;
         self.inner.lock().unwrap().account_binding = Some(binding.clone());
+        Ok(())
+    }
+
+    fn delete_account_binding(&self) -> Result<(), StoreError> {
+        self.inner.lock().unwrap().account_binding = None;
         Ok(())
     }
 

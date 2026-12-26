@@ -1583,3 +1583,203 @@ async fn live_enrollment_transport_without_attached_session_fails_closed() {
     let error = backend.next_inbound().await.unwrap_err();
     assert!(matches!(error, EngineError::BackendUnavailable(_)));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_device_cancels_pending_request_and_audits_cancelled() {
+    let mut trio = setup_trio(true).await;
+    let admin_prompt = request_new_access(&mut trio).await;
+    let request_id = admin_prompt.request.clone();
+    wait_for_approval(&mut trio.work.client, "NEW", Some(&request_id)).await;
+
+    let revoked = trio
+        .work
+        .client
+        .call(IpcRequest::Revoke {
+            device: "NEW".into(),
+        })
+        .await
+        .expect("revoke device with pending request");
+    assert!(matches!(revoked, IpcResult::Revoked { .. }));
+    match trio.work.client.call(IpcRequest::Approvals).await.unwrap() {
+        IpcResult::Approvals { requests } => assert!(
+            requests.is_empty(),
+            "revoke must cancel pending requests for the revoked device"
+        ),
+        other => panic!("expected Approvals, got {other:?}"),
+    }
+    let stale_approve = trio
+        .work
+        .client
+        .call(IpcRequest::Approve {
+            request: request_id.clone(),
+        })
+        .await
+        .expect_err("stale approval after revoke must fail");
+    assert_eq!(stale_approve.code, "NOT_FOUND");
+    let approvals = trio.work.store.load_approvals().unwrap();
+    assert!(
+        approvals
+            .approved_devices
+            .iter()
+            .all(|entry| entry.device_id != "NEW"),
+        "revoked device must not gain approval"
+    );
+    let audit = trio.work.store.load_audit_log().unwrap();
+    assert!(audit.records.iter().any(|record| {
+        record.request_id.as_deref() == Some(request_id.as_str())
+            && record.decision == AuditDecision::Cancelled
+    }));
+    trio.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_approver_cancels_pending_request_for_derived_revoked_device() {
+    let mut trio = setup_trio(true).await;
+    trio.work
+        .client
+        .call(IpcRequest::Trust {
+            device: "SPOOF".into(),
+        })
+        .await
+        .expect("trust SPOOF on WORK");
+    trio.work
+        .client
+        .call(IpcRequest::ApproverAdd {
+            device: "SPOOF".into(),
+        })
+        .await
+        .expect("add SPOOF approver on WORK");
+
+    let spoof_paths = trio.env.paths("spoof");
+    {
+        let store = trio.env.store(&spoof_paths);
+        store
+            .save_credentials(&credentials_for(USER, "SPOOF"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[("WORK", &key_fingerprint(WORK_KEY))]))
+            .unwrap();
+    }
+    let spoof_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            trio.hub.clone(),
+            loopback_identity(USER, "SPOOF", SPOOF_KEY),
+        ),
+        LoopbackRtcBackend::new(trio.hub.clone(), "SPOOF"),
+    ));
+    let spoof_cancel = CancellationToken::new();
+    let spoof_handle = spawn_engine_daemon(
+        DaemonConfig::new(spoof_paths.clone()).unwrap(),
+        spoof_engine,
+        trio.env.store(&spoof_paths),
+        spoof_cancel.clone(),
+    )
+    .await;
+    let mut spoof_client = ready_client(&spoof_paths).await;
+
+    let now = now_ms();
+    let first = EnrollmentMessage {
+        v: 1,
+        kind: EnrollmentKind::EnrollmentRequest,
+        id: proto_id(0x71),
+        to: proto_device("WORK"),
+        sent_ms: TimestampMs::from_millis(now),
+        ttl_ms: DurationMs::from_millis(ENROLL_TTL_MS),
+        request_id: None,
+        instance: None,
+        challenge: None,
+        requester_device: Some(proto_device("NEW")),
+        requester_key: Some(PeerKey::new(NEW_KEY).unwrap()),
+        approver: Some(proto_device("SPOOF")),
+        confirmation_phrase: None,
+        single_use: Some(true),
+    };
+    let first_id = first.id.as_str().to_owned();
+    trio.hub
+        .deliver_enrollment_message("NEW", "WORK", first)
+        .unwrap();
+    let spoof_prompt = wait_for_approval(&mut spoof_client, "NEW", Some(&first_id)).await;
+    spoof_client
+        .call(IpcRequest::Approve {
+            request: spoof_prompt.request.clone(),
+        })
+        .await
+        .expect("SPOOF approves NEW");
+    wait_until_grant(&trio.work.store, "NEW", "SPOOF").await;
+
+    let second = EnrollmentMessage {
+        v: 1,
+        kind: EnrollmentKind::EnrollmentRequest,
+        id: proto_id(0x72),
+        to: proto_device("WORK"),
+        sent_ms: TimestampMs::from_millis(now_ms()),
+        ttl_ms: DurationMs::from_millis(ENROLL_TTL_MS),
+        request_id: None,
+        instance: None,
+        challenge: None,
+        requester_device: Some(proto_device("NEW")),
+        requester_key: Some(PeerKey::new(NEW_KEY).unwrap()),
+        approver: Some(proto_device("ADMIN")),
+        confirmation_phrase: None,
+        single_use: Some(true),
+    };
+    let second_id = second.id.as_str().to_owned();
+    trio.hub
+        .deliver_enrollment_message("NEW", "WORK", second)
+        .unwrap();
+    wait_for_approval(&mut trio.work.client, "NEW", Some(&second_id)).await;
+
+    trio.work
+        .client
+        .call(IpcRequest::Revoke {
+            device: "SPOOF".into(),
+        })
+        .await
+        .expect("revoke SPOOF approver");
+    match trio.work.client.call(IpcRequest::Approvals).await.unwrap() {
+        IpcResult::Approvals { requests } => assert!(
+            requests.is_empty(),
+            "derived revocation must cancel pending requests for the derived device"
+        ),
+        other => panic!("expected Approvals, got {other:?}"),
+    }
+    let stale_approve = trio
+        .work
+        .client
+        .call(IpcRequest::Approve {
+            request: second_id.clone(),
+        })
+        .await
+        .expect_err("stale approval for derived-revoked device must fail");
+    assert_eq!(stale_approve.code, "NOT_FOUND");
+    let approvals = trio.work.store.load_approvals().unwrap();
+    assert!(
+        approvals
+            .approved_devices
+            .iter()
+            .all(|entry| entry.device_id != "NEW" && entry.device_id != "SPOOF"),
+        "derived grant and revoked approver must be removed"
+    );
+    assert!(
+        approvals
+            .approvers
+            .iter()
+            .all(|approver| approver.device_id != "SPOOF"),
+        "revoked approver must be removed"
+    );
+    let audit = trio.work.store.load_audit_log().unwrap();
+    assert!(audit.records.iter().any(|record| {
+        record.request_id.as_deref() == Some(second_id.as_str())
+            && record.decision == AuditDecision::Cancelled
+    }));
+    assert!(audit.records.iter().any(|record| {
+        record.decision == AuditDecision::Revoked
+            && record.requester_device.as_deref() == Some("NEW")
+    }));
+
+    drop(spoof_client);
+    spoof_cancel.cancel();
+    let report = spoof_handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    trio.shutdown().await;
+}

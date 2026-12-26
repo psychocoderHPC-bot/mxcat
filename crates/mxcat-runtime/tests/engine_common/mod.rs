@@ -667,6 +667,10 @@ impl StateStore for ControlledStore {
         self.inner.save_account_binding(binding)
     }
 
+    fn delete_account_binding(&self) -> Result<(), StoreError> {
+        self.inner.delete_account_binding()
+    }
+
     fn load_enrollment_replay(
         &self,
     ) -> Result<mxcat_runtime::store::EnrollmentReplayState, StoreError> {

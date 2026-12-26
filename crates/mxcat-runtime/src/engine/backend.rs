@@ -2303,6 +2303,17 @@ mod production {
             own_user: UserId,
             own_device: MatrixDeviceId,
         ) -> Result<super::InstalledSession, EngineError> {
+            self.install_live_with_previous(sdk, own_user, own_device)
+                .await
+                .map(|(session, _)| session)
+        }
+
+        async fn install_live_with_previous(
+            &self,
+            sdk: Arc<SdkMatrix>,
+            own_user: UserId,
+            own_device: MatrixDeviceId,
+        ) -> Result<(super::InstalledSession, Option<Arc<LiveShared>>), EngineError> {
             self.install_live_guarded(sdk, own_user, own_device, None)
                 .await
         }
@@ -2316,6 +2327,7 @@ mod production {
         ) -> Result<super::InstalledSession, EngineError> {
             self.install_live_guarded(sdk, own_user, own_device, Some(expected_previous))
                 .await
+                .map(|(session, _)| session)
         }
 
         async fn install_live_guarded(
@@ -2324,7 +2336,7 @@ mod production {
             own_user: UserId,
             own_device: MatrixDeviceId,
             expected_previous: Option<Option<super::SessionGeneration>>,
-        ) -> Result<super::InstalledSession, EngineError> {
+        ) -> Result<(super::InstalledSession, Option<Arc<LiveShared>>), EngineError> {
             if self.shutdown_token.is_cancelled() {
                 return Err(EngineError::BackendUnavailable(
                     "matrix backend is shutting down".into(),
@@ -2390,12 +2402,12 @@ mod production {
                 .pop();
             let refresh = async {
                 #[cfg(test)]
-                if self.skip_next_install_refresh.swap(false, Ordering::SeqCst) {
-                    return Ok::<_, SdkError>((Vec::new(), Vec::new()));
-                }
-                #[cfg(test)]
                 if let Some(gate) = refresh_gate.as_ref() {
                     gate.block().await;
+                }
+                #[cfg(test)]
+                if self.skip_next_install_refresh.swap(false, Ordering::SeqCst) {
+                    return Ok::<_, SdkError>((Vec::new(), Vec::new()));
                 }
                 live.refresh_directory().await
             };
@@ -2439,12 +2451,13 @@ mod production {
                     "Matrix session changed during install; retry".into(),
                 ));
             }
-            let previous_generation = self
+            let previous_live = self
                 .live
                 .lock()
                 .expect("live mutex poisoned")
                 .as_ref()
-                .map(|current| current.generation);
+                .cloned();
+            let previous_generation = previous_live.as_ref().map(|current| current.generation);
             // From the moment teardown of the previous sync owner starts,
             // cancellation before publication must leave no published live
             // session behind. The guard clears the previous live generation
@@ -2504,10 +2517,89 @@ mod production {
                 // publication or block the install after it became visible.
                 tokio::spawn(cancel_verification_entries(stale_verifications));
             }
-            Ok(super::InstalledSession {
-                identity,
-                generation,
-            })
+            Ok((
+                super::InstalledSession {
+                    identity,
+                    generation,
+                },
+                previous_live,
+            ))
+        }
+
+        /// Re-publish the live session replaced by a rejected login candidate
+        /// after post-install cancellation. The exact previous installation
+        /// (generation and identity) is restored with a fresh sync owner so
+        /// engine credentials and binding stay coherent. Returns false without
+        /// touching live state if a newer installation/logout already replaced
+        /// the candidate.
+        async fn restore_prior_live_after_cancelled_install(
+            &self,
+            candidate: &super::InstalledSession,
+            previous: Arc<LiveShared>,
+        ) -> bool {
+            let candidate_live = {
+                let _guard = self.install_lock.lock().await;
+                let matches_candidate = |live: &LiveShared| {
+                    live.generation == candidate.generation
+                        && live.own_user.as_str() == candidate.identity.user_id
+                        && live.own_device.as_str() == candidate.identity.device_id
+                };
+                let matches_now = self
+                    .live
+                    .lock()
+                    .expect("live mutex poisoned")
+                    .as_ref()
+                    .is_some_and(|live| matches_candidate(live));
+                if !matches_now {
+                    return false;
+                }
+                self.stop_sync().await;
+                self.cancel_verifications(Some(candidate.generation)).await;
+                let _approval_guard = self.approval_directory.lock().await;
+                let mut inbound_rx_guard = self.inbound_rx.lock().await;
+                let mut sync_task_guard = self.sync_task.lock().await;
+                let removed = {
+                    let mut slot = self.live.lock().expect("live mutex poisoned");
+                    if slot.as_ref().is_some_and(|live| matches_candidate(live)) {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                };
+                let Some(removed) = removed else {
+                    return false;
+                };
+                if !self.shutdown_token.is_cancelled() {
+                    let approvals = self
+                        .approvals
+                        .lock()
+                        .expect("approvals mutex poisoned")
+                        .clone();
+                    previous.apply_approvals(&approvals);
+                    let source: Arc<dyn FilteredSyncSource> = Arc::new(ProductionSyncSource {
+                        live: previous.clone(),
+                        approvals: self.approvals.clone(),
+                        approval_directory: self.approval_directory.clone(),
+                        auth_refresh: self.auth_refresh.clone(),
+                    });
+                    let (tx, rx) = mpsc::channel(64);
+                    let handle = spawn_filtered_sync(
+                        source,
+                        tx,
+                        CancellationToken::new(),
+                        SyncTiming::default(),
+                    );
+                    *self.live.lock().expect("live mutex poisoned") = Some(previous);
+                    self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
+                    *inbound_rx_guard = Some(rx);
+                    *sync_task_guard = Some(handle);
+                } else {
+                    self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
+                }
+                removed
+            };
+            let _ = candidate_live.sdk.logout().await;
+            true
         }
 
         pub async fn connect_sdk(
@@ -2901,11 +2993,11 @@ mod production {
                         device_id: own_device.as_str().to_owned(),
                         is_guest: info.whoami.is_guest,
                     };
-                    let session = match self
-                        .install_live(pending.sdk.clone(), own_user, own_device)
+                    let (session, previous_live) = match self
+                        .install_live_with_previous(pending.sdk.clone(), own_user, own_device)
                         .await
                     {
-                        Ok(session) => session,
+                        Ok(installed) => installed,
                         Err(error) => {
                             // The SDK authenticated on the server but failed
                             // before becoming the live session: revoke and
@@ -2917,7 +3009,16 @@ mod production {
                         }
                     };
                     if cancel.is_cancelled() {
-                        let _ = self.logout_session(&session).await;
+                        let restored_prior = match previous_live {
+                            Some(previous) => {
+                                self.restore_prior_live_after_cancelled_install(&session, previous)
+                                    .await
+                            }
+                            None => false,
+                        };
+                        if !restored_prior {
+                            let _ = self.logout_session(&session).await;
+                        }
                         return Ok(LoginPollOutcome::Failed("login was cancelled".into()));
                     }
                     Ok(LoginPollOutcome::Success {
@@ -4551,6 +4652,9 @@ mod production {
                 generation,
             ));
             let inner = Arc::new(ProductionInner::new());
+            inner
+                .next_session_generation
+                .store(generation, Ordering::SeqCst);
             *inner.live.lock().expect("live mutex poisoned") = Some(live.clone());
             (inner, live, base)
         }
@@ -5358,6 +5462,63 @@ mod production {
             let _ = std::fs::remove_dir_all(&base);
         }
 
+        #[tokio::test]
+        async fn delayed_directory_fetch_after_approval_only_mutation_resets_verification() {
+            let (inner, live, base) = offline_production_live("SELF", 1).await;
+            let peer = MatrixDeviceId::parse("PEER").unwrap();
+            let key = DeviceKey::parse("curve-key-peer").unwrap();
+            let fingerprint = key.full_fingerprint();
+            {
+                let mut directory = live.directory.lock().expect("directory mutex poisoned");
+                directory.update_device(peer.clone(), None, Some(key.clone()), true, false);
+            }
+            let stale_context = live.begin_directory_fetch();
+            let approved = ApprovalState {
+                schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
+                approved_devices: vec![ApprovedDevice {
+                    device_id: "PEER".into(),
+                    key_fingerprint: fingerprint,
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                }],
+                approvers: Vec::new(),
+            };
+            inner
+                .sync_approvals(&approved)
+                .await
+                .expect("approval-only local mutation");
+            assert!(
+                live.directory_snapshot()
+                    .get(&peer)
+                    .is_some_and(|record| record.is_approved_with_key(&key))
+            );
+            let stale_fetch = vec![FetchedDevice {
+                device_id: peer.clone(),
+                label: None,
+                key: Some(key.clone()),
+                verified: false,
+                cross_signed_by_owner: false,
+            }];
+            let (updates, missing) = live
+                .finish_directory_fetch(stale_context, &stale_fetch)
+                .expect("stale fetch applied");
+            assert!(missing.is_empty());
+            assert!(updates.iter().any(|update| {
+                update.device_id.as_ref() == Some(&peer)
+                    && update.verification_reset
+                    && update.approval_removed
+            }));
+            let directory = live.directory_snapshot();
+            let record = directory.get(&peer).unwrap();
+            assert_eq!(record.verification, VerificationState::Reset);
+            assert!(!record.is_verified_with_key(&key));
+            assert!(!record.is_approved_with_key(&key));
+            assert!(!record.cross_signed_by_owner);
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
         #[test]
         fn sas_binding_rejects_key_rotation_and_session_replacement() {
             let device = MatrixDeviceId::parse("PEER").unwrap();
@@ -5716,6 +5877,54 @@ mod production {
                 inner.pending_login_logout_calls.load(Ordering::SeqCst),
                 1,
                 "expired pending login must attempt SDK logout"
+            );
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
+        async fn poll_login_cancel_during_install_restores_prior_live_session() {
+            let (inner, live, base) = offline_production_live("DEV", 1).await;
+            let prior_session = inner.live_session().expect("seeded prior live session");
+            inner.skip_next_install_refresh();
+            let gate = inner.block_next_install_refresh();
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(offline_session_info()));
+            let task = tokio::spawn(async {});
+            let cancel = CancellationToken::new();
+            *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                sdk: live.sdk.clone(),
+                expected_user: UserId::parse("@alice:example.org").unwrap(),
+                expected_device: Some(MatrixDeviceId::parse("DEV").unwrap()),
+                device_name: None,
+                receiver: rx,
+                task,
+                cancel: cancel.clone(),
+                expires_at_ms: 10_000,
+                homeserver: "https://matrix.example.org".to_owned(),
+            });
+            *inner.active_login_cancel.lock().await = Some(ActiveLogin { cancel });
+            let poll_inner = inner.clone();
+            let poll = tokio::spawn(async move { poll_inner.poll_login(1).await });
+            assert!(
+                gate.wait_entered(Duration::from_secs(3)).await,
+                "poll login must pause in install refresh"
+            );
+            inner.cancel_pending_login().await;
+            gate.release();
+            let outcome = poll.await.expect("poll join").expect("poll_login result");
+            assert!(matches!(outcome, LoginPollOutcome::Failed(_)));
+            assert!(inner.pending_login.lock().await.is_none());
+            assert!(inner.active_login_cancel.lock().await.is_none());
+            let restored = inner.live_session().expect("prior live session restored");
+            assert_eq!(
+                restored, prior_session,
+                "post-install cancellation must restore the exact prior installation"
+            );
+            assert!(
+                inner.sync_task.lock().await.is_some(),
+                "restored prior live session must have a sync owner"
             );
             drop(inner);
             drop(live);

@@ -1469,6 +1469,9 @@ pub struct DeviceSummary {
 #[derive(Clone, Debug)]
 pub struct DeviceDirectory {
     devices: BTreeMap<DeviceId, DeviceRecord>,
+    /// Devices whose current verification came from an explicit local
+    /// verification rather than directory state.
+    locally_verified: BTreeSet<DeviceId>,
     epoch: u64,
 }
 
@@ -1484,6 +1487,7 @@ impl DeviceDirectory {
     pub fn new() -> Self {
         Self {
             devices: BTreeMap::new(),
+            locally_verified: BTreeSet::new(),
             epoch: 0,
         }
     }
@@ -1585,6 +1589,7 @@ impl DeviceDirectory {
                 VerificationState::Unverified
             };
         }
+        self.locally_verified.remove(&device_id);
         self.devices.insert(device_id, record);
         if key_changed || verification_reset {
             update.epoch = self.bump_epoch();
@@ -1595,12 +1600,15 @@ impl DeviceDirectory {
     }
 
     /// Updates a device from a directory fetch while preserving existing local
-    /// verification, approval, pinned key, revocation and owner-cross-signing
-    /// state when the fetched key is unchanged.
+    /// approval, pinned key and revocation state when the fetched key is
+    /// unchanged.
     ///
     /// Used when a local verification or approval change raced a delayed
-    /// directory fetch. A changed, added or removed key falls back to the
-    /// normal [`Self::update_device`] fail-closed reset behavior.
+    /// directory fetch. Explicit local verification is preserved when the
+    /// fetched directory reports verification loss, but directory-derived
+    /// verification is not: it fails closed by resetting verification,
+    /// approval and pin. A changed, added or removed key falls back to the
+    /// normal [`Self::update_device`] reset behavior.
     pub fn update_device_preserving_local_trust(
         &mut self,
         device_id: DeviceId,
@@ -1609,10 +1617,13 @@ impl DeviceDirectory {
         verified_by_matrix: bool,
         cross_signed_by_owner: bool,
     ) -> DeviceUpdate {
-        let preserve = self
-            .devices
-            .get(&device_id)
-            .is_some_and(|record| record.key == key);
+        let locally_verified = self.locally_verified.contains(&device_id);
+        let preserve = self.devices.get(&device_id).is_some_and(|record| {
+            record.key == key
+                && (verified_by_matrix
+                    || record.verification != VerificationState::Verified
+                    || locally_verified)
+        });
         if !preserve {
             return self.update_device(
                 device_id,
@@ -1624,6 +1635,10 @@ impl DeviceDirectory {
         }
         if let Some(record) = self.devices.get_mut(&device_id) {
             record.label = label;
+            record.cross_signed_by_owner = cross_signed_by_owner && !record.session_revoked;
+            if verified_by_matrix && record.verification != VerificationState::Reset {
+                record.verification = VerificationState::Verified;
+            }
         }
         DeviceUpdate {
             device_id: Some(device_id),
@@ -1661,11 +1676,13 @@ impl DeviceDirectory {
             record.approval = ApprovalState::None;
             record.pinned_key = None;
             record.verification = VerificationState::Reset;
+            self.locally_verified.remove(device_id);
             update.verification_reset = true;
             update.epoch = self.bump_epoch();
             return Err(IdentityError::VerificationFailed);
         }
         record.verification = VerificationState::Verified;
+        self.locally_verified.insert(device_id.clone());
         update.epoch = self.epoch;
         Ok(update)
     }
@@ -1689,6 +1706,7 @@ impl DeviceDirectory {
         record.approval = ApprovalState::None;
         record.pinned_key = None;
         record.verification = VerificationState::Reset;
+        self.locally_verified.remove(device_id);
         update.verification_reset = true;
         update.epoch = self.bump_epoch();
         Ok(update)
@@ -1790,6 +1808,7 @@ impl DeviceDirectory {
         record.pinned_key = None;
         record.verification = VerificationState::Reset;
         record.cross_signed_by_owner = false;
+        self.locally_verified.remove(device_id);
         update.verification_reset = true;
         update.session_revoked = true;
         update.epoch = self.bump_epoch();
@@ -1861,11 +1880,13 @@ impl DeviceDirectory {
             version: u8,
             epoch: u64,
             devices: Vec<&'a DeviceRecord>,
+            locally_verified: Vec<&'a DeviceId>,
         }
         serde_json::to_string(&Snapshot {
             version: 1,
             epoch: self.epoch,
             devices: self.devices.values().collect(),
+            locally_verified: self.locally_verified.iter().collect(),
         })
         .map_err(|_| IdentityError::MalformedJson)
     }
@@ -1902,6 +1923,8 @@ impl DeviceDirectory {
             version: u8,
             epoch: u64,
             devices: Vec<RawRecord>,
+            #[serde(default)]
+            locally_verified: Vec<String>,
         }
         let snapshot: RawSnapshot =
             serde_json::from_str(body).map_err(|_| IdentityError::MalformedJson)?;
@@ -1910,6 +1933,7 @@ impl DeviceDirectory {
         }
         let mut directory = Self {
             devices: BTreeMap::new(),
+            locally_verified: BTreeSet::new(),
             epoch: snapshot.epoch,
         };
         for raw in snapshot.devices {
@@ -1961,6 +1985,16 @@ impl DeviceDirectory {
                     cross_signed_by_owner: raw.cross_signed_by_owner,
                 },
             );
+        }
+        for raw_id in snapshot.locally_verified {
+            let device_id = DeviceId::parse(&raw_id)?;
+            let valid = directory.devices.get(&device_id).is_some_and(|record| {
+                record.verification == VerificationState::Verified && !record.session_revoked
+            });
+            if !valid {
+                return Err(IdentityError::MalformedJson);
+            }
+            directory.locally_verified.insert(device_id);
         }
         Ok(directory)
     }
@@ -3002,6 +3036,49 @@ mod tests {
         assert_eq!(directory.revoke_derived_grants(&approver), 1);
         assert!(!directory.is_approved_with_key(&peer, &peer_key));
         assert!(directory.is_approved_with_key(&local, &local_key));
+    }
+
+    #[test]
+    fn preserving_local_trust_requires_local_verification_provenance() {
+        let mut directory = DeviceDirectory::new();
+        let device = DeviceId::parse("PEER").unwrap();
+        let key = DeviceKey::parse("curve-key-peer").unwrap();
+
+        // A directory-verified device with a racing approval-only mutation
+        // must fail closed when the delayed fetch reports verification loss.
+        directory.update_device(device.clone(), None, Some(key.clone()), true, true);
+        assert!(directory.get(&device).unwrap().is_verified_with_key(&key));
+        directory.trust_device(&device, &key, 10).unwrap();
+        let update = directory.update_device_preserving_local_trust(
+            device.clone(),
+            Some("Phone".into()),
+            Some(key.clone()),
+            false,
+            false,
+        );
+        assert!(update.verification_reset);
+        assert!(update.approval_removed);
+        let record = directory.get(&device).unwrap();
+        assert_eq!(record.verification, VerificationState::Reset);
+        assert!(!record.is_verified_with_key(&key));
+        assert!(!record.is_approved_with_key(&key));
+        assert!(!record.cross_signed_by_owner);
+
+        // Explicit local verification survives the same delayed fetch and
+        // retains its provenance across persistence.
+        directory.mark_verified(&device, &key, true).unwrap();
+        let mut restored = DeviceDirectory::from_json(&directory.to_json().unwrap()).unwrap();
+        let update = restored.update_device_preserving_local_trust(
+            device.clone(),
+            None,
+            Some(key.clone()),
+            false,
+            false,
+        );
+        assert!(!update.verification_reset);
+        let record = restored.get(&device).unwrap();
+        assert_eq!(record.verification, VerificationState::Verified);
+        assert!(record.is_verified_with_key(&key));
     }
 
     #[test]

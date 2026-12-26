@@ -367,6 +367,83 @@ impl AuthState {
         self.enrollment_rates.clear();
     }
 
+    /// Install credentials and the attached live session identity for a
+    /// completed login, clearing session-bound state while preserving account
+    /// binding, approvals and device trust. Rebuilds the adapter for the new
+    /// own device. Callers hold the approval gate.
+    pub fn install_login_session(
+        &mut self,
+        credentials: StoredCredentials,
+        identity: OwnIdentity,
+        session_generation: SessionGeneration,
+    ) -> Result<(), EngineError> {
+        if identity.user_id != credentials.user_id || identity.device_id != credentials.device_id {
+            return Err(EngineError::LoginAccountMismatch(
+                "authorization returned inconsistent backend session metadata".into(),
+            ));
+        }
+        let user = UserId::parse(&credentials.user_id)
+            .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
+        let device = MatrixDeviceId::parse(&credentials.device_id)
+            .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
+        self.clear_session();
+        self.account_binding = Some(credentials.user_id.clone());
+        self.credentials = Some(credentials);
+        self.own_identity = Some(identity);
+        self.own_session_generation = Some(session_generation);
+        self.adapter = Some(MatrixAdapter::with_os_random(
+            user,
+            device,
+            self.boot_generation,
+        ));
+        Ok(())
+    }
+
+    /// Cancel pending enrollment requests, requester prompts and outgoing
+    /// request bindings that involve any revoked device. Returns cancelled
+    /// records for audit and marks each request id closed as cancelled.
+    pub fn cancel_pending_for_revoked(
+        &mut self,
+        revoked: &BTreeSet<String>,
+    ) -> Vec<PendingApproval> {
+        if revoked.is_empty() {
+            return Vec::new();
+        }
+        let involves_revoked = |request: &PendingApproval| {
+            revoked.contains(&request.requester_device)
+                || revoked.contains(&request.approver_device)
+                || revoked.contains(&request.listener_device)
+        };
+        let pending_ids: Vec<String> = self
+            .pending_requests
+            .iter()
+            .filter(|(_, request)| involves_revoked(request))
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+        let mut cancelled = Vec::new();
+        for request_id in pending_ids {
+            if let Some(pending) = self.pending_requests.remove(&request_id) {
+                self.mark_closed(&request_id, "cancelled");
+                cancelled.push(pending);
+            }
+        }
+        let prompt_ids: Vec<String> = self
+            .requester_prompts
+            .iter()
+            .filter(|(_, prompt)| involves_revoked(prompt))
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+        for request_id in prompt_ids {
+            if let Some(prompt) = self.requester_prompts.remove(&request_id) {
+                self.mark_closed(&request_id, "cancelled");
+                cancelled.push(prompt);
+            }
+        }
+        self.outgoing_requests
+            .retain(|_, target| !revoked.contains(target));
+        cancelled
+    }
+
     /// Whether the device currently has an explicit verification Reset marker.
     pub fn device_verification_reset(&self, device: &str) -> bool {
         self.device_trust.is_reset(device)
@@ -607,7 +684,7 @@ impl AuthState {
         message_id: &str,
         now: u64,
     ) -> EnrollmentReplayCheckResult {
-        self.enrollment_seen.retain(|_, expires| *expires > now);
+        self.enrollment_seen.retain(|_, expires| *expires >= now);
         let key = (
             sender_device.to_owned(),
             sender_key_fingerprint.to_owned(),
@@ -658,7 +735,7 @@ impl AuthState {
         self.enrollment_seen.clear();
         let mut live = 0usize;
         for entry in replay.entries {
-            if entry.expires_at_ms > now {
+            if entry.expires_at_ms >= now {
                 self.enrollment_seen.insert(
                     (
                         entry.sender_device,
@@ -1072,41 +1149,7 @@ impl AuthState {
             }
         }
 
-        let pending_ids: Vec<String> = self
-            .pending_requests
-            .iter()
-            .filter(|(_, request)| {
-                revoked.contains(&request.requester_device)
-                    || revoked.contains(&request.approver_device)
-                    || revoked.contains(&request.listener_device)
-            })
-            .map(|(request_id, _)| request_id.clone())
-            .collect();
-        let mut cancelled = Vec::new();
-        for request_id in pending_ids {
-            if let Some(pending) = self.pending_requests.remove(&request_id) {
-                self.mark_closed(&request_id, "cancelled");
-                cancelled.push(pending);
-            }
-        }
-        let prompt_ids: Vec<String> = self
-            .requester_prompts
-            .iter()
-            .filter(|(_, prompt)| {
-                revoked.contains(&prompt.requester_device)
-                    || revoked.contains(&prompt.approver_device)
-                    || revoked.contains(&prompt.listener_device)
-            })
-            .map(|(request_id, _)| request_id.clone())
-            .collect();
-        for request_id in prompt_ids {
-            if let Some(prompt) = self.requester_prompts.remove(&request_id) {
-                self.mark_closed(&request_id, "cancelled");
-                cancelled.push(prompt);
-            }
-        }
-        self.outgoing_requests
-            .retain(|_, target| !revoked.contains(target));
+        let cancelled = self.cancel_pending_for_revoked(&revoked);
 
         let audit_changed =
             !cancelled.is_empty() || !removed_approved.is_empty() || !removed_approvers.is_empty();
@@ -1566,25 +1609,46 @@ impl AuthState {
         self.approvals
             .approved_devices
             .retain(|device| device.delegated_by.as_deref() != Some(device_id));
-        let cancelled_pending: Vec<String> = self
+        let mut revoked = BTreeSet::new();
+        revoked.insert(device_id.to_owned());
+        revoked.extend(before.iter().cloned());
+        let cancelled_pending: Vec<(String, PendingApproval)> = self
             .pending_requests
             .iter()
-            .filter(|(_, request)| request.approver_device == device_id)
-            .map(|(request_id, _)| request_id.clone())
+            .filter(|(_, request)| {
+                revoked.contains(&request.requester_device)
+                    || revoked.contains(&request.approver_device)
+                    || revoked.contains(&request.listener_device)
+            })
+            .map(|(request_id, request)| (request_id.clone(), request.clone()))
             .collect();
-        for request_id in cancelled_pending {
+        let mut cancelled = Vec::new();
+        for (request_id, pending) in cancelled_pending {
             self.pending_requests.remove(&request_id);
             self.mark_closed(&request_id, "cancelled");
+            cancelled.push(pending);
         }
-        let cancelled_prompts: Vec<String> = self
+        let cancelled_prompts: Vec<(String, PendingApproval)> = self
             .requester_prompts
             .iter()
-            .filter(|(_, prompt)| prompt.approver_device == device_id)
-            .map(|(request_id, _)| request_id.clone())
+            .filter(|(_, prompt)| {
+                revoked.contains(&prompt.requester_device)
+                    || revoked.contains(&prompt.approver_device)
+                    || revoked.contains(&prompt.listener_device)
+            })
+            .map(|(request_id, prompt)| (request_id.clone(), prompt.clone()))
             .collect();
-        for request_id in cancelled_prompts {
+        for (request_id, prompt) in cancelled_prompts {
             self.requester_prompts.remove(&request_id);
             self.mark_closed(&request_id, "cancelled");
+            cancelled.push(prompt);
+        }
+        self.outgoing_requests
+            .retain(|_, target| !revoked.contains(target));
+        let own_device = self.own_device_id().unwrap_or_else(|| "local".to_owned());
+        for pending in &cancelled {
+            self.audit_log
+                .push(pending.audit_record(now, &own_device, AuditDecision::Cancelled));
         }
         if let Some(adapter) = self.adapter.as_mut()
             && let Ok(approver) = MatrixDeviceId::parse(device_id)
@@ -1593,7 +1657,6 @@ impl AuthState {
                 .enrollment
                 .remove_approver(&mut adapter.directory, &approver);
         }
-        let _ = now;
         self.bump_trust_epoch();
         Ok((record, before))
     }
@@ -2052,6 +2115,20 @@ mod tests {
             key_fingerprint: "ADMIN-fp".into(),
             granted_at_ms: 1,
         });
+        state.approvals.approved_devices = vec![
+            ApprovedDevice {
+                device_id: "ADMIN".into(),
+                key_fingerprint: "ADMIN-fp".into(),
+                delegated_by: None,
+                approved_at_ms: 1,
+            },
+            ApprovedDevice {
+                device_id: "DERIVED".into(),
+                key_fingerprint: "DERIVED-fp".into(),
+                delegated_by: Some("ADMIN".into()),
+                approved_at_ms: 2,
+            },
+        ];
         let mut request = pending("REQ");
         request.request_id = "pending-admin".into();
         state
@@ -2061,10 +2138,55 @@ mod tests {
         keep.request_id = "pending-keep".into();
         keep.approver_device = "OTHER".into();
         state.pending_requests.insert("pending-keep".into(), keep);
+        let mut derived_request = pending("DERIVED");
+        derived_request.request_id = "pending-derived".into();
+        derived_request.approver_device = "OTHER".into();
+        state
+            .pending_requests
+            .insert("pending-derived".into(), derived_request);
+        let mut derived_prompt = pending("WORK");
+        derived_prompt.request_id = "prompt-derived".into();
+        derived_prompt.approver_device = "OTHER".into();
+        derived_prompt.listener_device = "DERIVED".into();
+        state
+            .requester_prompts
+            .insert("prompt-derived".into(), derived_prompt);
+        let mut keep_prompt = pending("WORK");
+        keep_prompt.request_id = "prompt-keep".into();
+        keep_prompt.approver_device = "OTHER".into();
+        state
+            .requester_prompts
+            .insert("prompt-keep".into(), keep_prompt);
+        state
+            .outgoing_requests
+            .insert("out-derived".into(), "DERIVED".into());
+        state
+            .outgoing_requests
+            .insert("out-keep".into(), "KEEP".into());
         state.remove_approver("ADMIN", 100).unwrap();
         assert!(!state.pending_requests.contains_key("pending-admin"));
         assert_eq!(state.closed_state("pending-admin"), Some("cancelled"));
+        assert!(!state.pending_requests.contains_key("pending-derived"));
+        assert_eq!(state.closed_state("pending-derived"), Some("cancelled"));
         assert!(state.pending_requests.contains_key("pending-keep"));
+        assert!(!state.requester_prompts.contains_key("prompt-derived"));
+        assert_eq!(state.closed_state("prompt-derived"), Some("cancelled"));
+        assert!(state.requester_prompts.contains_key("prompt-keep"));
+        assert!(!state.outgoing_requests.contains_key("out-derived"));
+        assert!(state.outgoing_requests.contains_key("out-keep"));
+        let approved: Vec<&str> = state
+            .approvals
+            .approved_devices
+            .iter()
+            .map(|device| device.device_id.as_str())
+            .collect();
+        assert_eq!(approved, vec!["ADMIN"]);
+        for request_id in ["pending-admin", "pending-derived", "prompt-derived"] {
+            assert!(state.audit_log.records.iter().any(|record| {
+                record.decision == AuditDecision::Cancelled
+                    && record.request_id.as_deref() == Some(request_id)
+            }));
+        }
     }
 
     #[test]
@@ -3124,6 +3246,56 @@ mod tests {
     }
 
     #[test]
+    fn enrollment_replay_retains_consumed_id_at_freshness_boundary() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let start = 10_000;
+        let boundary = start + ENROLLMENT_DEDUP_MS;
+        let mut state = AuthState::new();
+        assert!(matches!(
+            state.check_enrollment_replay_state("PEER", "fingerprint", id, start),
+            EnrollmentReplayCheckResult::Accepted(_)
+        ));
+        let snapshot = state.enrollment_replay_snapshot();
+        assert!(
+            state.check_enrollment_replay("PEER", "fingerprint", id, boundary),
+            "replay at T + ENROLLMENT_DEDUP_MS must remain rejected"
+        );
+
+        let mut restored = AuthState::new();
+        assert!(
+            !restored
+                .install_enrollment_replay(snapshot, boundary)
+                .unwrap(),
+            "entry expiring exactly at the boundary must be retained"
+        );
+        assert!(restored.check_enrollment_replay("PEER", "fingerprint", id, boundary));
+
+        let mut message = crate::engine::proto::enrollment_request(
+            "WORK",
+            "NEW",
+            "curve-key-NEW",
+            "ADMIN",
+            start + mxcat_protocol::MAX_CLOCK_SKEW_MS,
+        )
+        .unwrap();
+        message.ttl_ms =
+            mxcat_protocol::DurationMs::from_millis(mxcat_protocol::MAX_ENROLLMENT_TTL_MS);
+        assert!(
+            message
+                .validate_freshness(mxcat_protocol::TimestampMs::from_millis(boundary))
+                .is_ok(),
+            "maximum-skew enrollment message is still fresh at the dedup boundary"
+        );
+        assert!(
+            !message.is_fresh(mxcat_protocol::TimestampMs::from_millis(boundary + 1)),
+            "freshness deadline is inclusive and ends after the boundary"
+        );
+        let mut persisted = restored.enrollment_replay_snapshot();
+        assert!(!persisted.prune_expired(boundary));
+        assert!(persisted.prune_expired(boundary + 1));
+    }
+
+    #[test]
     fn confirmation_phrase_frames_variable_length_bindings() {
         let challenge = "0123456789abcdef0123456789abcdef";
         let request_id = "fedcba9876543210fedcba9876543210";
@@ -3196,12 +3368,212 @@ mod tests {
             state.check_enrollment_replay_state("PEER", "fingerprint", oldest, now),
             EnrollmentReplayCheckResult::Replay
         ));
-        // Expiry cleanup frees capacity again; unexpired entries stayed put.
-        let after_window = now + ENROLLMENT_DEDUP_MS;
+        // Expiry cleanup frees capacity again after the equality boundary;
+        // unexpired entries stayed put.
+        let after_window = now + ENROLLMENT_DEDUP_MS + 1;
         assert!(matches!(
             state.check_enrollment_replay_state("PEER", "fingerprint", extra, after_window),
             EnrollmentReplayCheckResult::Accepted(_)
         ));
         assert_eq!(state.enrollment_replay_snapshot().entries.len(), 1);
+    }
+    #[test]
+    fn install_login_session_clears_session_state_and_rebuilds_adapter() {
+        let mut state = state_with_own_identity();
+        state.credentials = Some(StoredCredentials {
+            schema_version: crate::store::CREDENTIALS_SCHEMA_VERSION,
+            user_id: "@alice:example.org".to_owned(),
+            device_id: "A".to_owned(),
+            homeserver: "https://matrix.example.org".to_owned(),
+            access_token: crate::store::SecretText::new("OLD-TOKEN"),
+            refresh_token: None,
+            oauth_session_json: None,
+            access_token_expires_at_ms: None,
+            saved_at_ms: 1,
+        });
+        state.account_binding = Some("@alice:example.org".to_owned());
+        state.approvals.approved_devices.push(ApprovedDevice {
+            device_id: "PEER".to_owned(),
+            key_fingerprint: "PEER-fp".to_owned(),
+            delegated_by: None,
+            approved_at_ms: 1,
+        });
+        let _ = state.set_device_trust("PEER", Some("curve-key-PEER".to_owned()), true, false);
+        state.own_identity = Some(OwnIdentity {
+            user_id: "@alice:example.org".to_owned(),
+            device_id: "A".to_owned(),
+            device_key: None,
+        });
+        state.own_session_generation = Some(1);
+        state.ensure_adapter().unwrap();
+        assert_eq!(
+            state
+                .adapter
+                .as_ref()
+                .unwrap()
+                .enrollment
+                .local_device()
+                .as_str(),
+            "A"
+        );
+        let mut request = pending("REQ");
+        request.request_id = "pending-1".to_owned();
+        state
+            .pending_requests
+            .insert("pending-1".to_owned(), request.clone());
+        state
+            .requester_prompts
+            .insert("prompt-1".to_owned(), request);
+        state
+            .outgoing_requests
+            .insert("out-1".to_owned(), "PEER".to_owned());
+        state
+            .enrollment_rates
+            .insert("REQ".to_owned(), VecDeque::from([1_000]));
+        state.devices.insert(
+            "PEER".to_owned(),
+            DirectoryDevice {
+                device_id: "PEER".to_owned(),
+                label: None,
+                key: None,
+                verified: true,
+                cross_signed_by_owner: false,
+            },
+        );
+        let snapshot = crate::engine::credential_snapshot_locked(&state, None);
+        let trust_epoch = state.trust_epoch;
+        let credentials_epoch = state.credentials_epoch;
+        let new_credentials = StoredCredentials {
+            schema_version: crate::store::CREDENTIALS_SCHEMA_VERSION,
+            user_id: "@alice:example.org".to_owned(),
+            device_id: "B".to_owned(),
+            homeserver: "https://matrix.example.org".to_owned(),
+            access_token: crate::store::SecretText::new("NEW-TOKEN"),
+            refresh_token: None,
+            oauth_session_json: None,
+            access_token_expires_at_ms: None,
+            saved_at_ms: 2,
+        };
+        state
+            .install_login_session(
+                new_credentials,
+                OwnIdentity {
+                    user_id: "@alice:example.org".to_owned(),
+                    device_id: "B".to_owned(),
+                    device_key: None,
+                },
+                2,
+            )
+            .unwrap();
+        assert!(state.trust_epoch > trust_epoch);
+        assert!(state.credentials_epoch > credentials_epoch);
+        assert!(!crate::engine::credential_snapshot_unchanged(
+            &state, None, &snapshot
+        ));
+        assert!(state.pending_requests.is_empty());
+        assert!(state.requester_prompts.is_empty());
+        assert!(state.outgoing_requests.is_empty());
+        assert!(state.enrollment_rates.is_empty());
+        assert!(state.devices.is_empty());
+        assert_eq!(
+            state.credentials.as_ref().unwrap().access_token.expose(),
+            "NEW-TOKEN"
+        );
+        assert_eq!(state.own_device_id().as_deref(), Some("B"));
+        assert_eq!(state.own_session_generation, Some(2));
+        assert_eq!(
+            state
+                .adapter
+                .as_ref()
+                .unwrap()
+                .enrollment
+                .local_device()
+                .as_str(),
+            "B"
+        );
+        assert_eq!(state.approvals.approved_devices.len(), 1);
+        assert_eq!(state.approvals.approved_devices[0].device_id, "PEER");
+        assert!(
+            state
+                .device_trust
+                .get("PEER")
+                .is_some_and(|record| record.verified)
+        );
+        assert_eq!(state.account_binding.as_deref(), Some("@alice:example.org"));
+    }
+
+    #[test]
+    fn cancel_pending_for_revoked_clears_all_roles_and_outgoing_bindings() {
+        let mut state = state_with_own_identity();
+        let request = |id: &str, requester: &str, approver: &str, listener: &str| {
+            let mut entry = pending(requester);
+            entry.request_id = id.to_owned();
+            entry.approver_device = approver.to_owned();
+            entry.listener_device = listener.to_owned();
+            entry
+        };
+        state.pending_requests.insert(
+            "r-derived-requester".to_owned(),
+            request("r-derived-requester", "DERIVED", "OTHER", "WORK"),
+        );
+        state.pending_requests.insert(
+            "r-derived-listener".to_owned(),
+            request("r-derived-listener", "OTHER", "OTHER", "DERIVED"),
+        );
+        state.pending_requests.insert(
+            "r-revoked-approver".to_owned(),
+            request("r-revoked-approver", "OTHER", "APPROVER", "WORK"),
+        );
+        state.pending_requests.insert(
+            "r-keep".to_owned(),
+            request("r-keep", "OTHER", "OTHER", "WORK"),
+        );
+        state.requester_prompts.insert(
+            "p-revoked-approver".to_owned(),
+            request("p-revoked-approver", "OTHER", "APPROVER", "WORK"),
+        );
+        state.requester_prompts.insert(
+            "p-keep".to_owned(),
+            request("p-keep", "OTHER", "OTHER", "WORK"),
+        );
+        state
+            .outgoing_requests
+            .insert("o-derived".to_owned(), "DERIVED".to_owned());
+        state
+            .outgoing_requests
+            .insert("o-keep".to_owned(), "OTHER".to_owned());
+        let revoked: BTreeSet<String> = ["APPROVER".to_owned(), "DERIVED".to_owned()]
+            .into_iter()
+            .collect();
+        let cancelled = state.cancel_pending_for_revoked(&revoked);
+        let mut cancelled_ids: Vec<&str> = cancelled
+            .iter()
+            .map(|request| request.request_id.as_str())
+            .collect();
+        cancelled_ids.sort_unstable();
+        assert_eq!(
+            cancelled_ids,
+            vec![
+                "p-revoked-approver",
+                "r-derived-listener",
+                "r-derived-requester",
+                "r-revoked-approver"
+            ]
+        );
+        assert!(state.pending_requests.contains_key("r-keep"));
+        assert!(state.requester_prompts.contains_key("p-keep"));
+        for id in [
+            "r-derived-requester",
+            "r-derived-listener",
+            "r-revoked-approver",
+            "p-revoked-approver",
+        ] {
+            assert_eq!(state.closed_state(id), Some("cancelled"));
+        }
+        assert_eq!(
+            state.outgoing_requests.get("o-keep").map(String::as_str),
+            Some("OTHER")
+        );
+        assert!(!state.outgoing_requests.contains_key("o-derived"));
     }
 }

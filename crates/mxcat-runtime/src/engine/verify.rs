@@ -7,6 +7,7 @@
 //! snapshots to the actor and never calls `confirm` without an explicit user
 //! decision.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -83,6 +84,34 @@ fn drain_decision(
 ) {
     while let Ok(decision) = decisions.try_recv() {
         let _ = decision.ack.send(Err(failure.clone().into_engine_error()));
+    }
+}
+
+fn confirmation_not_ready_error() -> EngineError {
+    EngineError::VerificationUnsupported("SAS symbols are not ready for confirmation".into())
+}
+
+async fn next_decision(
+    pending: &mut VecDeque<VerificationDecision>,
+    decisions: &mut mpsc::UnboundedReceiver<VerificationDecision>,
+) -> Option<VerificationDecision> {
+    if let Some(decision) = pending.pop_front() {
+        Some(decision)
+    } else {
+        decisions.recv().await
+    }
+}
+
+fn reject_queued_confirmations(
+    decisions: &mut mpsc::UnboundedReceiver<VerificationDecision>,
+    pending: &mut VecDeque<VerificationDecision>,
+) {
+    while let Ok(decision) = decisions.try_recv() {
+        if decision.confirm {
+            let _ = decision.ack.send(Err(confirmation_not_ready_error()));
+        } else {
+            pending.push_back(decision);
+        }
     }
 }
 
@@ -238,6 +267,7 @@ pub(crate) async fn run_verification_driver(
         monotonic_clock.as_ref(),
         Duration::from_millis(timeout_ms.max(1)),
     );
+    let mut pending_decisions = VecDeque::new();
     let outcome = loop {
         let verification_id = snapshot.verification_id.clone();
         match send_update(
@@ -274,6 +304,7 @@ pub(crate) async fn run_verification_driver(
         }
         match snapshot.status.clone() {
             VerificationStatus::Done => {
+                reject_queued_confirmations(&mut decisions, &mut pending_decisions);
                 break VerificationOutcome::Snapshot(snapshot.clone());
             }
             VerificationStatus::Cancelled { .. } | VerificationStatus::TimedOut => {
@@ -290,7 +321,7 @@ pub(crate) async fn run_verification_driver(
                         drain_decision(&mut decisions, failure.clone());
                         break VerificationOutcome::Failed(failure);
                     }
-                    decision = decisions.recv() => {
+                    decision = next_decision(&mut pending_decisions, &mut decisions) => {
                         let Some(decision) = decision else {
                             cancel_backend(&backend, &verification_id).await;
                             break VerificationOutcome::Failed(cancelled_failure(
@@ -298,15 +329,35 @@ pub(crate) async fn run_verification_driver(
                             ));
                         };
                         if decision.confirm {
-                            match confirm_with_deadline(
-                                &backend,
-                                &verification_id,
-                                &cancel,
-                                monotonic_clock.clone(),
-                                deadline,
-                            )
-                            .await
-                            {
+                            let confirm_result = {
+                                let confirm = confirm_with_deadline(
+                                    &backend,
+                                    &verification_id,
+                                    &cancel,
+                                    monotonic_clock.clone(),
+                                    deadline,
+                                );
+                                tokio::pin!(confirm);
+                                let mut decisions_open = true;
+                                loop {
+                                    tokio::select! {
+                                        result = &mut confirm => break result,
+                                        decision = decisions.recv(), if decisions_open => {
+                                            match decision {
+                                                Some(extra) if extra.confirm => {
+                                                    let _ = extra
+                                                        .ack
+                                                        .send(Err(confirmation_not_ready_error()));
+                                                }
+                                                Some(extra) => pending_decisions.push_back(extra),
+                                                None => decisions_open = false,
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+                            reject_queued_confirmations(&mut decisions, &mut pending_decisions);
+                            match confirm_result {
                                 Ok(next) => {
                                     snapshot = next;
                                     let send_result = send_update(
@@ -360,9 +411,17 @@ pub(crate) async fn run_verification_driver(
                                         }
                                     }
                                     if let Some(failure) = status_failure(&snapshot.status) {
+                                        reject_queued_confirmations(
+                                            &mut decisions,
+                                            &mut pending_decisions,
+                                        );
                                         break VerificationOutcome::Failed(failure);
                                     }
                                     if matches!(&snapshot.status, VerificationStatus::Done) {
+                                        reject_queued_confirmations(
+                                            &mut decisions,
+                                            &mut pending_decisions,
+                                        );
                                         break VerificationOutcome::Snapshot(snapshot.clone());
                                     }
                                     continue;
@@ -444,7 +503,7 @@ pub(crate) async fn run_verification_driver(
                         drain_decision(&mut decisions, failure.clone());
                         break VerificationOutcome::Failed(failure);
                     }
-                    decision = decisions.recv() => {
+                    decision = next_decision(&mut pending_decisions, &mut decisions) => {
                         let Some(decision) = decision else {
                             cancel_backend(&backend, &verification_id).await;
                             break VerificationOutcome::Failed(cancelled_failure(
@@ -452,13 +511,8 @@ pub(crate) async fn run_verification_driver(
                             ));
                         };
                         if decision.confirm {
-                            let error = EngineError::VerificationUnsupported(
-                                "SAS symbols are not ready for confirmation".into(),
-                            );
-                            let failure = VerificationFailure::from_engine_error(&error);
-                            cancel_backend(&backend, &verification_id).await;
-                            let _ = decision.ack.send(Err(error));
-                            break VerificationOutcome::Failed(failure);
+                            let _ = decision.ack.send(Err(confirmation_not_ready_error()));
+                            continue;
                         }
                         let mismatch_result = mismatch_with_deadline(
                             &backend,
@@ -526,7 +580,268 @@ pub(crate) async fn run_verification_driver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use crate::clock::SystemSuspendClock;
+    use crate::engine::backend::{
+        BackendFuture, InboundEvent, LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity,
+        SasPrompt,
+    };
+    use mxcat_protocol::{EnrollmentMessage, Message};
+
+    struct DriverTestBackend {
+        status: std::sync::Mutex<VerificationStatus>,
+        confirm_calls: AtomicUsize,
+        cancel_calls: AtomicUsize,
+        confirm_started: tokio::sync::Notify,
+        confirm_release: tokio::sync::Notify,
+        advance_to_done_on_poll: bool,
+    }
+
+    impl DriverTestBackend {
+        fn new(status: VerificationStatus, advance_to_done_on_poll: bool) -> Self {
+            Self {
+                status: std::sync::Mutex::new(status),
+                confirm_calls: AtomicUsize::new(0),
+                cancel_calls: AtomicUsize::new(0),
+                confirm_started: tokio::sync::Notify::new(),
+                confirm_release: tokio::sync::Notify::new(),
+                advance_to_done_on_poll,
+            }
+        }
+
+        fn snapshot(&self) -> VerificationSnapshot {
+            VerificationSnapshot {
+                verification_id: "verify-1".into(),
+                device: "PEER".into(),
+                status: self.status.lock().unwrap().clone(),
+            }
+        }
+    }
+
+    impl MatrixBackend for DriverTestBackend {
+        fn start_login<'a>(&'a self, _request: LoginStartRequest) -> BackendFuture<'a, LoginStart> {
+            Box::pin(async { Err(EngineError::BackendUnavailable("unused".into())) })
+        }
+
+        fn list_devices<'a>(
+            &'a self,
+        ) -> BackendFuture<'a, Vec<crate::engine::backend::DirectoryDevice>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn logout<'a>(&'a self) -> BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send_protocol<'a>(
+            &'a self,
+            _recipient: &'a str,
+            _message: Message,
+        ) -> BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send_enrollment<'a>(
+            &'a self,
+            _recipient: &'a str,
+            _message: EnrollmentMessage,
+        ) -> BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn next_inbound<'a>(&'a self) -> BackendFuture<'a, Option<InboundEvent>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn turn_credentials<'a>(&'a self) -> BackendFuture<'a, mxcat_rtc::TurnCredentials> {
+            Box::pin(async { Err(EngineError::BackendUnavailable("unused".into())) })
+        }
+
+        fn own_identity(&self) -> Option<OwnIdentity> {
+            None
+        }
+
+        fn verification_poll<'a>(
+            &'a self,
+            _verification_id: String,
+        ) -> BackendFuture<'a, VerificationSnapshot> {
+            Box::pin(async move {
+                if self.advance_to_done_on_poll {
+                    let mut status = self.status.lock().unwrap();
+                    if matches!(*status, VerificationStatus::Confirmed) {
+                        *status = VerificationStatus::Done;
+                    }
+                }
+                Ok(self.snapshot())
+            })
+        }
+
+        fn verification_confirm<'a>(
+            &'a self,
+            _verification_id: String,
+        ) -> BackendFuture<'a, VerificationSnapshot> {
+            Box::pin(async move {
+                self.confirm_calls.fetch_add(1, Ordering::SeqCst);
+                self.confirm_started.notify_one();
+                self.confirm_release.notified().await;
+                *self.status.lock().unwrap() = VerificationStatus::Done;
+                Ok(self.snapshot())
+            })
+        }
+
+        fn verification_cancel<'a>(&'a self, _verification_id: String) -> BackendFuture<'a, ()> {
+            Box::pin(async move {
+                self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    fn test_snapshot(status: VerificationStatus) -> VerificationSnapshot {
+        VerificationSnapshot {
+            verification_id: "verify-1".into(),
+            device: "PEER".into(),
+            status,
+        }
+    }
+
+    fn prompt_status() -> VerificationStatus {
+        VerificationStatus::Prompt(SasPrompt {
+            emojis: Vec::new(),
+            decimals: [1, 2, 3],
+        })
+    }
+
+    #[tokio::test]
+    async fn duplicate_confirmation_while_confirm_is_in_flight_is_rejected_without_cancel() {
+        let backend = Arc::new(DriverTestBackend::new(prompt_status(), false));
+        let shared: SharedBackend = backend.clone();
+        let (tx, mut rx) = mpsc::channel(8);
+        let (decisions_tx, decisions_rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(run_verification_driver(
+            shared,
+            tx,
+            7,
+            1,
+            test_snapshot(prompt_status()),
+            decisions_rx,
+            CancellationToken::new(),
+            30_000,
+            Arc::new(SystemSuspendClock),
+        ));
+
+        let (ack_one, reply_one) = oneshot::channel();
+        decisions_tx
+            .send(VerificationDecision {
+                confirm: true,
+                ack: ack_one,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), backend.confirm_started.notified())
+            .await
+            .expect("confirm must reach the gated backend");
+
+        let (ack_two, reply_two) = oneshot::channel();
+        decisions_tx
+            .send(VerificationDecision {
+                confirm: true,
+                ack: ack_two,
+            })
+            .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), reply_two)
+            .await
+            .expect("duplicate confirmation must be answered while confirm is in flight")
+            .expect("duplicate acknowledgement")
+            .expect_err("duplicate confirmation must fail non-terminally");
+        assert!(matches!(
+            &error,
+            EngineError::VerificationUnsupported(message)
+                if message == "SAS symbols are not ready for confirmation"
+        ));
+        assert_eq!(backend.confirm_calls.load(Ordering::SeqCst), 1);
+
+        backend.confirm_release.notify_one();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), reply_one)
+            .await
+            .expect("first confirmation must complete")
+            .expect("first acknowledgement")
+            .expect("first confirmation must succeed");
+        assert!(matches!(
+            outcome,
+            VerificationOutcome::Snapshot(VerificationSnapshot {
+                status: VerificationStatus::Done,
+                ..
+            })
+        ));
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("driver must stop after Done")
+            .unwrap();
+        let mut saw_done = false;
+        while let Ok(message) = rx.try_recv() {
+            if let ActorMsg::VerificationUpdate {
+                outcome: VerificationOutcome::Snapshot(ref snapshot),
+                ..
+            } = message
+                && matches!(snapshot.status, VerificationStatus::Done)
+            {
+                saw_done = true;
+            }
+            assert!(
+                !matches!(
+                    message,
+                    ActorMsg::VerificationUpdate {
+                        outcome: VerificationOutcome::Failed(_),
+                        ..
+                    }
+                ),
+                "duplicate confirmation must not fail the flow"
+            );
+        }
+        assert!(saw_done, "flow must reach Done");
+        assert_eq!(backend.cancel_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn confirmation_after_prompt_is_non_terminal_and_flow_reaches_done() {
+        let backend = Arc::new(DriverTestBackend::new(VerificationStatus::Confirmed, true));
+        let shared: SharedBackend = backend.clone();
+        let (tx, _rx) = mpsc::channel(8);
+        let (decisions_tx, decisions_rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(run_verification_driver(
+            shared,
+            tx,
+            7,
+            1,
+            test_snapshot(VerificationStatus::Confirmed),
+            decisions_rx,
+            CancellationToken::new(),
+            30_000,
+            Arc::new(SystemSuspendClock),
+        ));
+        let (ack, reply) = oneshot::channel();
+        decisions_tx
+            .send(VerificationDecision { confirm: true, ack })
+            .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), reply)
+            .await
+            .expect("confirmation after prompt must be answered")
+            .expect("acknowledgement")
+            .expect_err("confirmation after prompt must fail");
+        assert!(matches!(
+            &error,
+            EngineError::VerificationUnsupported(message)
+                if message == "SAS symbols are not ready for confirmation"
+        ));
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("driver must poll to Done")
+            .unwrap();
+        assert_eq!(backend.confirm_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.cancel_calls.load(Ordering::SeqCst), 0);
+        drop(decisions_tx);
+    }
 
     #[tokio::test]
     async fn drain_decision_acks_every_queued_decision_with_failure() {
