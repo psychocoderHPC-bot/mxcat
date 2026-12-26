@@ -2485,6 +2485,11 @@ pub enum IpcResult {
         /// Opaque flow identifier.
         login_id: String,
     },
+    /// Login cancellation found no pending flow (already completed or absent).
+    LoginNotPending {
+        /// Opaque flow identifier from the cancel request.
+        login_id: String,
+    },
     /// Profile store unlocked; stored session restored when present.
     Unlocked {
         /// Stored account, when one was restored.

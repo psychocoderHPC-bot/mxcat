@@ -1212,11 +1212,15 @@ impl Session {
             return Err(LocalError::Shutdown);
         }
         self.validate_bound_outgoing(envelope)?;
-        if matches!(envelope.kind, EnvelopeKind::Ice | EnvelopeKind::IceDone)
-            && let Err(err) = self.ice_out.accept(envelope)
-        {
-            return Err(LocalError::Protocol(err));
-        }
+        let next_ice_out = if matches!(envelope.kind, EnvelopeKind::Ice | EnvelopeKind::IceDone) {
+            let mut next = self.ice_out.clone();
+            if let Err(err) = next.accept(envelope) {
+                return Err(LocalError::Protocol(err));
+            }
+            Some(next)
+        } else {
+            None
+        };
         enum SendWake {
             Cancel,
             Shutdown,
@@ -1265,9 +1269,14 @@ impl Session {
                 if result.is_err() {
                     self.fail_and_close();
                     close_channel(&mut self.channel).await;
-                } else if matches!(envelope.kind, EnvelopeKind::Close | EnvelopeKind::Cancel) {
-                    self.closed = true;
-                    self.cleanup();
+                } else {
+                    if let Some(next) = next_ice_out {
+                        self.ice_out = next;
+                    }
+                    if matches!(envelope.kind, EnvelopeKind::Close | EnvelopeKind::Cancel) {
+                        self.closed = true;
+                        self.cleanup();
+                    }
                 }
                 result
             }
@@ -2115,6 +2124,111 @@ mod tests {
             0,
             "peer must observe close_notify/EOF while Session is still alive"
         );
+        drop(session);
+    }
+
+    #[tokio::test]
+    async fn cancelled_ice_done_send_does_not_advance_tracker_before_first_write() {
+        let mut entropy = [0u8; 8];
+        getrandom::fill(&mut entropy).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-direct-cancel-ice-{}-{}",
+            std::process::id(),
+            hex::encode(entropy)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (ca_pem, issuer) = test_ca();
+        let listener_san = "listener.mxcat.test";
+        let connector_san = "connector.mxcat.test";
+        let listener_identity = write_test_identity(
+            &root.join("listener"),
+            &ca_pem,
+            &issuer,
+            listener_san,
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            connector_san,
+        );
+        let connector_identity = write_test_identity(
+            &root.join("connector"),
+            &ca_pem,
+            &issuer,
+            connector_san,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            listener_san,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        let acceptor = build_server_tls(&listener_identity).unwrap();
+        let (connector, server_name, _expected) = build_client_tls(&connector_identity).unwrap();
+        let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = raw_listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = raw_listener.accept().await.unwrap();
+            TlsStream::Server(acceptor.accept(tcp).await.unwrap())
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let client_stream = TlsStream::Client(connector.connect(server_name, tcp).await.unwrap());
+        let mut peer_stream = server.await.unwrap();
+
+        let service_name = ServiceName::new("foo").unwrap();
+        let peer = VerifiedPeer {
+            name: listener_san.to_owned(),
+            fingerprint: Fingerprint::from_bytes([0x22; 32]),
+        };
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut channel = SignalChannel::new(client_stream, peer.clone()).unwrap();
+        channel.stall_next_send(gate.clone());
+        let mut session = Session::new_connector(
+            channel,
+            peer,
+            service_name.clone(),
+            Port::new(18080).unwrap(),
+            ServiceMode::Exclusive,
+            SessionIds {
+                instance: fresh_instance_id().unwrap(),
+                session: fresh_session_id().unwrap(),
+                attempt: fresh_attempt_id().unwrap(),
+            },
+            GrantTiming {
+                handshake_limit_ms: DEFAULT_HANDSHAKE_LIMIT_MS,
+                heartbeat_ms: DEFAULT_HEARTBEAT_MS,
+                lease_timeout_ms: DEFAULT_LEASE_TIMEOUT_MS,
+            },
+        );
+        let mut done = Envelope::new(EnvelopeKind::IceDone, service_name).unwrap();
+        done.session = Some(session.session_id().clone());
+        done.attempt = Some(session.attempt_id().clone());
+        done.ice_generation = Some(mxcat_protocol::IceGeneration::new(1));
+
+        let mut send_fut = Box::pin(session.send(&done));
+        tokio::select! {
+            biased;
+            _ = gate.notified() => {}
+            result = send_fut.as_mut() => panic!("send completed before first write: {result:?}"),
+        }
+        drop(send_fut);
+
+        session
+            .send(&done)
+            .await
+            .expect("retried IceDone send must succeed");
+        let payload = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::frame::read_frame(&mut peer_stream),
+        )
+        .await
+        .expect("peer frame timeout")
+        .expect("peer frame read");
+        let received = crate::frame::decode_envelope(&payload).expect("decode peer frame");
+        assert_eq!(received.kind, EnvelopeKind::IceDone);
+        assert_eq!(received.session.as_ref(), Some(session.session_id()));
+        assert!(matches!(
+            session.send(&done).await,
+            Err(LocalError::Protocol(
+                mxcat_protocol::ProtocolError::IceAlreadyDone
+            ))
+        ));
         drop(session);
     }
 

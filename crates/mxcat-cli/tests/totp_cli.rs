@@ -475,15 +475,19 @@ mod feature_on {
             }
             other => panic!("unexpected action {other:?}"),
         }
-        match parse(&["connect", "foo", "-p", "8080", "--2fa=work"])
-            .unwrap()
-            .action
-        {
-            Action::Connect(job) => {
-                assert_eq!(job.totp.as_deref(), Some("work"));
-                assert!(!job.totp_stdin);
+        let explicit_connect =
+            parse(&["connect", "foo", "-p", "8080", "--2fa=work"]).expect_err("rejected factor");
+        assert_eq!(explicit_connect.exit_code(), 2);
+        match explicit_connect {
+            ParseError::Validation(validation) => {
+                assert_eq!(validation.code(), INVALID_ARGUMENT);
+                assert!(
+                    validation.message().contains("bare `--2fa`"),
+                    "message: {}",
+                    validation.message()
+                );
             }
-            other => panic!("unexpected action {other:?}"),
+            ParseError::Clap(clap) => panic!("expected validation error, got clap: {clap}"),
         }
         match parse(&["connect", "foo", "-p", "8080", "--2fa-stdin"])
             .unwrap()
@@ -1120,6 +1124,29 @@ mod feature_on {
         assert_eq!(
             state.lock().unwrap().connect_totp.last(),
             Some(&("foo".to_owned(), false))
+        );
+
+        let connect_calls = state.lock().unwrap().connect_totp.len();
+        let explicit = env.run(&[
+            "--json",
+            "connect",
+            "foo",
+            "-p",
+            "8080",
+            "--no-stun",
+            "--turn",
+            "off",
+            "--2fa=work",
+        ]);
+        let event = assert_error_json(&explicit, "INVALID_ARGUMENT", 2);
+        assert!(
+            event["message"].as_str().unwrap().contains("bare `--2fa`"),
+            "event: {event}"
+        );
+        assert_eq!(
+            state.lock().unwrap().connect_totp.len(),
+            connect_calls,
+            "explicit connect factor must be rejected before IPC"
         );
 
         server.abort();

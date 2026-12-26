@@ -6102,6 +6102,167 @@ async fn unverified_and_unapproved_grants_do_not_hijack_pending_attempt() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_approved_peer_unsupported_grant_does_not_fail_selected_attempt() {
+    let env = EngineEnv::new("loopback-wrong-peer-grant");
+    let hub = LoopbackHub::new();
+    let listener_key = "curve-key-LISTENER1";
+    let other_key = "curve-key-LISTENER2";
+    let connector_key = "curve-key-CONNECTOR1";
+    for (device, key, label) in [
+        ("LISTENER1", listener_key, "work"),
+        ("LISTENER2", other_key, "other"),
+        ("CONNECTOR1", connector_key, "home"),
+    ] {
+        hub.add_device("@alice:example.org", device, key, Some(label), true);
+    }
+    let listener_fp = key_fingerprint(listener_key);
+    let other_fp = key_fingerprint(other_key);
+    let connector_fp = key_fingerprint(connector_key);
+    let listener_paths = env.paths("listener");
+    let connector_paths = env.paths("connector");
+    {
+        let store = env.store(&listener_paths);
+        store
+            .save_credentials(&credentials_for("@alice:example.org", "LISTENER1"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[("CONNECTOR1", &connector_fp)]))
+            .unwrap();
+    }
+    {
+        let store = env.store(&connector_paths);
+        store
+            .save_credentials(&credentials_for("@alice:example.org", "CONNECTOR1"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[
+                ("LISTENER1", &listener_fp),
+                ("LISTENER2", &other_fp),
+            ]))
+            .unwrap();
+    }
+    let listener_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity("@alice:example.org", "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let connector_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity("@alice:example.org", "CONNECTOR1", connector_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "CONNECTOR1"),
+    ));
+    let listener_cancel = CancellationToken::new();
+    let connector_cancel = CancellationToken::new();
+    let listener_handle = spawn_engine_daemon(
+        DaemonConfig::new(listener_paths.clone()).unwrap(),
+        listener_engine,
+        env.store(&listener_paths),
+        listener_cancel.clone(),
+    )
+    .await;
+    let connector_handle = spawn_engine_daemon(
+        DaemonConfig::new(connector_paths.clone()).unwrap(),
+        connector_engine,
+        env.store(&connector_paths),
+        connector_cancel.clone(),
+    )
+    .await;
+    let mut listener_client = ready_client(&listener_paths).await;
+    let mut connector_client = ready_client(&connector_paths).await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    start_listen(&mut listener_client, target_port, 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+    hub.drop_protocol_once("LISTENER1", "grant");
+    let bind_port = free_loopback_port().await;
+    let request = connect_request("foo", &format!("127.0.0.1:{bind_port}"), 5_000, 2_000);
+    let connect_job = match connector_client
+        .call(IpcRequest::Connect { job: request })
+        .await
+        .unwrap()
+    {
+        IpcResult::JobAccepted { job, .. } => job,
+        other => panic!("expected JobAccepted, got {other:?}"),
+    };
+    let reserve = wait_for_sent_protocol(
+        &hub,
+        "CONNECTOR1",
+        "LISTENER1",
+        mxcat_protocol::MessageKind::Reserve,
+    )
+    .await;
+    let _ = wait_for_job_state(&mut connector_client, "reserving").await;
+    let service = mxcat_core::ServiceName::new("foo").unwrap();
+    let request_id = mxcat_runtime::engine::proto::core_request_id(
+        reserve.request_id.as_ref().expect("reserve request_id"),
+    )
+    .unwrap();
+    let generation = mxcat_runtime::engine::proto::instance_generation(
+        reserve.instance.as_ref().expect("reserve instance"),
+    )
+    .unwrap();
+    let wrong_grant = mxcat_runtime::engine::proto::message_grant(
+        "CONNECTOR1",
+        &service,
+        &request_id,
+        generation,
+        &mxcat_core::SessionId::from_bytes([0x44; 16]),
+        &mxcat_core::AuthorizationMethod::TotpV1,
+        mxcat_core::DurationMs::from_millis(30_000),
+        mxcat_core::DurationMs::from_millis(20_000),
+        mxcat_core::DurationMs::from_millis(120_000),
+        mxcat_runtime::engine::proto::now_ms(),
+    )
+    .unwrap();
+    hub.inject_protocol("LISTENER2", "CONNECTOR1", true, true, wrong_grant);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        sent_protocol_matching(
+            &hub,
+            "CONNECTOR1",
+            "LISTENER1",
+            mxcat_protocol::MessageKind::Cancel,
+        )
+        .is_empty(),
+        "wrong approved peer must not cancel the selected peer attempt"
+    );
+    let jobs = status_jobs(&mut connector_client).await;
+    assert!(
+        jobs.iter()
+            .any(|job| job.job == connect_job && job.state == "reserving"),
+        "wrong approved peer grant must not fail the attempt: {jobs:?}"
+    );
+
+    // The selected peer re-emits its grant through the existing admission.
+    hub.inject_protocol("CONNECTOR1", "LISTENER1", true, true, reserve);
+    let outcome =
+        wait_for_connect_attempt(&mut connector_client, &connect_job, Duration::from_secs(30))
+            .await;
+    match outcome {
+        ConnectAttemptOutcome::Ready { peer, .. } => {
+            assert_eq!(peer.as_deref(), Some("LISTENER1"))
+        }
+        ConnectAttemptOutcome::Ended { job, status, error } => {
+            panic!("connect job {job} ended with {status}: {error:?}")
+        }
+    }
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    drop(target_listener);
+    listener_cancel.cancel();
+    connector_cancel.cancel();
+    let listener_report = listener_handle.await.unwrap().unwrap();
+    let connector_report = connector_handle.await.unwrap().unwrap();
+    assert_eq!(listener_report.remaining_tasks, 0);
+    assert_eq!(connector_report.remaining_tasks, 0);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unverified_and_unapproved_offers_are_filtered_from_discovery() {
     let setup = PairSetup::new(true).await;
     let mut listener_client = setup.listener_client().await;

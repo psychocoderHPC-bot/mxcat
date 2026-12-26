@@ -891,6 +891,162 @@ async fn concurrent_lock_and_listener_start_are_serialized() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_does_not_overtake_start_waiting_on_lifecycle_lock() {
+    let pair = Pair::new("stop-start-race").await;
+    let paths = pair.env.paths("listener");
+    let mut binder = ready_client(&paths).await;
+    let mut starter = ready_client(&paths).await;
+    let mut stopper = ready_client(&paths).await;
+
+    // Pause TotpBind while it holds lifecycle_lock inside policy persistence.
+    pair.listener_store.arm_block_next_service_policy_save();
+    let mut bind = Box::pin(binder.call(IpcRequest::TotpBind {
+        service: "bar".into(),
+        factor: "work".into(),
+        reauth: Some(SecretText::new(PASSPHRASE)),
+    }));
+    let early = tokio::time::timeout(Duration::from_millis(400), &mut bind).await;
+    assert!(early.is_err(), "bind should pause in policy save");
+    let store = pair.listener_store.clone();
+    let blocked = tokio::task::spawn_blocking(move || {
+        store.wait_for_blocked_service_policy_save(Duration::from_secs(5))
+    })
+    .await
+    .expect("wait task");
+    assert!(blocked, "bind did not reach policy save");
+
+    let bind_port = free_loopback_port().await;
+    let request = ConnectRequest {
+        name: "foo".into(),
+        bind: Some(format!("127.0.0.1:{bind_port}")),
+        interface: None,
+        port: None,
+        allow_from: Vec::new(),
+        device: Some("CONNECTOR1".into()),
+        wait_ms: 2_000,
+        discovery_timeout_ms: 1_000,
+        ice: Pair::ice(),
+    };
+    let job = match starter
+        .call(IpcRequest::Connect { job: request })
+        .await
+        .expect("connect accepted")
+    {
+        IpcResult::JobAccepted { job, .. } => job,
+        other => panic!("unexpected connect response: {other:?}"),
+    };
+    let stop_job = job.clone();
+    let stop_task = tokio::spawn(async move {
+        stopper
+            .call(IpcRequest::Stop {
+                selector: mxcat_runtime::StopSelectorWire::Job { job: stop_job },
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !stop_task.is_finished(),
+        "Stop returned before the lifecycle lock was released"
+    );
+    pair.listener_store.release_blocked_service_policy_save();
+    let bound = bind.await.expect("bind succeeds");
+    assert!(matches!(bound, IpcResult::TotpBound { .. }));
+    let stopped = stop_task.await.expect("stop join").expect("stop succeeds");
+    assert!(matches!(stopped, IpcResult::Stopped { .. }));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let discoveries = pair
+        .hub
+        .sent_protocol()
+        .into_iter()
+        .filter(|(from, to, message)| {
+            from == "LISTENER1"
+                && to == "CONNECTOR1"
+                && message.kind == mxcat_protocol::MessageKind::Discover
+        })
+        .count();
+    assert_eq!(
+        discoveries, 0,
+        "cancelled start must not send DISCOVER after Stop returned"
+    );
+    let status = starter
+        .call(IpcRequest::Status { job: None })
+        .await
+        .expect("status");
+    if let IpcResult::Status { jobs } = status {
+        assert!(
+            jobs.iter().all(|job| job.name != "foo"),
+            "cancelled start must not leave a connect job: {jobs:?}"
+        );
+    }
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connector_with_stored_totp_policy_connects_to_totp_listener() {
+    let mut pair = Pair::new("connector-totp-policy").await;
+    pair.connector
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new(PASSPHRASE),
+        })
+        .await
+        .expect("unlock connector");
+    let started = match pair
+        .connector
+        .call(IpcRequest::TotpInit {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+        })
+        .await
+        .expect("connector init")
+    {
+        IpcResult::TotpEnrollmentStarted {
+            enrollment_id,
+            nonce,
+            ..
+        } => (enrollment_id, nonce),
+        other => panic!("unexpected connector init: {other:?}"),
+    };
+    let qr = fetch_private_qr(&mut pair.connector, &started.0, &started.1).await;
+    let connector_seed = secret_from_uri(&decode_terminal_qr(&qr));
+    pair.connector
+        .call(IpcRequest::TotpInitConfirm {
+            enrollment_id: started.0,
+            nonce: started.1,
+            code: SecretText::new(code_for(connector_seed, BASE_UNIX)),
+        })
+        .await
+        .expect("connector confirm");
+    pair.connector
+        .call(IpcRequest::TotpBind {
+            service: "foo".into(),
+            factor: "work".into(),
+            reauth: Some(SecretText::new(PASSPHRASE)),
+        })
+        .await
+        .expect("connector bind");
+
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let _listener_job = pair.start_listener(target_port).await;
+    pair.advance(30);
+    let bind_port = free_loopback_port().await;
+    let connect_job = pair.start_connect(bind_port).await.expect("connect");
+    let (_, _, nonce, _) =
+        wait_for_totp_challenge(&mut pair.connector, Duration::from_secs(5)).await;
+    pair.connector
+        .call(IpcRequest::TotpRespond {
+            job: connect_job.clone(),
+            nonce,
+            code: SecretText::new(code_for(pair.seed, BASE_UNIX + 30)),
+        })
+        .await
+        .expect("respond");
+    let _ = wait_for_ready_event(&mut pair.connector, "connect").await;
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bind_and_unbind_policy_save_failure_roll_back_atomically() {
     let mut pair = Pair::new("policy-rollback").await;
     // Failed bind policy save rolls back the vault binding and marker.

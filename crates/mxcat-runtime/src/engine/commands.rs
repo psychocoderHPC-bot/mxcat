@@ -1352,7 +1352,7 @@ async fn login_cancel(inner: &Arc<EngineInner>, login_id: &str) -> Result<IpcRes
     let _login_start = inner.login_start_lock.lock().await;
     let mut guard = inner.login.lock().await;
     let Some(mut pending) = guard.take() else {
-        return Ok(IpcResult::LoginCancelled {
+        return Ok(IpcResult::LoginNotPending {
             login_id: login_id.to_owned(),
         });
     };

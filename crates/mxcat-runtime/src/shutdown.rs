@@ -391,11 +391,24 @@ fn redact_uri_userinfo_line(line: &str) -> String {
             let mut authority_end = authority_start;
             while authority_end < bytes.len() {
                 let byte = bytes[authority_end];
+                // RFC 3986 sub-delimiters (including , ; ' ( )) are valid in
+                // userinfo and host, so only structural line delimiters end
+                // the authority scan before the last '@'. A following scheme
+                // after a comma/semicolon separator is a new URI, not part of
+                // this authority; stop before it so both URLs are redacted.
+                let after_separator = authority_end > authority_start
+                    && matches!(
+                        bytes[authority_end - 1],
+                        b',' | b';' | b')' | b'(' | b']' | b'[' | b'}' | b'{' | b'>'
+                    );
+                if after_separator
+                    && bytes[authority_start..authority_end].contains(&b'@')
+                    && starts_uri_scheme(bytes, authority_end)
+                {
+                    break;
+                }
                 if byte.is_ascii_whitespace()
-                    || matches!(
-                        byte,
-                        b'/' | b'?' | b'#' | b',' | b';' | b'"' | b'\'' | b'}' | b']' | b')' | b'>'
-                    )
+                    || matches!(byte, b'/' | b'?' | b'#' | b'"' | b'}' | b']' | b'>')
                 {
                     break;
                 }
@@ -420,6 +433,16 @@ fn redact_uri_userinfo_line(line: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn starts_uri_scheme(bytes: &[u8], start: usize) -> bool {
+    const SCHEMES: &[&str] = &["stuns", "stun", "turns", "turn", "https", "http"];
+    SCHEMES.iter().any(|scheme| {
+        let end = start + scheme.len();
+        end < bytes.len()
+            && bytes[end] == b':'
+            && eq_ignore_ascii_case_at(bytes, start, scheme.as_bytes())
+    })
 }
 
 fn eq_ignore_ascii_case_at(bytes: &[u8], start: usize, needle: &[u8]) -> bool {
@@ -499,7 +522,8 @@ fn redact_key(line: &str, key: &str) -> String {
                     .get(probe)
                     .copied()
                     .filter(|b| *b == b'"' || *b == b'\'');
-                if quote.is_some() {
+                if let Some(q) = quote {
+                    out.push(q);
                     probe += 1;
                 }
                 let authorization = key == "authorization";
@@ -512,19 +536,27 @@ fn redact_key(line: &str, key: &str) -> String {
                 let mut end = probe;
                 while end < bytes.len() {
                     let b = bytes[end];
-                    if quote.is_some_and(|q| b == q) {
-                        break;
-                    }
-                    if quote.is_none()
-                        && if digest_value {
+                    if let Some(q) = quote {
+                        if b == b'\\' {
+                            // Skip the escaped byte so \" and \\ do not end
+                            // the quoted value early.
+                            end = (end + 2).min(bytes.len());
+                            continue;
+                        }
+                        if b == q {
+                            break;
+                        }
+                    } else {
+                        let stops = if digest_value {
                             matches!(b, b'\r' | b'\n')
                         } else if spaced_value {
                             matches!(b, b',' | b'}' | b']' | b'&' | b';' | b'\r' | b'\n')
                         } else {
                             b.is_ascii_whitespace() || matches!(b, b',' | b'}' | b']' | b'&' | b';')
+                        };
+                        if stops {
+                            break;
                         }
-                    {
-                        break;
                     }
                     end += 1;
                 }

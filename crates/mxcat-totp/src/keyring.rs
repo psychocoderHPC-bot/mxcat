@@ -28,7 +28,9 @@ use crate::vault::{DataEnvelope, VAULT_KEY_LEN, VaultKey};
 /// Serializes keyring first-open load/create/store sequences per
 /// service/account slot within the process so concurrent callers cannot
 /// observe a missing entry and publish different keys for the same slot.
-/// Distinct slots remain independent and can open concurrently.
+/// Distinct slots remain independent and can open concurrently. Cross-process
+/// serialization uses a per-slot OS `flock` file in the runtime/state
+/// directory under the same process-local guard.
 type SlotLockMap = BTreeMap<(String, String), Weak<Mutex<()>>>;
 
 static OPEN_OR_CREATE_LOCKS: Mutex<SlotLockMap> = Mutex::new(BTreeMap::new());
@@ -44,6 +46,85 @@ fn open_or_create_slot_lock(service: &str, account: &str) -> Arc<Mutex<()>> {
     let lock = Arc::new(Mutex::new(()));
     locks.insert(key, Arc::downgrade(&lock));
     lock
+}
+
+#[cfg(unix)]
+type OsSlotLock = nix::fcntl::Flock<std::fs::File>;
+#[cfg(not(unix))]
+struct OsSlotLock;
+
+#[cfg(unix)]
+fn acquire_os_slot_lock(service: &str, account: &str) -> Result<OsSlotLock, VaultError> {
+    use std::fs::{self, DirBuilder, OpenOptions};
+    use std::io;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::PathBuf;
+
+    use nix::fcntl::{Flock, FlockArg, OFlag};
+    use nix::unistd::geteuid;
+
+    let euid = geteuid().as_raw();
+    let dir = if let Some(base) = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        base.join("mxcat").join("keyring-locks")
+    } else if let Some(base) = std::env::var_os("XDG_STATE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        base.join("mxcat").join("keyring-locks")
+    } else {
+        std::env::temp_dir().join(format!("mxcat-keyring-locks-{euid}"))
+    };
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(VaultError::InvalidPath);
+            }
+            if metadata.uid() != euid || metadata.permissions().mode() & 0o077 != 0 {
+                return Err(VaultError::InsecurePermissions);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut builder = DirBuilder::new();
+            builder.recursive(true);
+            builder.mode(0o700);
+            builder.create(&dir).map_err(VaultError::Io)?;
+            let metadata = fs::symlink_metadata(&dir).map_err(VaultError::Io)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(VaultError::InvalidPath);
+            }
+            if metadata.uid() != euid || metadata.permissions().mode() & 0o077 != 0 {
+                return Err(VaultError::InsecurePermissions);
+            }
+        }
+        Err(error) => return Err(VaultError::Io(error)),
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(service.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(account.as_bytes());
+    let digest = hasher.finalize();
+    let path = dir.join(format!("{}.lock", HEXLOWER.encode(&digest)));
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).mode(0o600);
+    options.custom_flags(OFlag::O_NOFOLLOW.bits());
+    let file = options.open(&path).map_err(VaultError::Io)?;
+    let metadata = file.metadata().map_err(VaultError::Io)?;
+    if !metadata.is_file() {
+        return Err(VaultError::InvalidPath);
+    }
+    if metadata.uid() != euid || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(VaultError::InsecurePermissions);
+    }
+    Flock::lock(file, FlockArg::LockExclusive)
+        .map_err(|(_file, errno)| VaultError::Io(errno.into()))
+}
+
+#[cfg(not(unix))]
+fn acquire_os_slot_lock(_service: &str, _account: &str) -> Result<OsSlotLock, VaultError> {
+    Ok(OsSlotLock)
 }
 
 /// Secret Service service name used for the mxcat vault key.
@@ -181,6 +262,7 @@ impl KeyringVault {
         let _open_guard = slot_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _os_slot_guard = acquire_os_slot_lock(service, account)?;
         if !store.is_available() {
             return Err(VaultError::KeyringUnavailable);
         }
@@ -235,6 +317,14 @@ impl KeyringVault {
         service: &str,
         account: &str,
     ) -> Result<Self, VaultError> {
+        if !store.is_available() {
+            return Err(VaultError::KeyringUnavailable);
+        }
+        let slot_lock = open_or_create_slot_lock(service, account);
+        let _open_guard = slot_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _os_slot_guard = acquire_os_slot_lock(service, account)?;
         if !store.is_available() {
             return Err(VaultError::KeyringUnavailable);
         }
