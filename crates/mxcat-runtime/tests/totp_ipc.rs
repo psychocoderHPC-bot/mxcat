@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use mxcat_runtime::{
-    Daemon, DaemonConfig, FEATURE_AUTHZ_TOTP_V1, IpcClient, IpcError, IpcRequest, IpcResult,
-    PathEnv, ProductionMatrixBackend, ProfilePaths, ProfileStateStore, RuntimeEngine, SecretText,
-    StateStore, SystemSuspendClock, UnlockablePassphraseKeyProvider, WebrtcBackend, wait_for_ready,
+    AccountBinding, CREDENTIALS_SCHEMA_VERSION, Daemon, DaemonConfig, FEATURE_AUTHZ_TOTP_V1,
+    IpcClient, IpcError, IpcRequest, IpcResult, PathEnv, ProductionMatrixBackend, ProfilePaths,
+    ProfileStateStore, RuntimeEngine, SecretText, StateStore, StoredCredentials,
+    SystemSuspendClock, UnlockablePassphraseKeyProvider, WebrtcBackend, wait_for_ready,
 };
 use tokio_util::sync::CancellationToken;
 use totp_rs::{Algorithm, Builder, Secret};
@@ -289,6 +290,56 @@ fn scan_files(root: &std::path::Path, forbidden: &[String]) {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlock_mismatched_binding_relocks_store_and_totp_vault() {
+    let env = TestEnv::new("unlock-mismatch-relock");
+    let alice = "@alice:example.org";
+    let bob = "@bob:example.org";
+    {
+        let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(500));
+        let seed = ProfileStateStore::open(&env.paths, provider).expect("seed store");
+        seed.unlock(PASSPHRASE).expect("unlock seed store");
+        seed.save_credentials(&StoredCredentials {
+            schema_version: CREDENTIALS_SCHEMA_VERSION,
+            user_id: alice.to_owned(),
+            device_id: "DEV1".to_owned(),
+            homeserver: "https://matrix.example.org".to_owned(),
+            access_token: SecretText::new("MISMATCH-SEED-TOKEN"),
+            refresh_token: None,
+            oauth_session_json: None,
+            access_token_expires_at_ms: None,
+            saved_at_ms: 1,
+        })
+        .expect("seed credentials");
+        seed.save_account_binding(&AccountBinding::new(bob))
+            .expect("seed conflicting binding");
+    }
+    let clock = SharedClock::new(BASE_UNIX);
+    let (mut client, cancel, handle) = spawn_env(&env, clock).await;
+    let error = client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new(PASSPHRASE),
+        })
+        .await
+        .expect_err("mismatched binding must fail unlock");
+    assert_eq!(error.code, "ACCOUNT_MISMATCH");
+    let devices = client
+        .call(IpcRequest::Devices)
+        .await
+        .expect_err("profile store must be re-locked after mismatch");
+    assert_eq!(devices.code, "STORE_LOCKED");
+    match client.call(IpcRequest::TotpList).await.expect("list") {
+        IpcResult::TotpList { vault_state, .. } => assert_eq!(
+            vault_state, "locked",
+            "TOTP vault must be re-locked after mismatch"
+        ),
+        other => panic!("unexpected list result: {other:?}"),
+    }
+    cancel.cancel();
+    let report = handle.await.expect("daemon join").expect("daemon result");
+    assert_eq!(report.remaining_tasks, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

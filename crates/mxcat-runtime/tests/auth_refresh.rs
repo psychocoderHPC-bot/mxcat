@@ -1802,6 +1802,93 @@ async fn direct_refresh_persistence_failure_fails_closed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_logout_invalidates_remote_session_once() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-concurrent-logout",
+        10_000,
+        short_policy(),
+        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    fixture.controlled.arm_block_next_delete_credentials();
+    let paths1 = fixture.paths.clone();
+    let logout1 = tokio::spawn(async move {
+        let mut client = ready_client(&paths1).await;
+        client.call(IpcRequest::Logout).await
+    });
+    assert!(
+        fixture
+            .controlled
+            .wait_for_blocked_delete_credentials(Duration::from_secs(3)),
+        "first logout credential delete must pause"
+    );
+    fixture.controlled.arm_block_is_locked_after(0);
+    let paths2 = fixture.paths.clone();
+    let logout2 = tokio::spawn(async move {
+        let mut client = ready_client(&paths2).await;
+        client.call(IpcRequest::Logout).await
+    });
+    assert!(
+        fixture
+            .engine
+            .wait_for_credential_lock_waiter(Duration::from_secs(3))
+            .await,
+        "second logout must wait on the first clear"
+    );
+    fixture.controlled.release_blocked_delete_credentials();
+    assert!(
+        fixture
+            .controlled
+            .wait_for_blocked_is_locked(Duration::from_secs(3)),
+        "second empty logout clear must pause with the advanced epoch"
+    );
+    fixture.controlled.release_blocked_is_locked();
+    let first = logout1
+        .await
+        .expect("first logout join")
+        .expect("first logout");
+    match first {
+        IpcResult::LoggedOut {
+            remote_invalidation_incomplete,
+        } => assert!(
+            !remote_invalidation_incomplete,
+            "first logout must remotely invalidate the cleared session"
+        ),
+        other => panic!("expected LoggedOut, got {other:?}"),
+    }
+    let second = logout2
+        .await
+        .expect("second logout join")
+        .expect("second logout");
+    assert!(matches!(second, IpcResult::LoggedOut { .. }));
+    assert_eq!(
+        fixture.backend.logout_calls(),
+        1,
+        "concurrent logouts must invalidate the remote session exactly once"
+    );
+    assert!(fixture.backend.own_identity().is_none());
+    assert!(
+        fixture
+            .store
+            .load_credentials()
+            .expect("load credentials")
+            .is_none(),
+        "concurrent logouts must leave no stored credentials"
+    );
+    let devices = fixture
+        .client
+        .call(IpcRequest::Devices)
+        .await
+        .expect_err("session remains invalidated after concurrent logouts");
+    assert_eq!(devices.code, "LOGIN_REQUIRED");
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_fresh_login_survives_logout_credential_delete() {
     let mut fixture = Fixture::start(
         "auth-refresh-login-logout-race",

@@ -109,6 +109,15 @@ impl SessionTaskScope {
         self.tasks.spawn(future);
     }
 
+    fn reap(&mut self) {
+        while self.tasks.try_join_next().is_some() {}
+    }
+
+    #[cfg(test)]
+    fn tracked_tasks(&self) -> usize {
+        self.tasks.len()
+    }
+
     fn cancel(&self) {
         self.cancel.cancel();
     }
@@ -837,6 +846,7 @@ async fn apply_remote_candidates(
 
 struct EnvelopeSdp {
     reassembler: Option<SdpReassembler>,
+    inline_seen: bool,
     deadline_ms: u64,
 }
 
@@ -845,6 +855,7 @@ impl EnvelopeSdp {
         let now = proto::now_ms();
         Self {
             reassembler: None,
+            inline_seen: false,
             deadline_ms: now.saturating_add(handshake_timeout_ms),
         }
     }
@@ -853,11 +864,24 @@ impl EnvelopeSdp {
         &mut self,
         envelope: &Envelope,
         protocol_session: &mxcat_protocol::SessionId,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, EngineError> {
         if let Some(sdp) = &envelope.sdp {
-            return Some(sdp.as_str().to_owned());
+            if self.inline_seen || self.reassembler.is_some() {
+                return Err(EngineError::Protocol(
+                    "mixed or duplicate local SDP descriptions".into(),
+                ));
+            }
+            self.inline_seen = true;
+            return Ok(Some(sdp.as_str().to_owned()));
         }
-        let fragment = envelope.sdp_fragment.as_ref()?;
+        let Some(fragment) = envelope.sdp_fragment.as_ref() else {
+            return Err(EngineError::Protocol("missing local SDP".into()));
+        };
+        if self.inline_seen {
+            return Err(EngineError::Protocol(
+                "mixed or duplicate local SDP descriptions".into(),
+            ));
+        }
         let now = proto::now_ms();
         let reassembler = self.reassembler.get_or_insert_with(|| {
             SdpReassembler::new(
@@ -866,8 +890,11 @@ impl EnvelopeSdp {
             )
         });
         match reassembler.accept_fragment(TimestampMs::from_millis(now), fragment) {
-            Ok(Some(sdp)) => Some(sdp.as_str().to_owned()),
-            _ => None,
+            Ok(Some(sdp)) => Ok(Some(sdp.as_str().to_owned())),
+            Ok(None) => Ok(None),
+            Err(error) => Err(EngineError::Protocol(format!(
+                "invalid local SDP fragment: {error}"
+            ))),
         }
     }
 }
@@ -941,6 +968,7 @@ async fn run_discover_only_listener(
     ));
     let mut scope = SessionTaskScope::new(CancellationToken::new());
     loop {
+        scope.reap();
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -1336,11 +1364,12 @@ async fn run_listener_session_inner(
         env.network_policy.clone(),
     )
     .await?;
+    let protocol_session = session.session_id().clone();
     let mut sig = Some(session);
     let result: Result<(), EngineError> = async {
     let mut sdp = EnvelopeSdp::new(env.handshake_timeout_ms);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(env.handshake_timeout_ms);
-    let offer = loop {
+    let (offer, offer_sdp) = loop {
         let received = {
             let session = sig
                 .as_mut()
@@ -1358,7 +1387,11 @@ async fn run_listener_session_inner(
             Err(error) => return Err(map_local_error(error, "listen")),
         };
         match envelope.kind {
-            EnvelopeKind::RtcOffer => break envelope,
+            EnvelopeKind::RtcOffer => {
+                if let Some(offer_sdp) = sdp.extract(&envelope, &protocol_session)? {
+                    break (envelope, offer_sdp);
+                }
+            }
             EnvelopeKind::Ice => {
                 let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
                 apply_remote_candidates(&peer, candidates).await?;
@@ -1376,14 +1409,6 @@ async fn run_listener_session_inner(
             }
         }
     };
-    let protocol_session = sig
-        .as_ref()
-        .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?
-        .session_id()
-        .clone();
-    let offer_sdp = sdp
-        .extract(&offer, &protocol_session)
-        .ok_or_else(|| EngineError::Protocol("incomplete or invalid local SDP offer".into()))?;
     let expected_fingerprint = first_envelope_fingerprint(&offer)?;
     let remote = mxcat_rtc::RemoteDescription {
         version: mxcat_rtc::SIGNAL_VERSION,
@@ -1904,6 +1929,7 @@ async fn run_listener_job(
         events: events.clone(),
     };
     loop {
+        scope.reap();
         let accepted = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -2056,9 +2082,9 @@ async fn run_connector_session_inner(
                 match envelope.kind {
                     EnvelopeKind::RtcAnswer => {
                         let protocol_session = sig.as_ref().expect("session present").session_id().clone();
-                        let sdp_text = sdp.extract(&envelope, &protocol_session).ok_or_else(|| {
-                            EngineError::Protocol("incomplete or invalid local SDP answer".into())
-                        })?;
+                        let Some(sdp_text) = sdp.extract(&envelope, &protocol_session)? else {
+                            continue;
+                        };
                         let expected_fingerprint = first_envelope_fingerprint(&envelope)?;
                         let remote = mxcat_rtc::RemoteDescription {
                             version: mxcat_rtc::SIGNAL_VERSION,
@@ -3041,6 +3067,87 @@ mod tests {
                 .as_str(),
             escaped
         );
+    }
+
+    #[test]
+    fn fragmented_rtc_description_reassembles_through_envelope_sdp() {
+        let mut sdp_text = String::from("v=0\r\ns=mxcat\r\nt=0 0\r\n");
+        while sdp_text.len() <= 12 * 1024 {
+            sdp_text.push_str("a=x-padding:000000000000000000000000000000000000000000000000\r\n");
+        }
+        let sdp = SdpText::new(sdp_text).expect("valid sdp");
+        assert!(sdp.needs_fragmentation());
+        let fingerprint = (0..32).map(|_| "AB").collect::<Vec<_>>().join(":");
+        let description = mxcat_rtc::LocalDescriptionSignal {
+            version: mxcat_rtc::SIGNAL_VERSION,
+            generation: mxcat_rtc::Generation::new(1),
+            sdp_type: mxcat_rtc::SdpType::Offer,
+            sdp: sdp.as_str().to_owned(),
+            fingerprint: mxcat_rtc::DtlsFingerprint::new("sha-256", fingerprint)
+                .expect("valid fingerprint"),
+        };
+        let service = ProtoService::new("foo").expect("service");
+        let session_id =
+            mxcat_protocol::SessionId::new("11111111111111111111111111111111").expect("session");
+        let attempt =
+            mxcat_protocol::AttemptId::new("22222222222222222222222222222222").expect("attempt");
+        let envelopes = build_rtc_description_envelopes(
+            service,
+            session_id.clone(),
+            attempt,
+            EnvelopeKind::RtcOffer,
+            &description,
+        )
+        .expect("fragment envelopes");
+        assert!(envelopes.len() >= 2);
+        let mut reassembler = EnvelopeSdp::new(30_000);
+        for (index, envelope) in envelopes.iter().enumerate() {
+            envelope.validate().expect("valid fragment envelope");
+            assert!(envelope.sdp.is_none());
+            assert!(envelope.sdp_fragment.is_some());
+            let extracted = reassembler
+                .extract(envelope, &session_id)
+                .expect("fragment accepted");
+            if index + 1 < envelopes.len() {
+                assert!(
+                    extracted.is_none(),
+                    "fragment {index} must not complete the handshake early"
+                );
+            } else {
+                assert_eq!(
+                    extracted
+                        .expect("final fragment completes the handshake")
+                        .as_str(),
+                    sdp.as_str()
+                );
+            }
+        }
+        let expected = first_envelope_fingerprint(envelopes.last().expect("envelopes"))
+            .expect("final fragment carries the handshake fingerprint");
+        assert_eq!(expected, description.fingerprint);
+    }
+
+    #[tokio::test]
+    async fn session_task_scope_reaps_completed_tasks() {
+        const CAP: usize = 4;
+        let mut scope = SessionTaskScope::new(CancellationToken::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..64 {
+            let tx = tx.clone();
+            scope.spawn(async move {
+                let _ = tx.send(());
+            });
+            rx.recv().await.expect("task completed");
+            tokio::task::yield_now().await;
+            scope.reap();
+            assert!(
+                scope.tracked_tasks() <= CAP,
+                "completed tasks accumulated in JoinSet: {}",
+                scope.tracked_tasks()
+            );
+        }
+        assert_eq!(scope.tracked_tasks(), 0);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

@@ -640,6 +640,10 @@ impl StateStore for ControlledStore {
         self.inner.is_locked()
     }
 
+    fn key_material_unlocked(&self) -> bool {
+        self.inner.key_material_unlocked()
+    }
+
     fn load_device_trust(&self) -> Result<mxcat_runtime::DeviceTrustState, StoreError> {
         self.inner.load_device_trust()
     }
