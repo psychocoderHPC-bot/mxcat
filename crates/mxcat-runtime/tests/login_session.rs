@@ -4799,6 +4799,80 @@ async fn locked_logout_deletes_credentials_and_restart_cannot_restore() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locked_successful_refresh_preserves_and_rotates_credentials_on_unlock() {
+    let mut fx = start_seeded_fixture(
+        "locked-successful-refresh",
+        ApprovalState::empty(),
+        Vec::new(),
+    )
+    .await;
+    assert_live_session_and_credentials_coherent(&fx);
+    let gate = fx.backend.block_next_refresh_session();
+    let mut rotated = refreshed_credentials("REFRESHED-TOKEN", 20);
+    rotated.refresh_token = Some(SecretText::new("ROTATED-REFRESH-TOKEN"));
+    fx.backend.push_refresh(RefreshOutcome::Refreshed {
+        confirmation: LoginConfirmation {
+            user_id: "@alice:example.org".into(),
+            device_id: "DEV1".into(),
+            is_guest: false,
+        },
+        credentials: rotated,
+    });
+    let engine = fx.engine.clone();
+    let ctx = fx.context();
+    let refresh_task = tokio::spawn(async move { engine.refresh_session(&ctx).await });
+    assert!(gate.wait_entered(Duration::from_secs(3)).await);
+    let locked = fx
+        .client
+        .call(IpcRequest::Lock)
+        .await
+        .expect("lock profile");
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(fx.store.is_locked());
+    gate.release();
+    let error = refresh_task
+        .await
+        .expect("refresh join")
+        .expect_err("successful refresh while locked must pause");
+    assert!(matches!(error, EngineError::StoreLocked(_)), "{error:?}");
+    assert!(
+        fx.paths.profile_state_dir.join("credentials.enc").exists(),
+        "locked successful refresh must preserve credentials.enc"
+    );
+    assert!(fx.store.is_locked());
+    assert!(fx.backend.live_session().is_some());
+    assert_eq!(fx.backend.discard_calls(), 0);
+    assert!(matches!(
+        fx.engine.auth_refresh_status(),
+        AuthRefreshStatus::Locked
+    ));
+
+    let unlocked = fx
+        .client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("passphrase"),
+        })
+        .await
+        .expect("unlock after locked refresh");
+    assert!(matches!(
+        unlocked,
+        IpcResult::Unlocked { user: Some(_), .. }
+    ));
+    let stored = fx
+        .store
+        .load_credentials()
+        .expect("load stored credentials")
+        .expect("pending refreshed credentials persisted on unlock");
+    assert_eq!(stored.access_token.expose(), "REFRESHED-TOKEN");
+    assert_eq!(
+        stored.refresh_token.as_ref().map(SecretText::expose),
+        Some("ROTATED-REFRESH-TOKEN")
+    );
+    assert_live_session_and_credentials_coherent(&fx);
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn locked_terminal_refresh_deletes_credentials_and_restart_cannot_restore() {
     let mut fx = start_seeded_fixture(
         "locked-terminal-refresh",

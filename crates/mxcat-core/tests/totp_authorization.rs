@@ -545,6 +545,35 @@ fn totp_rejection_consumes_challenge_and_enforces_three_attempts() {
 }
 
 #[test]
+fn totp_next_challenge_rejects_identifier_seen_by_another_pending_session() {
+    let log = Log::default();
+    let mut authorizer = new_authorizer();
+    let (pending_sid, pending_cid, _) = begin(&mut authorizer, 50, 50, 1_000);
+    let (sid, cid, _) = begin(&mut authorizer, 51, 51, 1_100);
+    let mut verifier = MockVerifier::new(&log, TotpVerificationOutcome::Rejected);
+    let mut recheck = MockRecheck::new(&log, TotpRecheckOutcome::Valid);
+    let outcome = authorizer.respond(
+        &response(sid.clone(), cid, "111111"),
+        MonotonicMs::from_millis(1_200),
+        &mut verifier,
+        &mut recheck,
+    );
+    assert!(matches!(outcome, TotpResponseOutcome::Retry { .. }));
+    assert!(authorizer.is_awaiting_next_challenge(&sid));
+
+    let err = authorizer
+        .issue_next_challenge(&sid, pending_cid.clone(), MonotonicMs::from_millis(1_300))
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidSpec);
+    assert!(authorizer.is_awaiting_next_challenge(&sid));
+    assert_eq!(authorizer.pending_challenge(&sid), None);
+    assert_eq!(
+        authorizer.pending_challenge(&pending_sid),
+        Some(&pending_cid)
+    );
+}
+
+#[test]
 fn totp_deadline_is_absolute_60s_and_retry_never_resets_it() {
     let log = Log::default();
     let mut authorizer = new_authorizer();

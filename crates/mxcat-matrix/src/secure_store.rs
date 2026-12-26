@@ -809,7 +809,9 @@ fn prepare_private_dir(path: &Path) -> Result<(), StoreError> {
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 missing.push(current.to_path_buf());
-                cursor = current.parent();
+                cursor = current
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty());
             }
             Err(err) => return Err(err.into()),
         }
@@ -1181,6 +1183,8 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], StoreError> {
 mod tests {
     use super::*;
 
+    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     struct MemoryStore {
         entries: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
     }
@@ -1221,6 +1225,41 @@ mod tests {
         store.delete("credentials").unwrap();
         assert!(store.load("credentials").unwrap().is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn encrypted_file_store_opens_bare_relative_path_in_fresh_cwd() {
+        let _cwd = CWD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        struct CwdRestore(PathBuf);
+        impl Drop for CwdRestore {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let original = std::env::current_dir().unwrap();
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-relative-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        fs::create_dir_all(&base).unwrap();
+        std::env::set_current_dir(&base).unwrap();
+        let restore = CwdRestore(original);
+        let provider = PassphraseKeyProvider::with_iterations("correct horse", 1000).unwrap();
+        let store = EncryptedFileStore::open("state", provider).unwrap();
+        store.save("credentials", b"relative-secret").unwrap();
+        assert_eq!(
+            store.load("credentials").unwrap().unwrap(),
+            b"relative-secret"
+        );
+        store.delete("credentials").unwrap();
+        assert!(store.load("credentials").unwrap().is_none());
+        assert!(Path::new("state").is_dir());
+        drop(store);
+        drop(restore);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

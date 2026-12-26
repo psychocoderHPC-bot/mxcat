@@ -34,6 +34,34 @@ fn redaction_removes_secrets_sdp_private_addresses_and_long_tokens() {
     assert!(!redacted.contains("topsecrettoken"));
     assert!(redacted.contains("<redacted>"));
 
+    let basic = redact_log_line("Authorization: Basic dXNlcjpwYXNz");
+    assert!(!basic.contains("Basic"), "{basic}");
+    assert!(!basic.contains("dXNlcjpwYXNz"), "{basic}");
+    assert!(basic.contains("<redacted>"), "{basic}");
+
+    let digest = redact_log_line(
+        "Authorization: Digest username=\"alice\", realm=\"example\", nonce=\"abc123\", response=\"deadbeef\"",
+    );
+    for leaked in ["Digest", "alice", "example", "abc123", "deadbeef"] {
+        assert!(!digest.contains(leaked), "{leaked} leaked: {digest}");
+    }
+    assert!(digest.contains("<redacted>"), "{digest}");
+
+    let passphrase = redact_log_line("passphrase=correct horse battery");
+    for leaked in ["correct", "horse", "battery"] {
+        assert!(
+            !passphrase.contains(leaked),
+            "{leaked} leaked: {passphrase}"
+        );
+    }
+    assert!(passphrase.contains("<redacted>"), "{passphrase}");
+
+    let quoted = redact_log_line("password=\"correct horse battery\" secret='other spaced value'");
+    for leaked in ["correct", "horse", "battery", "other", "spaced", "value"] {
+        assert!(!quoted.contains(leaked), "{leaked} leaked: {quoted}");
+    }
+    assert_eq!(quoted.matches("<redacted>").count(), 2, "{quoted}");
+
     let sdp =
         "v=0\r\na=fingerprint:sha-256 AA:BB:CC\na=candidate:1 1 udp 1 192.168.1.2 5000 typ host";
     let redacted = redact_log_line(sdp);

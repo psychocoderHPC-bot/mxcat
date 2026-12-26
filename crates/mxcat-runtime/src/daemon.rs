@@ -1535,7 +1535,8 @@ pub struct DaemonExitReport {
     pub remaining_tasks: usize,
     /// Whether the shutdown wait timed out.
     pub shutdown_timed_out: bool,
-    /// Whether the socket path was removed during cleanup.
+    /// Whether the socket was removed during cleanup (false when the path was
+    /// missing or not a socket).
     pub socket_removed: bool,
     /// Jobs removed/cancelled during shutdown.
     pub stopped_jobs: usize,
@@ -2592,17 +2593,10 @@ impl Daemon {
         #[cfg(unix)]
         use std::os::unix::fs::FileTypeExt;
         let socket_removed = match std::fs::symlink_metadata(&paths.socket_path) {
-            Ok(meta) => {
-                if meta.file_type().is_socket() || meta.is_file() {
-                    match std::fs::remove_file(&paths.socket_path) {
-                        Ok(()) => true,
-                        Err(_) => false,
-                    }
-                } else {
-                    false
-                }
+            Ok(meta) if meta.file_type().is_socket() => {
+                std::fs::remove_file(&paths.socket_path).is_ok()
             }
-            Err(_) => false,
+            _ => false,
         };
         if let Some(error) = &accept_error {
             tracing::error!(kind = ?error.kind(), "daemon accept loop failed");

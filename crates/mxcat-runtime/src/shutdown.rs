@@ -502,6 +502,13 @@ fn redact_key(line: &str, key: &str) -> String {
                 if quote.is_some() {
                     probe += 1;
                 }
+                let authorization = key == "authorization";
+                let digest_value = authorization
+                    && probe + 6 <= bytes.len()
+                    && eq_ignore_ascii_case_at(bytes, probe, b"digest")
+                    && (probe + 6 == bytes.len() || !is_token_byte(bytes[probe + 6]));
+                let spaced_value =
+                    authorization || matches!(key, "passphrase" | "password" | "secret");
                 let mut end = probe;
                 while end < bytes.len() {
                     let b = bytes[end];
@@ -509,8 +516,13 @@ fn redact_key(line: &str, key: &str) -> String {
                         break;
                     }
                     if quote.is_none()
-                        && (b.is_ascii_whitespace()
-                            || matches!(b, b',' | b'}' | b']' | b'&' | b';'))
+                        && if digest_value {
+                            matches!(b, b'\r' | b'\n')
+                        } else if spaced_value {
+                            matches!(b, b',' | b'}' | b']' | b'&' | b';' | b'\r' | b'\n')
+                        } else {
+                            b.is_ascii_whitespace() || matches!(b, b',' | b'}' | b']' | b'&' | b';')
+                        }
                     {
                         break;
                     }

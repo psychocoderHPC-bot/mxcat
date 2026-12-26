@@ -929,6 +929,7 @@ struct HubState {
     list_devices_errors: BTreeMap<String, String>,
     list_devices_gates: VecDeque<ListDevicesGate>,
     verification_cancel_gates: VecDeque<ListDevicesGate>,
+    mark_device_verified_gates: VecDeque<ListDevicesGate>,
 }
 
 impl LoopbackHub {
@@ -978,6 +979,7 @@ impl LoopbackHub {
                 list_devices_errors: BTreeMap::new(),
                 list_devices_gates: VecDeque::new(),
                 verification_cancel_gates: VecDeque::new(),
+                mark_device_verified_gates: VecDeque::new(),
             }),
         })
     }
@@ -1006,6 +1008,15 @@ impl LoopbackHub {
         if let Some(device) = self.inner.lock().unwrap().devices.get_mut(device_id) {
             device.verified = verified;
         }
+    }
+
+    pub fn device_verified(&self, device_id: &str) -> Option<bool> {
+        self.inner
+            .lock()
+            .unwrap()
+            .devices
+            .get(device_id)
+            .map(|device| device.verified)
     }
 
     /// Override the backend-reported approval flag for inbound protocol events
@@ -1365,6 +1376,38 @@ impl LoopbackHub {
             .position(|gate| gate.device_id == device_id)?;
         guard
             .verification_cancel_gates
+            .remove(index)
+            .map(|gate| gate.block)
+    }
+
+    pub fn block_next_mark_device_verified(&self, device_id: &str) -> ListDevicesBlock {
+        let block = ListDevicesBlock {
+            entered: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        let gate = ListDevicesGate {
+            device_id: device_id.to_owned(),
+            block: ListDevicesBlock {
+                entered: Arc::clone(&block.entered),
+                release: Arc::clone(&block.release),
+            },
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .mark_device_verified_gates
+            .push_back(gate);
+        block
+    }
+
+    fn take_mark_device_verified_gate(&self, device_id: &str) -> Option<ListDevicesBlock> {
+        let mut guard = self.inner.lock().unwrap();
+        let index = guard
+            .mark_device_verified_gates
+            .iter()
+            .position(|gate| gate.device_id == device_id)?;
+        guard
+            .mark_device_verified_gates
             .remove(index)
             .map(|gate| gate.block)
     }
@@ -1806,6 +1849,7 @@ pub fn sample_sas_prompt() -> SasPrompt {
 pub struct LoopbackBackend {
     hub: Arc<LoopbackHub>,
     identity: OwnIdentity,
+    session_generation: AtomicU64,
     inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<InboundEvent>>,
 }
 
@@ -1815,8 +1859,15 @@ impl LoopbackBackend {
         Arc::new(Self {
             hub,
             identity,
+            session_generation: AtomicU64::new(0),
             inbox: tokio::sync::Mutex::new(inbox),
         })
+    }
+
+    pub fn bump_session_generation(&self) -> u64 {
+        self.session_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
     }
 }
 
@@ -1964,6 +2015,14 @@ impl MatrixBackend for LoopbackBackend {
         Some(self.identity.clone())
     }
 
+    fn live_session(&self) -> Option<mxcat_runtime::InstalledSession> {
+        self.own_identity()
+            .map(|identity| mxcat_runtime::InstalledSession {
+                identity,
+                generation: self.session_generation.load(Ordering::SeqCst),
+            })
+    }
+
     fn verification_start<'a>(&'a self, device: String) -> BackendFuture<'a, VerificationSnapshot> {
         Box::pin(async move {
             let mut guard = self.hub.inner.lock().unwrap();
@@ -2109,8 +2168,13 @@ impl MatrixBackend for LoopbackBackend {
         device: String,
         expected_key_fingerprint: String,
     ) -> BackendFuture<'a, ()> {
+        let hub = Arc::clone(&self.hub);
         Box::pin(async move {
-            let mut guard = self.hub.inner.lock().unwrap();
+            if let Some(block) = hub.take_mark_device_verified_gate(&device) {
+                block.entered.add_permits(1);
+                let _permit = block.release.acquire().await;
+            }
+            let mut guard = hub.inner.lock().unwrap();
             let current = guard
                 .devices
                 .get(&device)
@@ -2129,6 +2193,30 @@ impl MatrixBackend for LoopbackBackend {
                 .get_mut(&device)
                 .ok_or_else(|| EngineError::NotFound("target device is not known".into()))?;
             entry.verified = true;
+            Ok(())
+        })
+    }
+
+    fn reset_device_verification<'a>(
+        &'a self,
+        device: String,
+        session: Option<mxcat_runtime::InstalledSession>,
+    ) -> BackendFuture<'a, ()> {
+        let hub = Arc::clone(&self.hub);
+        Box::pin(async move {
+            let Some(expected) = session else {
+                return Ok(());
+            };
+            let Some(current) = self.live_session() else {
+                return Ok(());
+            };
+            if !current.matches(&expected) {
+                return Ok(());
+            }
+            let mut guard = hub.inner.lock().unwrap();
+            if let Some(entry) = guard.devices.get_mut(&device) {
+                entry.verified = false;
+            }
             Ok(())
         })
     }

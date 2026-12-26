@@ -630,11 +630,14 @@ pub struct EngineInner {
     /// Serializes binding/policy/lifecycle changes (bind, unbind, implicit
     /// listener binding, listener start, Lock cleanup) so an active service
     /// cannot be rebound or unbound while a listener is starting or running.
-    /// Lock order: lifecycle_lock -> credential_lock -> totp_policy_lock ->
-    /// store/TOTP inner locks; session_restore_lock -> credential_lock ->
-    /// approval_gate. Unlock key-store changes take credential_lock (not
-    /// lifecycle_lock) and its restore section takes session_restore_lock ->
-    /// credential_lock; never acquire these locks in reverse.
+    /// Lock order: lifecycle_lock -> session_restore_lock -> credential_lock ->
+    /// totp_policy_lock -> store/TOTP inner locks; session_restore_lock ->
+    /// credential_lock -> approval_gate. Unlock key-store changes take
+    /// credential_lock (not lifecycle_lock) and its restore section takes
+    /// session_restore_lock -> credential_lock. Lock takes
+    /// session_restore_lock -> credential_lock around store.lock so it
+    /// serializes with refresh persistence; never acquire these locks in
+    /// reverse.
     pub(crate) lifecycle_lock: tokio::sync::Mutex<()>,
     /// Active local listener/connector job names registered under the
     /// lifecycle lock so bind/unbind active checks include local jobs.
@@ -667,6 +670,10 @@ pub struct EngineInner {
     pub(crate) session_restore_lock: CredentialLock,
     pub(crate) refresh_wakeup: tokio::sync::Notify,
     pub(crate) verification_timeout_ms: u64,
+    /// Serializes backend verification commits and their local trust
+    /// persistence order without holding `approval_gate` across the backend
+    /// await.
+    verification_commit_lock: tokio::sync::Mutex<()>,
     pub(crate) totp: Arc<Mutex<Option<Arc<crate::totp::TotpService>>>>,
     pub(crate) totp_clock_monitor: Arc<TotpClockMonitor>,
     totp_purge_task: Mutex<Option<JoinHandle<()>>>,
@@ -1366,6 +1373,7 @@ impl RuntimeEngine {
             verification_timeout_ms: u64::try_from(verification_timeout.as_millis())
                 .unwrap_or(u64::MAX)
                 .max(1),
+            verification_commit_lock: tokio::sync::Mutex::new(()),
             totp: Arc::new(Mutex::new(None)),
             totp_clock_monitor: Arc::new(TotpClockMonitor::default()),
             totp_purge_task: Mutex::new(None),

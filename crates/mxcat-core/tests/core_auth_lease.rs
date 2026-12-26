@@ -1715,6 +1715,49 @@ fn control_plane_trust_refresh_deadline_survives_sync_flaps() {
 }
 
 #[test]
+fn control_plane_second_grace_expiry_requires_fresh_acknowledgement() {
+    let t0 = at(1_000_000);
+    let mut gate = ControlPlaneGate::new();
+    assert_eq!(
+        gate.on_sync_failure(t0),
+        ControlPlaneState::SyncGrace {
+            deadline: at(1_120_000)
+        }
+    );
+    assert_eq!(
+        gate.on_sync_restored(at(1_060_000)),
+        ControlPlaneState::TrustRefreshRequired
+    );
+    assert_eq!(gate.refresh(at(1_120_000)), ControlPlaneState::GraceExpired);
+    assert_eq!(
+        gate.acknowledge_grace_expired(at(1_120_001)).unwrap(),
+        ControlPlaneState::TrustRefreshRequired
+    );
+    assert_eq!(gate.grace_deadline(), None);
+
+    // A renewed sync failure moves back to GraceExpired without a deadline,
+    // clearing the earlier acknowledgement.
+    assert_eq!(
+        gate.on_sync_failure(at(1_120_002)),
+        ControlPlaneState::GraceExpired
+    );
+    assert_eq!(
+        gate.on_sync_restored(at(1_120_003)),
+        ControlPlaneState::GraceExpired
+    );
+    assert!(gate.complete_trust_refresh(at(1_120_004)).is_err());
+    assert_eq!(
+        gate.acknowledge_grace_expired(at(1_120_005)).unwrap(),
+        ControlPlaneState::TrustRefreshRequired
+    );
+    assert_eq!(
+        gate.complete_trust_refresh(at(1_120_006)).unwrap(),
+        ControlPlaneState::Healthy
+    );
+    assert!(gate.admissions_allowed());
+}
+
+#[test]
 fn auth_policy_and_device_authorizer_debug_redact_secrets() {
     let sid = session_id(0x42);
     let mut policy = ListenerPolicy::device_v1();

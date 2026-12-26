@@ -61,15 +61,19 @@ pub const MAX_ENROLLMENT_TTL_MS: u64 = 120_000;
 pub const MAX_ENROLLMENT_PAYLOAD_BYTES: usize = MAX_CONTROL_PAYLOAD_BYTES;
 /// Maximum tolerated wall-clock skew in milliseconds (10 s).
 pub const MAX_CLOCK_SKEW_MS: u64 = 10_000;
-/// Safety margin added beyond the maximum enrollment validity window (10 s).
+/// Retention allowance beyond `MAX_ENROLLMENT_TTL_MS + MAX_CLOCK_SKEW_MS`
+/// (10 s), supplying the second clock-skew term for messages accepted early.
 pub const DEDUP_MARGIN_MS: u64 = 10_000;
 /// Minimum authenticated-message deduplication window.
 ///
-/// Enrollment messages remain valid through `sent_ms + ttl_ms + skew`, so a
-/// cache retention of only 120 seconds would allow replay near the 130-second
-/// freshness boundary. Retain for the full enrollment validity window plus a
-/// bounded margin: 120 s + 10 s + 10 s = 140 seconds.
+/// Enrollment messages remain valid through `sent_ms + ttl_ms + skew`. A
+/// message received at the earliest allowed clock skew (`sent_ms = now + skew`)
+/// therefore stays valid through `now + ttl_ms + 2 * skew`, which is 140 seconds
+/// at the maximum enrollment TTL. Retain entries inclusively through that
+/// boundary: 120 s + 10 s + 10 s = 140 seconds.
 pub const DEDUP_WINDOW_MS: u64 = MAX_ENROLLMENT_TTL_MS + MAX_CLOCK_SKEW_MS + DEDUP_MARGIN_MS;
+const _: () = assert!(DEDUP_MARGIN_MS >= MAX_CLOCK_SKEW_MS);
+const _: () = assert!(DEDUP_WINDOW_MS >= MAX_ENROLLMENT_TTL_MS + 2 * MAX_CLOCK_SKEW_MS);
 /// Default handshake reservation deadline in milliseconds (30 s).
 pub const DEFAULT_HANDSHAKE_LIMIT_MS: u64 = 30_000;
 /// Default heartbeat interval in milliseconds (20 s).

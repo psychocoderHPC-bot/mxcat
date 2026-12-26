@@ -23,6 +23,7 @@ const OWN_KEY: &str = "curve-key-MXCAT1";
 struct VerifyEnv {
     env: EngineEnv,
     hub: Arc<LoopbackHub>,
+    backend: Arc<LoopbackBackend>,
     cancel: CancellationToken,
     handle: JoinHandle<Result<DaemonExitReport, DaemonError>>,
     client: IpcClient,
@@ -75,8 +76,9 @@ impl VerifyEnv {
             store.save_credentials(&credentials_for(USER, OWN)).unwrap();
             seed(store.as_ref());
         }
+        let backend = LoopbackBackend::new(hub.clone(), loopback_identity(USER, OWN, OWN_KEY));
         let engine = Arc::new(RuntimeEngine::with_backends_verification_timeout(
-            LoopbackBackend::new(hub.clone(), loopback_identity(USER, OWN, OWN_KEY)),
+            backend.clone(),
             LoopbackRtcBackend::new(hub.clone(), OWN),
             timeout,
         ));
@@ -92,6 +94,7 @@ impl VerifyEnv {
         Self {
             env,
             hub,
+            backend,
             cancel,
             handle,
             client,
@@ -259,6 +262,308 @@ async fn successful_sas_prompt_requires_explicit_confirm_and_refreshes_devices()
         .await
         .expect_err("completed verification must clear the active entry");
     assert_eq!(cleared.code, "NOT_FOUND");
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_mark_device_verified_releases_gate_and_rejects_stale_completion() {
+    let mut runtime = VerifyEnv::new("verify-mark-gate", Duration::from_secs(30)).await;
+    runtime.client.call(IpcRequest::Devices).await.unwrap();
+    runtime
+        .client
+        .call(IpcRequest::Trust {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .expect("verified peer trusted");
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![
+            VerificationStatus::Accepted,
+            VerificationStatus::Prompt(sample_sas_prompt()),
+        ],
+    );
+    let paths = runtime.env.paths("verify");
+    let mut responder = ready_client(&paths).await;
+    responder
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut responder, "ELEMENT1").await;
+
+    let block = runtime.hub.block_next_mark_device_verified("ELEMENT1");
+    let response_task = tokio::spawn(async move {
+        responder
+            .call(IpcRequest::VerifyRespond {
+                device: "ELEMENT1".into(),
+                confirm: true,
+            })
+            .await
+    });
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "verification completion must pause inside backend mark_device_verified"
+    );
+
+    // The approval gate must be available while the backend mark is blocked.
+    let devices = tokio::time::timeout(
+        Duration::from_secs(3),
+        runtime.client.call(IpcRequest::Devices),
+    )
+    .await
+    .expect("Devices must not stall behind mark_device_verified")
+    .expect("Devices must complete while mark_device_verified is blocked");
+    assert!(matches!(devices, IpcResult::Devices { .. }));
+
+    // A concurrent trust revocation must commit while the backend mark is
+    // still blocked, and the stale completion must fail closed after release.
+    runtime.hub.deliver_sync_control(
+        OWN,
+        mxcat_runtime::SyncControl::TrustChanged {
+            revoked_devices: vec!["ELEMENT1".into()],
+            changed_devices: Vec::new(),
+        },
+    );
+    let store = runtime.env.store(&paths);
+    let hub = runtime.hub.clone();
+    wait_until(Duration::from_secs(3), || {
+        let store = store.clone();
+        let hub = hub.clone();
+        async move {
+            let approvals_revoked = store.load_approvals().is_ok_and(|approvals| {
+                approvals
+                    .approved_devices
+                    .iter()
+                    .all(|device| device.device_id != "ELEMENT1")
+            });
+            let trust_reset = store.load_device_trust().is_ok_and(|trust| {
+                trust
+                    .get("ELEMENT1")
+                    .is_some_and(|record| record.verification_reset && !record.verified)
+            });
+            let backend_revoked = hub.approvals_synced_to(OWN).is_some_and(|approvals| {
+                approvals
+                    .approved_devices
+                    .iter()
+                    .all(|device| device.device_id != "ELEMENT1")
+            });
+            approvals_revoked && trust_reset && backend_revoked
+        }
+    })
+    .await;
+
+    block.release();
+    let error = response_task
+        .await
+        .unwrap()
+        .expect_err("stale verification completion must fail closed");
+    assert_eq!(error.code, "TRUST_REQUIRED");
+    let approvals = store.load_approvals().unwrap();
+    assert!(
+        approvals
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "ELEMENT1"),
+        "stale completion must not restore approval"
+    );
+    let trust = store.load_device_trust().unwrap();
+    let record = trust.get("ELEMENT1").expect("trust record retained");
+    assert!(
+        record.verification_reset && !record.verified,
+        "stale completion must not clear the revocation reset"
+    );
+    assert_eq!(
+        runtime.hub.device_verified("ELEMENT1"),
+        Some(false),
+        "stale completion must roll back backend verification"
+    );
+    match runtime.client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "ELEMENT1")
+                .expect("peer listed");
+            assert!(!peer.verified);
+            assert!(!peer.approved);
+        }
+        other => panic!("unexpected devices result: {other:?}"),
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn poisoned_gate_after_mark_rolls_back_backend_verification() {
+    let mut runtime = VerifyEnv::new("verify-mark-poison", Duration::from_secs(30)).await;
+    runtime.client.call(IpcRequest::Devices).await.unwrap();
+    runtime
+        .client
+        .call(IpcRequest::Trust {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .expect("verified peer trusted");
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![
+            VerificationStatus::Accepted,
+            VerificationStatus::Prompt(sample_sas_prompt()),
+        ],
+    );
+    let paths = runtime.env.paths("verify");
+    let mut responder = ready_client(&paths).await;
+    responder
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut responder, "ELEMENT1").await;
+
+    let block = runtime.hub.block_next_mark_device_verified("ELEMENT1");
+    let response_task = tokio::spawn(async move {
+        responder
+            .call(IpcRequest::VerifyRespond {
+                device: "ELEMENT1".into(),
+                confirm: true,
+            })
+            .await
+    });
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "verification completion must pause inside backend mark_device_verified"
+    );
+
+    runtime.hub.set_fail_approval_sync(OWN, true);
+    runtime.hub.deliver_sync_control(
+        OWN,
+        mxcat_runtime::SyncControl::TrustChanged {
+            revoked_devices: vec!["ELEMENT1".into()],
+            changed_devices: Vec::new(),
+        },
+    );
+    let store = runtime.env.store(&paths);
+    wait_until(Duration::from_secs(3), || {
+        let store = store.clone();
+        async move {
+            store.load_approvals().is_err_and(|error| {
+                matches!(error, mxcat_runtime::StoreError::ApprovalStatePoisoned(_))
+            })
+        }
+    })
+    .await;
+
+    block.release();
+    let error = response_task
+        .await
+        .unwrap()
+        .expect_err("completion must fail closed after the approval gate is poisoned");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert_eq!(
+        runtime.hub.device_verified("ELEMENT1"),
+        Some(false),
+        "poisoned gate lock after mark must roll back backend verification"
+    );
+    let trust = store.load_device_trust().unwrap();
+    let record = trust.get("ELEMENT1").expect("trust record retained");
+    assert!(
+        record.verification_reset && !record.verified,
+        "poisoned completion must not restore local trust"
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_skips_replaced_backend_live_session() {
+    let mut runtime = VerifyEnv::new("verify-mark-session-change", Duration::from_secs(30)).await;
+    runtime.client.call(IpcRequest::Devices).await.unwrap();
+    runtime
+        .client
+        .call(IpcRequest::Trust {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .expect("verified peer trusted");
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![
+            VerificationStatus::Accepted,
+            VerificationStatus::Prompt(sample_sas_prompt()),
+        ],
+    );
+    let paths = runtime.env.paths("verify");
+    let mut responder = ready_client(&paths).await;
+    responder
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut responder, "ELEMENT1").await;
+
+    let block = runtime.hub.block_next_mark_device_verified("ELEMENT1");
+    let response_task = tokio::spawn(async move {
+        responder
+            .call(IpcRequest::VerifyRespond {
+                device: "ELEMENT1".into(),
+                confirm: true,
+            })
+            .await
+    });
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "verification completion must pause inside backend mark_device_verified"
+    );
+
+    let replacement_generation = runtime.backend.bump_session_generation();
+    assert!(replacement_generation > 0);
+    runtime.hub.deliver_sync_control(
+        OWN,
+        mxcat_runtime::SyncControl::TrustChanged {
+            revoked_devices: vec!["ELEMENT1".into()],
+            changed_devices: Vec::new(),
+        },
+    );
+    let store = runtime.env.store(&paths);
+    let hub = runtime.hub.clone();
+    wait_until(Duration::from_secs(3), || {
+        let store = store.clone();
+        let hub = hub.clone();
+        async move {
+            let approvals_revoked = store.load_approvals().is_ok_and(|approvals| {
+                approvals
+                    .approved_devices
+                    .iter()
+                    .all(|device| device.device_id != "ELEMENT1")
+            });
+            let trust_reset = store.load_device_trust().is_ok_and(|trust| {
+                trust
+                    .get("ELEMENT1")
+                    .is_some_and(|record| record.verification_reset && !record.verified)
+            });
+            let backend_revoked = hub.approvals_synced_to(OWN).is_some_and(|approvals| {
+                approvals
+                    .approved_devices
+                    .iter()
+                    .all(|device| device.device_id != "ELEMENT1")
+            });
+            approvals_revoked && trust_reset && backend_revoked
+        }
+    })
+    .await;
+
+    block.release();
+    let error = response_task
+        .await
+        .unwrap()
+        .expect_err("stale verification completion must fail closed");
+    assert_eq!(error.code, "TRUST_REQUIRED");
+    assert_eq!(
+        runtime.hub.device_verified("ELEMENT1"),
+        Some(true),
+        "rollback must not mutate verification state through a replaced live session"
+    );
     runtime.shutdown().await;
 }
 
@@ -698,6 +1003,7 @@ async fn prompt_state_cancel_and_disconnect_cancel_backend() {
     let VerifyEnv {
         env,
         hub,
+        backend: _,
         cancel,
         handle,
         mut client,
@@ -978,6 +1284,7 @@ async fn client_disconnect_cancels_active_verification() {
     let VerifyEnv {
         env,
         hub,
+        backend: _,
         cancel,
         handle,
         mut client,

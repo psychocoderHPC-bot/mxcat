@@ -822,6 +822,31 @@ async fn daemon_replaces_stale_socket_on_start() {
 }
 
 #[tokio::test]
+async fn daemon_cleanup_does_not_unlink_regular_file_at_socket_path() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let engine = Arc::new(MockEngine::new());
+    let cancel = CancellationToken::new();
+    let handle = spawn_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        env.store(&paths),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let pong = client.call(IpcRequest::Ping).await.unwrap();
+    assert!(matches!(pong, IpcResult::Pong { .. }));
+    drop(client);
+    std::fs::remove_file(&paths.socket_path).unwrap();
+    std::fs::write(&paths.socket_path, b"not a socket").unwrap();
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert!(!report.socket_removed);
+    assert_eq!(std::fs::read(&paths.socket_path).unwrap(), b"not a socket");
+}
+
+#[tokio::test]
 async fn account_binding_and_logout_keep_policy_and_approvals() {
     let env = TestEnv::new();
     let paths = env.paths("default");

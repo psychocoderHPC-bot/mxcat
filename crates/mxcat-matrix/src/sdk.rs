@@ -665,6 +665,21 @@ pub struct SdkSessionInfo {
     pub credentials: Credentials,
 }
 
+fn single_device_recipients(
+    recipient_user: &UserId,
+    recipient_device: &DeviceId,
+) -> Result<BTreeMap<OwnedUserId, Vec<DeviceIdOrAllDevices>>, SdkError> {
+    if crate::signaling::is_wildcard_device_id(recipient_device.as_str()) {
+        return Err(SignalingError::WildcardRecipient.into());
+    }
+    let user = RumaUserId::parse(recipient_user.as_str()).map_err(|_| SdkError::Encoding)?;
+    let device = OwnedDeviceId::from(recipient_device.as_str());
+    Ok(BTreeMap::from([(
+        user.to_owned(),
+        vec![DeviceIdOrAllDevices::DeviceId(device)],
+    )]))
+}
+
 /// SDK adapter for one client/session.
 pub struct SdkMatrix {
     client: Client,
@@ -1078,19 +1093,7 @@ impl SdkMatrix {
         if own_device.as_str() == recipient_device.as_str() {
             return Err(SignalingError::LocalRecipient.into());
         }
-        let user = RumaUserId::parse(recipient_user.as_str()).map_err(|_| SdkError::Encoding)?;
-        let device = OwnedDeviceId::from(recipient_device.as_str());
-        let recipients: BTreeMap<OwnedUserId, Vec<DeviceIdOrAllDevices>> = BTreeMap::from([(
-            user.to_owned(),
-            vec![DeviceIdOrAllDevices::DeviceId(device.clone())],
-        )]);
-        if recipients
-            .values()
-            .flatten()
-            .any(|r| matches!(r, DeviceIdOrAllDevices::AllDevices))
-        {
-            return Err(SdkError::Encoding);
-        }
+        let recipients = single_device_recipients(recipient_user, recipient_device)?;
         let value: Value = serde_json::from_slice(payload).map_err(|_| SdkError::Encoding)?;
         let content: Raw<AnyToDeviceEventContent> = Raw::new(&value)
             .map_err(|_| SdkError::Encoding)?
@@ -2260,6 +2263,34 @@ mod tests {
     use matrix_sdk::stream::StreamExt;
     use matrix_sdk::{SessionMeta, SessionTokens};
     use std::io::Write;
+
+    #[test]
+    fn encrypted_custom_recipients_reject_wildcards_and_use_device_id() {
+        let user = UserId::parse("@alice:example.org").unwrap();
+        for wildcard in ["*", "AllDevices", "allDevices", "ALLDEVICES"] {
+            let device = DeviceId::parse(wildcard).unwrap();
+            let error = single_device_recipients(&user, &device)
+                .expect_err("wildcard recipient must be rejected");
+            assert!(
+                matches!(
+                    error,
+                    SdkError::Signaling(SignalingError::WildcardRecipient)
+                ),
+                "unexpected error for {wildcard:?}: {error:?}"
+            );
+        }
+        let device = DeviceId::parse("PEERDEV").unwrap();
+        let recipients = single_device_recipients(&user, &device).unwrap();
+        assert_eq!(
+            recipients,
+            BTreeMap::from([(
+                RumaUserId::parse("@alice:example.org").unwrap().to_owned(),
+                vec![DeviceIdOrAllDevices::DeviceId(OwnedDeviceId::from(
+                    "PEERDEV"
+                ))],
+            )])
+        );
+    }
 
     #[test]
     fn device_trust_ignores_local_self_trust_and_requires_cross_signing() {

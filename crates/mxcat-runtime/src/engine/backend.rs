@@ -777,6 +777,19 @@ pub trait MatrixBackend: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Reverts a device verification mark after a concurrent local trust
+    /// change made the completion stale or the completion was cancelled.
+    /// Backends with a local directory reset the device verification state and
+    /// fail closed only when the current live session matches `session`; a
+    /// missing, mismatched or replaced session is left untouched.
+    fn reset_device_verification<'a>(
+        &'a self,
+        _device: String,
+        _session: Option<InstalledSession>,
+    ) -> BackendFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Install the engine-owned single-owner OAuth refresh callback used when
     /// a live sync or TURN request is rejected with authentication-required.
     fn set_auth_refresh_callback(&self, _callback: AuthRefreshCallback) {}
@@ -1200,6 +1213,22 @@ impl MatrixBackend for ProductionMatrixBackend {
         #[cfg(not(feature = "matrix-sdk"))]
         {
             let _ = (device, expected_key_fingerprint);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn reset_device_verification<'a>(
+        &'a self,
+        device: String,
+        session: Option<InstalledSession>,
+    ) -> BackendFuture<'a, ()> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.reset_device_verification(device, session)
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = (device, session);
             Box::pin(async { Ok(()) })
         }
     }
@@ -4050,6 +4079,36 @@ mod production {
                 }
                 drop(directory);
                 result?;
+                Ok(())
+            })
+        }
+
+        pub fn reset_device_verification<'a>(
+            &'a self,
+            device: String,
+            session: Option<super::InstalledSession>,
+        ) -> BackendFuture<'a, ()> {
+            Box::pin(async move {
+                let Some(expected) = session else {
+                    return Ok(());
+                };
+                let _guard = self.install_lock.lock().await;
+                let Some(current) = self.live_session() else {
+                    return Ok(());
+                };
+                if !current.matches(&expected) {
+                    return Ok(());
+                }
+                let device_id = MatrixDeviceId::parse(&device).map_err(|err| {
+                    EngineError::InvalidRequest(format!("invalid device id: {err}"))
+                })?;
+                let live = self.ensure_live()?;
+                let mut directory = live.directory.lock().expect("directory mutex poisoned");
+                directory
+                    .reset_verification(&device_id)
+                    .map_err(|err| EngineError::TrustRequired(err.to_string()))?;
+                live.mark_local_mutation(&device_id);
+                drop(directory);
                 Ok(())
             })
         }

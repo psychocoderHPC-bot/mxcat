@@ -277,7 +277,7 @@ pub fn parse_candidates(announcement: &MdnsAnnouncement) -> Result<Vec<MdnsCandi
         return Err(MdnsError::InvalidMetadata);
     }
     let port = Port::new(announcement.port).map_err(|_| MdnsError::InvalidMetadata)?;
-    if announcement.hostname.is_empty() || !announcement.hostname.ends_with(".local.") {
+    if !validate_hostname(&announcement.hostname) {
         return Err(MdnsError::InvalidMetadata);
     }
     let instance_label =
@@ -1470,6 +1470,40 @@ mod tests {
                 parse_candidates(&fixture_announcement(fullname)),
                 Err(MdnsError::InvalidMetadata),
                 "{fullname}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_candidates_validates_dns_sd_hostname() {
+        let long_label = format!("{}.local.", "a".repeat(64));
+        let long_total = format!(
+            "{}.{}.{}.{}.local.",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        );
+        for hostname in [
+            "",
+            ".local.",
+            "bad..local.",
+            "host.example",
+            r"host\.local.",
+            r"host\q.local.",
+            "bad host.local.",
+            "bad_host.local.",
+            "host-.local.",
+            "-host.local.",
+            long_label.as_str(),
+            long_total.as_str(),
+        ] {
+            let mut announcement = fixture_announcement("mxcat-a._mxcat._tcp.local.");
+            announcement.hostname = hostname.to_owned();
+            assert_eq!(
+                parse_candidates(&announcement),
+                Err(MdnsError::InvalidMetadata),
+                "{hostname}"
             );
         }
     }
