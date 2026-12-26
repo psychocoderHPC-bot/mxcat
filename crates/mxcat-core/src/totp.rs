@@ -1459,6 +1459,15 @@ impl TotpAuthorizer {
                 "challenge identifier must be fresh",
             ));
         }
+        if self
+            .pending
+            .values()
+            .any(|pending| pending.seen_challenges.contains(&challenge_id))
+        {
+            return Err(CoreError::invalid_spec(
+                "challenge identifier was already issued",
+            ));
+        }
         challenge_id.validate()?;
         let Some(pending) = self.pending.get_mut(session_id) else {
             return Err(denied(DenialCode::StaleSession));

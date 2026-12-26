@@ -537,6 +537,18 @@ fn verification_outcome_revokes(outcome: &VerificationOutcome) -> bool {
     }
 }
 
+fn verification_outcome_terminal(outcome: &VerificationOutcome) -> bool {
+    match outcome {
+        VerificationOutcome::Failed(_) => true,
+        VerificationOutcome::Snapshot(snapshot) => matches!(
+            &snapshot.status,
+            VerificationStatus::Done
+                | VerificationStatus::Cancelled { .. }
+                | VerificationStatus::TimedOut
+        ),
+    }
+}
+
 /// Engine actor owning mutable core/job/session state.
 struct ActiveVerification {
     device: String,
@@ -549,6 +561,13 @@ struct ActiveVerification {
     decisions: mpsc::UnboundedSender<VerificationDecision>,
     cancel: CancellationToken,
     driver: tokio::task::JoinHandle<()>,
+}
+
+/// Terminal update still owed by a driver whose client connection closed.
+struct PendingVerificationTerminal {
+    generation: u64,
+    device: String,
+    revocation_triggered: bool,
 }
 
 pub struct Actor {
@@ -582,6 +601,7 @@ pub struct Actor {
     job_stop_waiters: BTreeMap<String, Vec<oneshot::Sender<()>>>,
     verifications: BTreeMap<u64, ActiveVerification>,
     verification_generations: BTreeMap<u64, u64>,
+    pending_verification_terminals: BTreeMap<u64, PendingVerificationTerminal>,
     next_verification_generation: u64,
     totp: Arc<Mutex<Option<Arc<totp::TotpService>>>>,
     totp_authorizers: BTreeMap<core::ServiceName, core::TotpAuthorizer>,
@@ -714,6 +734,7 @@ impl Actor {
             job_stop_waiters: BTreeMap::new(),
             verifications: BTreeMap::new(),
             verification_generations: BTreeMap::new(),
+            pending_verification_terminals: BTreeMap::new(),
             next_verification_generation: 0,
             totp,
             totp_authorizers: BTreeMap::new(),
@@ -930,25 +951,11 @@ impl Actor {
                 device,
                 reply,
             } => {
-                let result = match self.verifications.remove(&connection_id) {
-                    None => Ok(()),
-                    Some(entry) if entry.device != device => {
-                        self.verifications.insert(connection_id, entry);
-                        Err(EngineError::InvalidRequest(
-                            "device does not match the active verification request".into(),
-                        ))
-                    }
-                    Some(entry) => {
-                        self.retire_verification(entry);
-                        Ok(())
-                    }
-                };
+                let result = self.handle_verification_cancel(connection_id, device);
                 let _ = reply.send(result);
             }
             ActorMsg::VerificationFinish { connection_id } => {
-                if let Some(entry) = self.verifications.remove(&connection_id) {
-                    self.retire_verification(entry);
-                }
+                self.handle_verification_finish(connection_id);
             }
             ActorMsg::VerificationRevoke {
                 connection_id,
@@ -974,9 +981,7 @@ impl Actor {
                         )));
                     }
                 }
-                if let Some(entry) = self.verifications.remove(&connection_id) {
-                    self.retire_verification(entry);
-                }
+                self.handle_connection_closed_verification(connection_id);
                 let stale: Vec<String> = self
                     .connector_prompts
                     .iter()
@@ -1042,6 +1047,12 @@ impl Actor {
             self.next_verification_generation = 1;
         }
         let generation = self.next_verification_generation;
+        // A newer verification for this device supersedes any terminal update
+        // still owed by a closed earlier verification connection; a delayed
+        // stale mismatch/denial must not revoke the fresh verification.
+        self.pending_verification_terminals
+            .retain(|_, pending| pending.device != device);
+        self.pending_verification_terminals.remove(&connection_id);
         self.verification_generations
             .insert(connection_id, generation);
         while self.verification_generations.len() > 1024 {
@@ -1093,6 +1104,58 @@ impl Actor {
         });
     }
 
+    fn handle_verification_finish(&mut self, connection_id: u64) {
+        if let Some(entry) = self.verifications.remove(&connection_id) {
+            self.retire_verification(entry);
+        }
+        self.verification_generations.remove(&connection_id);
+    }
+
+    fn handle_verification_cancel(
+        &mut self,
+        connection_id: u64,
+        device: String,
+    ) -> Result<(), EngineError> {
+        match self.verifications.remove(&connection_id) {
+            None => {
+                self.verification_generations.remove(&connection_id);
+                Ok(())
+            }
+            Some(entry) if entry.device != device => {
+                self.verifications.insert(connection_id, entry);
+                Err(EngineError::InvalidRequest(
+                    "device does not match the active verification request".into(),
+                ))
+            }
+            Some(entry) => {
+                self.verification_generations.remove(&connection_id);
+                self.retire_verification(entry);
+                Ok(())
+            }
+        }
+    }
+
+    fn handle_connection_closed_verification(&mut self, connection_id: u64) {
+        if let Some(entry) = self.verifications.remove(&connection_id) {
+            self.pending_verification_terminals.insert(
+                connection_id,
+                PendingVerificationTerminal {
+                    generation: entry.generation,
+                    device: entry.device.clone(),
+                    revocation_triggered: entry.revocation_triggered,
+                },
+            );
+            self.retire_verification(entry);
+        }
+        self.verification_generations.remove(&connection_id);
+        while self.pending_verification_terminals.len() > 1024 {
+            let Some(oldest) = self.pending_verification_terminals.keys().next().copied() else {
+                break;
+            };
+            self.pending_verification_terminals.remove(&oldest);
+        }
+    }
+
     async fn handle_verification_update(
         &mut self,
         connection_id: u64,
@@ -1100,13 +1163,18 @@ impl Actor {
         device: String,
         outcome: VerificationOutcome,
     ) {
-        if self.verification_generations.get(&connection_id).copied() != Some(generation) {
-            return;
-        }
         let revokes = verification_outcome_revokes(&outcome);
+        let terminal = verification_outcome_terminal(&outcome);
         let mut already_revoked = false;
-        let target_device = if let Some(entry) = self.verifications.get_mut(&connection_id) {
-            if entry.generation != generation {
+        let target_device = if self.verifications.contains_key(&connection_id) {
+            if self.verification_generations.get(&connection_id).copied() != Some(generation) {
+                return;
+            }
+            let entry = self
+                .verifications
+                .get_mut(&connection_id)
+                .expect("verification entry present");
+            if entry.generation != generation || entry.device != device {
                 return;
             }
             entry.outcome = outcome;
@@ -1116,7 +1184,19 @@ impl Actor {
             }
             entry.device.clone()
         } else {
-            device
+            let Some(pending) = self.pending_verification_terminals.get(&connection_id) else {
+                return;
+            };
+            if pending.generation != generation || pending.device != device || !terminal {
+                return;
+            }
+            already_revoked = pending.revocation_triggered;
+            let target = pending.device.clone();
+            self.pending_verification_terminals.remove(&connection_id);
+            if !revokes || already_revoked {
+                return;
+            }
+            target
         };
         if revokes && !already_revoked {
             let result = self.revoke_after_failed_verification(&target_device).await;
@@ -2108,6 +2188,7 @@ impl Actor {
             self.retire_verification(entry);
         }
         self.verification_generations.clear();
+        self.pending_verification_terminals.clear();
         self.connector_prompts.clear();
         self.connector_prompt_by_session.clear();
         self.totp_connector_responded.clear();
@@ -10076,5 +10157,313 @@ mod tests {
         );
         assert!(state.device_trust.is_reset("NEW1"));
         assert!(!state.device_trust.is_reset("OLD1"));
+    }
+
+    #[tokio::test]
+    async fn delayed_stale_mismatch_after_finish_does_not_revoke_reverified_device() {
+        use crate::engine::backend::VerificationFailure;
+        let auth = Arc::new(Mutex::new(AuthState::new()));
+        let key = mxcat_matrix::identity::DeviceKey::parse("curve-key-DEV1").unwrap();
+        {
+            let mut state = auth.lock().unwrap();
+            state
+                .approvals
+                .approved_devices
+                .push(crate::store::ApprovedDevice {
+                    device_id: "DEV1".into(),
+                    key_fingerprint: key.full_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                });
+            state.device_trust.upsert(crate::store::DeviceTrustRecord {
+                device_id: "DEV1".into(),
+                key: Some(key.as_str().to_owned()),
+                verified: true,
+                verification_reset: false,
+            });
+        }
+        let (tx, _rx) = mpsc::channel(64);
+        let mut actor = verification_test_actor(auth.clone(), tx);
+
+        let (old_tx, old_rx) = mpsc::unbounded_channel();
+        let (old_reply_tx, old_reply_rx) = oneshot::channel();
+        actor.handle_verification_started(
+            1,
+            "DEV1".into(),
+            key.full_fingerprint(),
+            false,
+            stub_verification_snapshot("DEV1", "flow-old"),
+            CancellationToken::new(),
+            old_tx,
+            old_rx,
+            5_000,
+            old_reply_tx,
+        );
+        assert!(old_reply_rx.await.unwrap().is_ok());
+        let old_generation = actor.verifications.get(&1).unwrap().generation;
+
+        actor.handle_verification_finish(1);
+        assert!(!actor.verifications.contains_key(&1));
+        assert!(!actor.verification_generations.contains_key(&1));
+
+        let stale_mismatch = || {
+            VerificationOutcome::Failed(VerificationFailure {
+                kind: VerificationFailureKind::Mismatch,
+                message: "delayed stale mismatch".into(),
+            })
+        };
+        actor
+            .handle_verification_update(1, old_generation, "DEV1".into(), stale_mismatch())
+            .await;
+        {
+            let state = auth.lock().unwrap();
+            assert!(
+                state
+                    .approvals
+                    .approved_devices
+                    .iter()
+                    .any(|device| device.device_id == "DEV1")
+            );
+            assert!(
+                state
+                    .device_trust
+                    .get("DEV1")
+                    .is_some_and(|record| record.verified)
+            );
+            assert!(!state.device_trust.is_reset("DEV1"));
+        }
+
+        let (new_tx, new_rx) = mpsc::unbounded_channel();
+        let (new_reply_tx, new_reply_rx) = oneshot::channel();
+        actor.handle_verification_started(
+            2,
+            "DEV1".into(),
+            key.full_fingerprint(),
+            false,
+            stub_verification_snapshot("DEV1", "flow-new"),
+            CancellationToken::new(),
+            new_tx,
+            new_rx,
+            5_000,
+            new_reply_tx,
+        );
+        assert!(new_reply_rx.await.unwrap().is_ok());
+        let new_generation = actor.verifications.get(&2).unwrap().generation;
+        actor
+            .handle_verification_update(
+                2,
+                new_generation,
+                "DEV1".into(),
+                VerificationOutcome::Snapshot(VerificationSnapshot {
+                    verification_id: "flow-new".into(),
+                    device: "DEV1".into(),
+                    status: VerificationStatus::Done,
+                }),
+            )
+            .await;
+        actor.handle_verification_finish(2);
+
+        actor
+            .handle_verification_update(1, old_generation, "DEV1".into(), stale_mismatch())
+            .await;
+        let state = auth.lock().unwrap();
+        assert!(
+            state
+                .approvals
+                .approved_devices
+                .iter()
+                .any(|device| device.device_id == "DEV1"),
+            "stale mismatch must not remove approval after finish"
+        );
+        assert!(
+            state
+                .device_trust
+                .get("DEV1")
+                .is_some_and(|record| record.verified)
+        );
+        assert!(!state.device_trust.is_reset("DEV1"));
+    }
+
+    #[tokio::test]
+    async fn disconnected_stale_mismatch_after_reverify_does_not_revoke_device() {
+        use crate::engine::backend::VerificationFailure;
+        let auth = Arc::new(Mutex::new(AuthState::new()));
+        let key = mxcat_matrix::identity::DeviceKey::parse("curve-key-DEV3").unwrap();
+        {
+            let mut state = auth.lock().unwrap();
+            state
+                .approvals
+                .approved_devices
+                .push(crate::store::ApprovedDevice {
+                    device_id: "DEV3".into(),
+                    key_fingerprint: key.full_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                });
+            state.device_trust.upsert(crate::store::DeviceTrustRecord {
+                device_id: "DEV3".into(),
+                key: Some(key.as_str().to_owned()),
+                verified: true,
+                verification_reset: false,
+            });
+        }
+        let (tx, _rx) = mpsc::channel(64);
+        let mut actor = verification_test_actor(auth.clone(), tx);
+
+        let (old_tx, old_rx) = mpsc::unbounded_channel();
+        let (old_reply_tx, old_reply_rx) = oneshot::channel();
+        actor.handle_verification_started(
+            1,
+            "DEV3".into(),
+            key.full_fingerprint(),
+            false,
+            stub_verification_snapshot("DEV3", "flow-old"),
+            CancellationToken::new(),
+            old_tx,
+            old_rx,
+            5_000,
+            old_reply_tx,
+        );
+        assert!(old_reply_rx.await.unwrap().is_ok());
+        let old_generation = actor.verifications.get(&1).unwrap().generation;
+        actor.handle_connection_closed_verification(1);
+        assert!(actor.pending_verification_terminals.contains_key(&1));
+
+        let (new_tx, new_rx) = mpsc::unbounded_channel();
+        let (new_reply_tx, new_reply_rx) = oneshot::channel();
+        actor.handle_verification_started(
+            2,
+            "DEV3".into(),
+            key.full_fingerprint(),
+            false,
+            stub_verification_snapshot("DEV3", "flow-new"),
+            CancellationToken::new(),
+            new_tx,
+            new_rx,
+            5_000,
+            new_reply_tx,
+        );
+        assert!(new_reply_rx.await.unwrap().is_ok());
+        assert!(
+            !actor.pending_verification_terminals.contains_key(&1),
+            "starting a newer verification must invalidate the closed connection's pending terminal"
+        );
+        let new_generation = actor.verifications.get(&2).unwrap().generation;
+        actor
+            .handle_verification_update(
+                2,
+                new_generation,
+                "DEV3".into(),
+                VerificationOutcome::Snapshot(VerificationSnapshot {
+                    verification_id: "flow-new".into(),
+                    device: "DEV3".into(),
+                    status: VerificationStatus::Done,
+                }),
+            )
+            .await;
+        actor.handle_verification_finish(2);
+
+        actor
+            .handle_verification_update(
+                1,
+                old_generation,
+                "DEV3".into(),
+                VerificationOutcome::Failed(VerificationFailure {
+                    kind: VerificationFailureKind::Mismatch,
+                    message: "delayed stale mismatch".into(),
+                }),
+            )
+            .await;
+        let state = auth.lock().unwrap();
+        assert!(
+            state
+                .approvals
+                .approved_devices
+                .iter()
+                .any(|device| device.device_id == "DEV3"),
+            "delayed mismatch from closed old connection must not revoke reverified device"
+        );
+        assert!(
+            state
+                .device_trust
+                .get("DEV3")
+                .is_some_and(|record| record.verified)
+        );
+        assert!(!state.device_trust.is_reset("DEV3"));
+    }
+
+    #[tokio::test]
+    async fn disconnected_terminal_sas_failure_still_revokes() {
+        use crate::engine::backend::VerificationFailure;
+        let auth = Arc::new(Mutex::new(AuthState::new()));
+        let key = mxcat_matrix::identity::DeviceKey::parse("curve-key-DEV2").unwrap();
+        {
+            let mut state = auth.lock().unwrap();
+            state
+                .approvals
+                .approved_devices
+                .push(crate::store::ApprovedDevice {
+                    device_id: "DEV2".into(),
+                    key_fingerprint: key.full_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                });
+            state.device_trust.upsert(crate::store::DeviceTrustRecord {
+                device_id: "DEV2".into(),
+                key: Some(key.as_str().to_owned()),
+                verified: true,
+                verification_reset: false,
+            });
+        }
+        let (tx, _rx) = mpsc::channel(64);
+        let mut actor = verification_test_actor(auth.clone(), tx);
+
+        let (decisions_tx, decisions_rx) = mpsc::unbounded_channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        actor.handle_verification_started(
+            3,
+            "DEV2".into(),
+            key.full_fingerprint(),
+            false,
+            stub_verification_snapshot("DEV2", "flow-disconnect"),
+            CancellationToken::new(),
+            decisions_tx,
+            decisions_rx,
+            5_000,
+            reply_tx,
+        );
+        assert!(reply_rx.await.unwrap().is_ok());
+        let generation = actor.verifications.get(&3).unwrap().generation;
+        actor.handle_connection_closed_verification(3);
+        assert!(!actor.verifications.contains_key(&3));
+        assert!(!actor.verification_generations.contains_key(&3));
+
+        actor
+            .handle_verification_update(
+                3,
+                generation,
+                "DEV2".into(),
+                VerificationOutcome::Failed(VerificationFailure {
+                    kind: VerificationFailureKind::Denied,
+                    message: "peer denied before disconnect".into(),
+                }),
+            )
+            .await;
+        let state = auth.lock().unwrap();
+        assert!(
+            state
+                .approvals
+                .approved_devices
+                .iter()
+                .all(|device| device.device_id != "DEV2"),
+            "disconnected terminal denial must still revoke approval"
+        );
+        assert!(state.device_trust.is_reset("DEV2"));
+        assert!(
+            !state
+                .device_trust
+                .get("DEV2")
+                .is_some_and(|record| record.verified)
+        );
     }
 }

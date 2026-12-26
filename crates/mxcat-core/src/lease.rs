@@ -754,6 +754,7 @@ impl ControlPlaneGate {
                     self.state = ControlPlaneState::SyncGrace { deadline };
                 } else {
                     self.state = ControlPlaneState::GraceExpired;
+                    self.grace_acknowledged = false;
                 }
             }
         }

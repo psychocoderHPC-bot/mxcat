@@ -33,11 +33,12 @@ pub const ENROLLMENT_RATE_WINDOW_MS: u64 = 60_000;
 pub const ENROLLMENT_RATE_MAX: usize = 5;
 /// Minimum authenticated enrollment-message deduplication window.
 ///
-/// Covers the 120 s enrollment TTL plus 10 s clock skew plus a 10 s margin.
+/// Covers the 120 s enrollment TTL plus two 10 s clock-skew terms, including
+/// reception at the maximum early skew.
 pub const ENROLLMENT_DEDUP_MS: u64 = mxcat_protocol::DEDUP_WINDOW_MS;
 const _: () = assert!(
     ENROLLMENT_DEDUP_MS
-        >= mxcat_protocol::MAX_ENROLLMENT_TTL_MS + mxcat_protocol::MAX_CLOCK_SKEW_MS
+        >= mxcat_protocol::MAX_ENROLLMENT_TTL_MS + 2 * mxcat_protocol::MAX_CLOCK_SKEW_MS
 );
 /// Bounded enrollment deduplication cache capacity. Unexpired entries are
 /// never evicted; a full cache rejects new messages fail-closed.
@@ -380,20 +381,25 @@ impl AuthState {
             })
     }
 
-    /// Explicitly mark a device verified after a completed SAS confirmation.
-    ///
-    /// `expected_key_fingerprint` is the full SHA-256 key fingerprint captured
-    /// when the SAS flow started. Completion fails closed with `TrustRequired` if the directory
-    /// key rotated, a session was revoked, or a new Reset appeared during the
-    /// flow; a Reset that already existed for the captured key at start is the
-    /// fresh verification requested after rotation and may be cleared. Callers
-    /// hold the approval gate and persist the result.
-    pub fn mark_device_verified(
+    /// Validate that a completed SAS confirmation may mark `device` verified
+    /// without mutating trust state. Callers revalidate under the approval gate
+    /// after any backend await before calling [`Self::mark_device_verified`].
+    pub fn validate_device_verified(
         &mut self,
         device: &str,
         expected_key_fingerprint: &str,
         started_reset: bool,
     ) -> Result<(), EngineError> {
+        self.verified_device_target(device, expected_key_fingerprint, started_reset)
+            .map(|_| ())
+    }
+
+    fn verified_device_target(
+        &mut self,
+        device: &str,
+        expected_key_fingerprint: &str,
+        started_reset: bool,
+    ) -> Result<(MatrixDeviceId, DeviceKey), EngineError> {
         let device_id = MatrixDeviceId::parse(device)
             .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
         let trust_reset = self.device_trust.is_reset(device);
@@ -422,6 +428,26 @@ impl AuthState {
                 "device verification state changed during verification; verify again".into(),
             ));
         }
+        Ok((device_id, key))
+    }
+
+    /// Explicitly mark a device verified after a completed SAS confirmation.
+    ///
+    /// `expected_key_fingerprint` is the full SHA-256 key fingerprint captured
+    /// when the SAS flow started. Completion fails closed with `TrustRequired` if the directory
+    /// key rotated, a session was revoked, or a new Reset appeared during the
+    /// flow; a Reset that already existed for the captured key at start is the
+    /// fresh verification requested after rotation and may be cleared. Callers
+    /// hold the approval gate and persist the result.
+    pub fn mark_device_verified(
+        &mut self,
+        device: &str,
+        expected_key_fingerprint: &str,
+        started_reset: bool,
+    ) -> Result<(), EngineError> {
+        let (device_id, key) =
+            self.verified_device_target(device, expected_key_fingerprint, started_reset)?;
+        let adapter = self.ensure_adapter()?;
         adapter
             .directory
             .mark_verified(&device_id, &key, true)
@@ -607,7 +633,7 @@ impl AuthState {
         message_id: &str,
         now: u64,
     ) -> EnrollmentReplayCheckResult {
-        self.enrollment_seen.retain(|_, expires| *expires > now);
+        self.enrollment_seen.retain(|_, expires| *expires >= now);
         let key = (
             sender_device.to_owned(),
             sender_key_fingerprint.to_owned(),
@@ -658,7 +684,7 @@ impl AuthState {
         self.enrollment_seen.clear();
         let mut live = 0usize;
         for entry in replay.entries {
-            if entry.expires_at_ms > now {
+            if entry.expires_at_ms >= now {
                 self.enrollment_seen.insert(
                     (
                         entry.sender_device,
@@ -3196,8 +3222,18 @@ mod tests {
             state.check_enrollment_replay_state("PEER", "fingerprint", oldest, now),
             EnrollmentReplayCheckResult::Replay
         ));
-        // Expiry cleanup frees capacity again; unexpired entries stayed put.
-        let after_window = now + ENROLLMENT_DEDUP_MS;
+        // Entries remain live at the inclusive window boundary.
+        let boundary = now + ENROLLMENT_DEDUP_MS;
+        assert!(matches!(
+            state.check_enrollment_replay_state("PEER", "fingerprint", oldest, boundary),
+            EnrollmentReplayCheckResult::Replay
+        ));
+        assert!(matches!(
+            state.check_enrollment_replay_state("PEER", "fingerprint", extra, boundary),
+            EnrollmentReplayCheckResult::CapacityExceeded
+        ));
+        // Expiry cleanup one millisecond later frees capacity again.
+        let after_window = boundary + 1;
         assert!(matches!(
             state.check_enrollment_replay_state("PEER", "fingerprint", extra, after_window),
             EnrollmentReplayCheckResult::Accepted(_)

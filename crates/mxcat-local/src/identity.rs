@@ -501,7 +501,11 @@ fn open_identity_dir(dir: &Path) -> Result<File, IdentityError> {
 }
 
 fn open_identity_entry(dir: &File, name: &'static str) -> Result<File, IdentityError> {
-    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let flags = OFlag::O_RDONLY
+        | OFlag::O_NOFOLLOW
+        | OFlag::O_CLOEXEC
+        | OFlag::O_NONBLOCK
+        | OFlag::O_NOCTTY;
     let fd = openat(dir.as_fd(), name, flags, Mode::empty()).map_err(|errno| match errno {
         Errno::ELOOP => IdentityError::Symlink(name),
         Errno::ENOENT => IdentityError::Missing(name),
@@ -628,6 +632,33 @@ mod tests {
             read_identity_file_at(&dir, KEY_FILE, true, &mut after),
             Err(IdentityError::Symlink(KEY_FILE))
         );
+        fs::remove_dir_all(&root).expect("cleanup temp dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_fifo_entry_promptly() {
+        use nix::unistd::mkfifo;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Instant;
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-identity-fifo-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).expect("create temp dir");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("chmod temp dir");
+        mkfifo(&root.join(CA_FILE), Mode::from_bits_truncate(0o600)).expect("create fifo");
+
+        let started = Instant::now();
+        assert!(matches!(
+            Identity::load(&root),
+            Err(IdentityError::NotRegularFile(CA_FILE))
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
         fs::remove_dir_all(&root).expect("cleanup temp dir");
     }
 

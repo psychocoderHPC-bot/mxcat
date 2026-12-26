@@ -35,13 +35,14 @@ pub const MAX_ENROLLMENT_TTL_MS: u64 = 120_000;
 pub const MAX_CLOCK_SKEW_MS: u64 = 10_000;
 /// Minimum deduplication retention for authenticated messages.
 ///
-/// Enrollment messages are valid through TTL plus clock skew, so retain
-/// deduplication entries for that whole window plus a safety margin.
+/// An enrollment message received at the maximum early clock skew can remain
+/// fresh through `now + TTL + 2 * skew`, so entries are retained inclusively
+/// through that full validity window (140 s at maximum TTL).
 pub const DEDUP_TTL_MS: u64 =
     MAX_ENROLLMENT_TTL_MS + MAX_CLOCK_SKEW_MS + mxcat_protocol::DEDUP_MARGIN_MS;
 /// Default bounded deduplication capacity.
 pub const DEDUP_CAPACITY: usize = 2048;
-const _: () = assert!(DEDUP_TTL_MS >= MAX_ENROLLMENT_TTL_MS + MAX_CLOCK_SKEW_MS);
+const _: () = assert!(DEDUP_TTL_MS >= MAX_ENROLLMENT_TTL_MS + 2 * MAX_CLOCK_SKEW_MS);
 
 /// Event family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -410,7 +411,10 @@ impl DedupCache {
 
     fn prune(&mut self, now_ms: u64) {
         while let Some((key, expires_at)) = self.order.front().cloned() {
-            if expires_at <= now_ms {
+            // Entries stay live through `expires_at` inclusively: a message
+            // accepted at the earliest allowed clock skew is still fresh at
+            // the end of the full validity window.
+            if expires_at < now_ms {
                 self.order.pop_front();
                 if self.seen.get(&key) == Some(&expires_at) {
                     self.seen.remove(&key);
@@ -861,7 +865,7 @@ pub fn encode_protocol_payload(
     })
 }
 
-fn is_wildcard_device_id(value: &str) -> bool {
+pub(crate) fn is_wildcard_device_id(value: &str) -> bool {
     value == "*" || value.eq_ignore_ascii_case("AllDevices")
 }
 
@@ -1949,6 +1953,39 @@ mod tests {
             Err(RejectReason::ExpiredEvent),
             "message must be rejected after the 130s validity boundary"
         );
+
+        // A message received at the earliest allowed clock skew (sender ahead
+        // by MAX_CLOCK_SKEW_MS) stays fresh for 140 s from receipt; replay at
+        // that exact boundary must still be rejected.
+        let mut early_envelope = enrollment_request_message();
+        early_envelope.id = proto_id(2);
+        let early_sent = 100_000;
+        early_envelope.sent_ms = mxcat_protocol::TimestampMs::from_millis(early_sent);
+        let received_at = early_sent - MAX_CLOCK_SKEW_MS;
+        let early_payload =
+            encode_enrollment_payload(&early_envelope, &local, received_at).unwrap();
+        let early_event = encrypted_event(
+            EVENT_TYPE_ENROLLMENT,
+            &local,
+            &peer,
+            &key,
+            &user,
+            &early_payload,
+        );
+        service
+            .receive_enrollment(&directory, early_event.clone(), received_at)
+            .unwrap();
+        let receipt_deadline = received_at + MAX_ENROLLMENT_TTL_MS + 2 * MAX_CLOCK_SKEW_MS;
+        assert_eq!(
+            service.receive_enrollment(&directory, early_event.clone(), receipt_deadline),
+            Err(RejectReason::Replay),
+            "message received at sent-skew must be rejected as replay at 140 s"
+        );
+        assert_eq!(
+            service.receive_enrollment(&directory, early_event, receipt_deadline + 1),
+            Err(RejectReason::ExpiredEvent),
+            "message must be expired after the inclusive 140 s receipt boundary"
+        );
     }
 
     #[test]
@@ -2041,11 +2078,20 @@ mod tests {
         );
         assert_eq!(cache.len(), 2);
         assert_eq!(
-            cache.check_and_insert(key1, 100_001),
+            cache.check_and_insert(key1.clone(), 100_001),
             Err(RejectReason::Replay)
         );
-        // After the oldest entry expires, capacity frees and insertion succeeds.
-        cache.check_and_insert(key3, 140_000).unwrap();
+        // The oldest entry stays live at its inclusive 140 s boundary.
+        assert_eq!(
+            cache.check_and_insert(key1, 140_000),
+            Err(RejectReason::Replay)
+        );
+        assert_eq!(
+            cache.check_and_insert(key3.clone(), 140_000),
+            Err(RejectReason::ReplayCacheFull)
+        );
+        // One millisecond later it expires and capacity frees.
+        cache.check_and_insert(key3, 140_001).unwrap();
         assert_eq!(cache.len(), 2);
         // Expiry after at least two minutes.
         let id4 = random_id(&mut rng);
