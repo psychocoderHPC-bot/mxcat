@@ -484,7 +484,7 @@ grep -q 'connect' "$work/mxcat.1" || die "generated man page does not mention co
 grep -q 'completions' "$work/mxcat.1" || die "generated man page does not mention completions"
 
 log "reading locked release dependency metadata and license files with features: $feature_label"
-(cd "$repo_root" && cargo metadata --locked --format-version 1 "${feature_args[@]}" > "$work/metadata.json")
+(cd "$repo_root" && cargo metadata --locked --format-version 1 --manifest-path "$repo_root/crates/mxcat-cli/Cargo.toml" "${feature_args[@]}" > "$work/metadata.json")
 (cd "$repo_root" && cargo tree -p mxcat-cli --locked --target "$target" -e normal,build "${feature_args[@]}" --prefix none --format '{p}' > "$work/tree.txt")
 
 python3 - "$repo_root" "$commit" "$version" "$target" "$source_archive" "$binary_archive" "$licenses_archive" \

@@ -1043,6 +1043,10 @@ struct CredentialState {
     generation: u64,
     loaded: bool,
     revoked: bool,
+    /// Rotated credentials retained in memory whose backing-store write did
+    /// not complete. A later refresh retries persistence before rotating
+    /// again so a consumed refresh token is never reused.
+    persist_pending: bool,
 }
 
 /// Atomic credential persistence and single-owner refresh coordinator.
@@ -1096,6 +1100,7 @@ impl<S: SecureStore> CredentialManager<S> {
                 generation: 0,
                 loaded: false,
                 revoked: false,
+                persist_pending: false,
             }),
             refresh_lock: Mutex::new(()),
         }
@@ -1113,6 +1118,7 @@ impl<S: SecureStore> CredentialManager<S> {
             state.credentials = None;
             state.loaded = true;
             state.revoked = true;
+            state.persist_pending = false;
             state.generation = state.generation.wrapping_add(1);
             return Ok(());
         }
@@ -1127,7 +1133,31 @@ impl<S: SecureStore> CredentialManager<S> {
         };
         state.credentials = credentials;
         state.loaded = true;
+        state.persist_pending = false;
         Ok(())
+    }
+
+    fn persist_pending_locked(&self, state: &mut CredentialState) -> Result<(), CredentialError> {
+        if !state.persist_pending {
+            return Ok(());
+        }
+        let bytes = match state.credentials.as_ref() {
+            Some(credentials) => serde_json::to_vec(credentials)
+                .map_err(|_| CredentialError::MalformedCredentials)?,
+            None => {
+                state.persist_pending = false;
+                return Ok(());
+            }
+        };
+        self.store.save(CREDENTIALS_KEY, &bytes)?;
+        state.persist_pending = false;
+        Ok(())
+    }
+
+    fn retry_pending_best_effort_locked(&self, state: &mut CredentialState) {
+        if state.persist_pending && !state.revoked {
+            let _ = self.persist_pending_locked(state);
+        }
     }
 
     /// Loads stored credentials. Corrupt entries fail closed.
@@ -1173,6 +1203,7 @@ impl<S: SecureStore> CredentialManager<S> {
         state.generation = state.generation.wrapping_add(1);
         state.loaded = true;
         state.revoked = false;
+        state.persist_pending = false;
         Ok(())
     }
 
@@ -1192,6 +1223,7 @@ impl<S: SecureStore> CredentialManager<S> {
         state.credentials = None;
         state.loaded = true;
         state.revoked = true;
+        state.persist_pending = false;
         state.generation = state.generation.wrapping_add(1);
         match (save_result, delete_result) {
             (Ok(()), Ok(())) => Ok(()),
@@ -1243,8 +1275,37 @@ impl<S: SecureStore> CredentialManager<S> {
         }
         if held.1 != expected_generation {
             // Another owner already refreshed the same identity; do not call
-            // the refresher again.
+            // the refresher again. Best-effort persist any rotated credentials
+            // whose earlier store write failed.
+            let mut state = self.state.lock().expect("credential state lock");
+            self.ensure_loaded_locked(&mut state)?;
+            self.retry_pending_best_effort_locked(&mut state);
             return Ok(held.0);
+        }
+        // If the previous owner rotated credentials but could not persist them,
+        // retry persistence before consuming the new refresh token again.
+        let retry_pending = {
+            let state = self.state.lock().expect("credential state lock");
+            state.persist_pending
+                && !state.revoked
+                && state.generation == held.1
+                && state
+                    .credentials
+                    .as_ref()
+                    .is_some_and(|current| credentials_same_identity(current, &held.0))
+        };
+        if retry_pending {
+            let mut state = self.state.lock().expect("credential state lock");
+            if state.persist_pending
+                && !state.revoked
+                && state.generation == held.1
+                && state
+                    .credentials
+                    .as_ref()
+                    .is_some_and(|current| credentials_same_identity(current, &held.0))
+            {
+                self.persist_pending_locked(&mut state)?;
+            }
         }
         match refresher(&held.0) {
             Ok(new_credentials) => {
@@ -1261,6 +1322,7 @@ impl<S: SecureStore> CredentialManager<S> {
                     if !credentials_same_identity(&current, &held.0) {
                         return Err(IdentityError::AccountMismatch.into());
                     }
+                    self.retry_pending_best_effort_locked(&mut state);
                     return Ok(current);
                 }
                 let matches = credentials_same_identity(&new_credentials, &held.0)
@@ -1271,12 +1333,23 @@ impl<S: SecureStore> CredentialManager<S> {
                 }
                 let bytes = serde_json::to_vec(&new_credentials)
                     .map_err(|_| CredentialError::MalformedCredentials)?;
-                self.store.save(CREDENTIALS_KEY, &bytes)?;
+                // Retain the rotated credentials and advance the generation
+                // before attempting persistence. If the write fails (including
+                // CommittedAfterSyncFailure, where the entry may be on disk),
+                // memory keeps the new refresh token and marks it for retry
+                // instead of falling back to the consumed old token.
                 state.credentials = Some(new_credentials.clone());
                 state.generation = state.generation.wrapping_add(1);
                 state.loaded = true;
                 state.revoked = false;
-                Ok(new_credentials)
+                state.persist_pending = true;
+                match self.store.save(CREDENTIALS_KEY, &bytes) {
+                    Ok(()) => {
+                        state.persist_pending = false;
+                        Ok(new_credentials)
+                    }
+                    Err(error) => Err(error.into()),
+                }
             }
             Err(RefreshError::Terminal(reason)) => {
                 let mut state = self.state.lock().expect("credential state lock");
@@ -1292,6 +1365,7 @@ impl<S: SecureStore> CredentialManager<S> {
                     if !credentials_same_identity(&current, &held.0) {
                         return Err(IdentityError::AccountMismatch.into());
                     }
+                    self.retry_pending_best_effort_locked(&mut state);
                     return Ok(current);
                 }
                 self.revoke_credentials_locked(&mut state)?;
@@ -2559,6 +2633,181 @@ mod tests {
             device_id: Some(DeviceId::parse("DEVICE1").unwrap()),
             is_guest: false,
         }
+    }
+
+    #[derive(Clone)]
+    struct FailOnceStore {
+        inner: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        fail_next: Arc<Mutex<Option<StoreError>>>,
+    }
+
+    impl FailOnceStore {
+        fn new() -> Self {
+            Self {
+                inner: Arc::new(Mutex::new(BTreeMap::new())),
+                fail_next: Arc::new(Mutex::new(None)),
+            }
+        }
+
+        fn fail_next(&self, error: StoreError) {
+            *self.fail_next.lock().unwrap() = Some(error);
+        }
+
+        fn raw(&self, name: &str) -> Option<Vec<u8>> {
+            self.inner.lock().unwrap().get(name).cloned()
+        }
+    }
+
+    impl SecureStore for FailOnceStore {
+        fn load(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(self.inner.lock().unwrap().get(name).cloned())
+        }
+        fn save(&self, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
+            if let Some(error) = self.fail_next.lock().unwrap().take() {
+                if matches!(&error, StoreError::CommittedAfterSyncFailure(_)) {
+                    self.inner
+                        .lock()
+                        .unwrap()
+                        .insert(name.to_owned(), bytes.to_vec());
+                }
+                return Err(error);
+            }
+            self.inner
+                .lock()
+                .unwrap()
+                .insert(name.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+        fn delete(&self, name: &str) -> Result<(), StoreError> {
+            self.inner.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn refresh_retains_rotated_credentials_when_save_fails_and_repersists() {
+        let store = FailOnceStore::new();
+        let manager = CredentialManager::new(store.clone());
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let device = DeviceId::parse("DEVICE1").unwrap();
+        let mut old = sample_credentials("https://matrix.example.org", "old-access");
+        old.refresh_token = Some("old-refresh".into());
+        manager
+            .confirm_and_persist(&user, &device, &sample_whoami(), old.clone())
+            .unwrap();
+        let (current, generation) = manager.current().unwrap();
+        assert_eq!(current.refresh_token.as_deref(), Some("old-refresh"));
+
+        let mut rotated = sample_credentials("https://matrix.example.org", "new-access");
+        rotated.refresh_token = Some("new-refresh".into());
+        rotated.saved_at_ms = 2;
+        store.fail_next(StoreError::Io("transient write failure".into()));
+        let mut calls = 0;
+        let error = manager
+            .refresh_single_owner(&current, generation, |seen| {
+                calls += 1;
+                assert_eq!(seen.refresh_token.as_deref(), Some("old-refresh"));
+                Ok(rotated.clone())
+            })
+            .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(matches!(error, CredentialError::Store(StoreError::Io(_))));
+
+        // Rotated credentials stay usable in memory with an advanced generation.
+        let (retained, retained_generation) = manager.current().unwrap();
+        assert_eq!(retained.access_token, "new-access");
+        assert_eq!(retained.refresh_token.as_deref(), Some("new-refresh"));
+        assert_eq!(retained_generation, generation.wrapping_add(1));
+        assert_eq!(manager.load().unwrap().unwrap().access_token, "new-access");
+        let stored: Credentials =
+            serde_json::from_slice(&store.raw("credentials").unwrap()).unwrap();
+        assert_eq!(stored.access_token, "old-access");
+
+        // A stale-generation retry does not call the refresher with the old
+        // token and re-persists the retained rotated credentials.
+        let mut stale_called = false;
+        let stale = manager
+            .refresh_single_owner(&current, generation, |_| {
+                stale_called = true;
+                Err(RefreshError::Transient("must not run".into()))
+            })
+            .unwrap();
+        assert!(!stale_called);
+        assert_eq!(stale.access_token, "new-access");
+        let stored: Credentials =
+            serde_json::from_slice(&store.raw("credentials").unwrap()).unwrap();
+        assert_eq!(stored.access_token, "new-access");
+        assert_eq!(stored.refresh_token.as_deref(), Some("new-refresh"));
+
+        // A subsequent refresh uses the new refresh token, not the old one.
+        let mut third = sample_credentials("https://matrix.example.org", "third-access");
+        third.refresh_token = Some("third-refresh".into());
+        third.saved_at_ms = 3;
+        let refreshed = manager
+            .refresh_single_owner(&retained, retained_generation, |seen| {
+                assert_eq!(seen.refresh_token.as_deref(), Some("new-refresh"));
+                Ok(third.clone())
+            })
+            .unwrap();
+        assert_eq!(refreshed.access_token, "third-access");
+        let stored: Credentials =
+            serde_json::from_slice(&store.raw("credentials").unwrap()).unwrap();
+        assert_eq!(stored.refresh_token.as_deref(), Some("third-refresh"));
+    }
+
+    #[test]
+    fn refresh_retains_rotated_credentials_after_committed_sync_failure() {
+        let store = FailOnceStore::new();
+        let manager = CredentialManager::new(store.clone());
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let device = DeviceId::parse("DEVICE1").unwrap();
+        let mut old = sample_credentials("https://matrix.example.org", "old-access");
+        old.refresh_token = Some("old-refresh".into());
+        manager
+            .confirm_and_persist(&user, &device, &sample_whoami(), old)
+            .unwrap();
+        let (current, generation) = manager.current().unwrap();
+
+        let mut rotated = sample_credentials("https://matrix.example.org", "new-access");
+        rotated.refresh_token = Some("new-refresh".into());
+        rotated.saved_at_ms = 2;
+        store.fail_next(StoreError::CommittedAfterSyncFailure(
+            "injected sync failure".into(),
+        ));
+        let error = manager
+            .refresh_single_owner(&current, generation, |seen| {
+                assert_eq!(seen.refresh_token.as_deref(), Some("old-refresh"));
+                Ok(rotated.clone())
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CredentialError::Store(StoreError::CommittedAfterSyncFailure(_))
+        ));
+
+        // The store may already have committed the new entry; memory must keep
+        // the same rotated credentials instead of the consumed old token.
+        let (retained, retained_generation) = manager.current().unwrap();
+        assert_eq!(retained.access_token, "new-access");
+        assert_eq!(retained.refresh_token.as_deref(), Some("new-refresh"));
+        assert_eq!(retained_generation, generation.wrapping_add(1));
+        let reopened = CredentialManager::new(store.clone());
+        let stored = reopened.load().unwrap().expect("committed entry visible");
+        assert_eq!(stored.access_token, "new-access");
+        assert_eq!(stored.refresh_token.as_deref(), Some("new-refresh"));
+
+        let mut stale_called = false;
+        let stale = manager
+            .refresh_single_owner(&current, generation, |_| {
+                stale_called = true;
+                Err(RefreshError::Transient("must not run".into()))
+            })
+            .unwrap();
+        assert!(!stale_called);
+        assert_eq!(stale.access_token, "new-access");
+        let stored: Credentials =
+            serde_json::from_slice(&store.raw("credentials").unwrap()).unwrap();
+        assert_eq!(stored.refresh_token.as_deref(), Some("new-refresh"));
     }
 
     #[test]

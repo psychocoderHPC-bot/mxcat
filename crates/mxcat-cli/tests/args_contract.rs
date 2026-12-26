@@ -753,6 +753,46 @@ fn malformed_uris_and_identifiers_are_rejected() {
 }
 
 #[test]
+fn validation_errors_redact_embedded_credentials() {
+    for args in [
+        vec![
+            "login",
+            "-u",
+            "@you:example.org",
+            "--homeserver",
+            "https://user:SYNTHETIC_SECRET@example.org",
+        ],
+        vec![
+            "listen",
+            "foo",
+            "-p",
+            "4096",
+            "--stun",
+            "stun:user:SYNTHETIC_SECRET@stun.example.org:3478",
+        ],
+        vec![
+            "connect",
+            "foo",
+            "-p",
+            "8080",
+            "--stun",
+            "stuns:user:SYNTHETIC_SECRET@stun.example.org:5349",
+        ],
+    ] {
+        let error = parse_err(&args);
+        let text = error.to_string();
+        assert!(
+            !text.contains("SYNTHETIC_SECRET"),
+            "validation error leaked secret for {args:?}: {text}"
+        );
+        assert!(
+            !text.contains("user:SYNTHETIC_SECRET@"),
+            "validation error leaked userinfo for {args:?}: {text}"
+        );
+    }
+}
+
+#[test]
 fn validation_messages_do_not_embed_error_codes() {
     for args in [
         vec![
