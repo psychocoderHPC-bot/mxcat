@@ -1157,6 +1157,27 @@ mod backend {
         release: tokio::sync::Notify,
     }
 
+    #[cfg(test)]
+    struct TestGate {
+        reached: tokio::sync::Barrier,
+        release: tokio::sync::Barrier,
+    }
+
+    #[cfg(test)]
+    impl TestGate {
+        fn new() -> Self {
+            Self {
+                reached: tokio::sync::Barrier::new(2),
+                release: tokio::sync::Barrier::new(2),
+            }
+        }
+
+        async fn pass(&self) {
+            self.reached.wait().await;
+            self.release.wait().await;
+        }
+    }
+
     struct GatheringTracker {
         relay_candidates: usize,
         allowed_candidates: usize,
@@ -1191,6 +1212,12 @@ mod backend {
         fingerprint_verify_timeout: Duration,
         cancel: CancellationToken,
         closed: AtomicBool,
+        shutdown_started: AtomicBool,
+        shutdown_done: watch::Sender<bool>,
+        #[cfg(test)]
+        shutdown_test_gate: Mutex<Option<Arc<TestGate>>>,
+        #[cfg(test)]
+        candidate_pre_lock_gate: Mutex<Option<Arc<TestGate>>>,
         pc: Mutex<Option<Arc<dyn PeerConnection>>>,
         state_guard: Mutex<()>,
         state_tx: watch::Sender<RtcConnectionState>,
@@ -1534,17 +1561,14 @@ mod backend {
             });
         }
 
-        async fn shutdown_with_state(
-            self: &Arc<Self>,
-            state: RtcConnectionState,
-        ) -> Result<(), RtcError> {
-            self.closed.store(true, Ordering::Release);
-            #[cfg(test)]
-            self.pause_shutdown_if_requested().await;
+        fn take_shutdown_resources(
+            &self,
+        ) -> (
+            Option<Channel>,
+            Vec<crate::channels::ChannelWeak>,
+            Option<Arc<dyn PeerConnection>>,
+        ) {
             let control = self.control.lock().expect("control mutex poisoned").take();
-            if let Some(channel) = control {
-                let _ = channel.close().await;
-            }
             let channels = {
                 let mut streams = self
                     .streams
@@ -1552,14 +1576,38 @@ mod backend {
                     .expect("stream bookkeeping mutex poisoned");
                 std::mem::take(&mut streams.channels)
             };
-            for channel in channels {
-                channel.close_if_present().await;
-            }
             let pc = self
                 .pc
                 .lock()
                 .expect("peer connection mutex poisoned")
                 .take();
+            (control, channels, pc)
+        }
+
+        async fn finish_shutdown(self: &Arc<Self>, state: RtcConnectionState) {
+            // The single shutdown owner claims every resource before any await
+            // and runs in its own task, so cancelling a shutdown caller cannot
+            // orphan taken channels or the peer connection.
+            let (control, channels, pc) = self.take_shutdown_resources();
+            #[cfg(test)]
+            self.pause_shutdown_if_requested().await;
+            #[cfg(test)]
+            {
+                let gate = self
+                    .shutdown_test_gate
+                    .lock()
+                    .expect("shutdown test gate mutex poisoned")
+                    .clone();
+                if let Some(gate) = gate {
+                    gate.pass().await;
+                }
+            }
+            if let Some(channel) = control {
+                let _ = channel.close().await;
+            }
+            for channel in channels {
+                channel.close_if_present().await;
+            }
             if let Some(pc) = pc {
                 let _ = pc.close().await;
             }
@@ -1584,6 +1632,26 @@ mod backend {
                 }
             }
             self.cancel.cancel();
+        }
+
+        async fn shutdown_with_state(
+            self: &Arc<Self>,
+            state: RtcConnectionState,
+        ) -> Result<(), RtcError> {
+            self.closed.store(true, Ordering::Release);
+            let mut done = self.shutdown_done.subscribe();
+            if self
+                .shutdown_started
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let inner = Arc::clone(self);
+                tokio::spawn(async move {
+                    inner.finish_shutdown(state).await;
+                    inner.shutdown_done.send_replace(true);
+                });
+            }
+            let _ = done.wait_for(|done| *done).await;
             Ok(())
         }
 
@@ -2504,6 +2572,7 @@ mod backend {
                 mpsc::channel(config.limits.incoming_channel_queue_capacity);
             let (state_tx, _state_rx) = watch::channel(RtcConnectionState::New);
             let (fingerprint_tx, _fp_rx) = watch::channel(FingerprintState::Pending);
+            let (shutdown_done, _shutdown_rx) = watch::channel(false);
 
             let inner = Arc::new(RtcSessionInner {
                 role,
@@ -2514,6 +2583,12 @@ mod backend {
                 fingerprint_verify_timeout: config.fingerprint_verify_timeout,
                 cancel: CancellationToken::new(),
                 closed: AtomicBool::new(false),
+                shutdown_started: AtomicBool::new(false),
+                shutdown_done,
+                #[cfg(test)]
+                shutdown_test_gate: Mutex::new(None),
+                #[cfg(test)]
+                candidate_pre_lock_gate: Mutex::new(None),
                 pc: Mutex::new(None),
                 state_guard: Mutex::new(()),
                 state_tx,
@@ -2967,12 +3042,31 @@ mod backend {
                 );
                 return Ok(CandidateOutcome::DroppedPolicy);
             }
+            #[cfg(test)]
+            {
+                let gate = self
+                    .inner
+                    .candidate_pre_lock_gate
+                    .lock()
+                    .expect("candidate test gate mutex poisoned")
+                    .clone();
+                if let Some(gate) = gate {
+                    gate.pass().await;
+                }
+            }
             {
                 let mut remote_state = self
                     .inner
                     .remote
                     .lock()
                     .expect("remote description mutex poisoned");
+                // Shutdown sets `closed` before clearing queued early
+                // candidates. Recheck under the remote mutex so a candidate
+                // that passed the early closed check cannot be queued after
+                // shutdown already cleared the buffer.
+                if self.inner.closed.load(Ordering::Acquire) {
+                    return Err(RtcError::Closed);
+                }
                 if !remote_state.installed {
                     let limit = self.inner.limits.max_early_candidates;
                     if remote_state.early_candidates.len() >= limit {
@@ -5365,6 +5459,208 @@ mod backend {
                 "committed offer must move past the offer_created check: {retry:?}"
             );
             let _ = session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn concurrent_close_and_peer_lost_wait_for_full_shutdown() {
+            let session = host_only_session(760, SessionRole::Connector).await;
+            fake_verified_admission(&session);
+            let stream1 = session.create_stream_channel(1).await.expect("stream 1");
+            let stream2 = session.create_stream_channel(2).await.expect("stream 2");
+            assert_eq!(session.active_stream_count(), 2);
+            assert!(session.reserved_stream_bytes() > 0);
+
+            let gate = Arc::new(TestGate::new());
+            *session
+                .inner
+                .shutdown_test_gate
+                .lock()
+                .expect("shutdown test gate mutex poisoned") = Some(Arc::clone(&gate));
+
+            let closer = {
+                let session = session.clone();
+                tokio::spawn(async move { session.close().await })
+            };
+            // The shutdown owner has claimed the resources and is paused before
+            // closing them; both callers must wait for the full cleanup.
+            gate.reached.wait().await;
+            let peer_lost = {
+                let session = session.clone();
+                tokio::spawn(async move { session.mark_peer_lost().await })
+            };
+            tokio::task::yield_now().await;
+            assert!(
+                !closer.is_finished(),
+                "close returned before cleanup finished"
+            );
+            assert!(
+                !peer_lost.is_finished(),
+                "mark_peer_lost returned before cleanup finished"
+            );
+            assert!(!stream1.is_closed());
+            assert!(!stream2.is_closed());
+            assert_eq!(session.active_stream_count(), 2);
+
+            gate.release.wait().await;
+            closer.await.unwrap().expect("close");
+            peer_lost.await.unwrap().expect("peer lost");
+            assert!(stream1.is_closed());
+            assert!(stream2.is_closed());
+            assert_eq!(session.active_stream_count(), 0);
+            assert_eq!(session.reserved_stream_bytes(), 0);
+            assert!(
+                session
+                    .inner
+                    .streams
+                    .lock()
+                    .expect("stream bookkeeping mutex poisoned")
+                    .channels
+                    .is_empty()
+            );
+            assert!(
+                session
+                    .inner
+                    .pc
+                    .lock()
+                    .expect("peer connection mutex poisoned")
+                    .is_none()
+            );
+            assert!(matches!(
+                session.connection_state(),
+                RtcConnectionState::Failed | RtcConnectionState::Closed
+            ));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn cancelled_shutdown_caller_does_not_orphan_channels() {
+            let session = host_only_session(770, SessionRole::Connector).await;
+            fake_verified_admission(&session);
+            let stream = session.create_stream_channel(3).await.expect("stream");
+            assert_eq!(session.active_stream_count(), 1);
+            assert!(session.reserved_stream_bytes() > 0);
+
+            let gate = Arc::new(TestGate::new());
+            *session
+                .inner
+                .shutdown_test_gate
+                .lock()
+                .expect("shutdown test gate mutex poisoned") = Some(Arc::clone(&gate));
+
+            let first = {
+                let session = session.clone();
+                tokio::spawn(async move { session.close().await })
+            };
+            gate.reached.wait().await;
+            first.abort();
+            let join = first.await;
+            assert!(join.is_err(), "first caller should be cancelled");
+            assert!(
+                !stream.is_closed(),
+                "cleanup should still be paused before closing resources"
+            );
+
+            let second = {
+                let session = session.clone();
+                tokio::spawn(async move { session.close().await })
+            };
+            tokio::task::yield_now().await;
+            assert!(
+                !second.is_finished(),
+                "later close returned before the in-flight cleanup completed"
+            );
+            gate.release.wait().await;
+            second.await.unwrap().expect("close");
+            assert!(stream.is_closed());
+            assert_eq!(session.active_stream_count(), 0);
+            assert_eq!(session.reserved_stream_bytes(), 0);
+            assert!(
+                session
+                    .inner
+                    .streams
+                    .lock()
+                    .expect("stream bookkeeping mutex poisoned")
+                    .channels
+                    .is_empty()
+            );
+            assert!(
+                session
+                    .inner
+                    .pc
+                    .lock()
+                    .expect("peer connection mutex poisoned")
+                    .is_none()
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn add_remote_candidate_rechecks_closed_under_remote_mutex() {
+            let session = host_only_session(780, SessionRole::Listener).await;
+            let queued = CandidateInit {
+                candidate: "candidate:1 1 udp 2122260223 127.0.0.1 5000 typ host".to_owned(),
+                ..Default::default()
+            };
+            assert_eq!(
+                session
+                    .add_remote_candidate(&RemoteCandidate {
+                        version: SIGNAL_VERSION,
+                        generation: session.generation(),
+                        candidate: queued,
+                    })
+                    .await
+                    .expect("early candidate"),
+                CandidateOutcome::Queued
+            );
+
+            let gate = Arc::new(TestGate::new());
+            *session
+                .inner
+                .candidate_pre_lock_gate
+                .lock()
+                .expect("candidate test gate mutex poisoned") = Some(Arc::clone(&gate));
+
+            let racing_candidate = {
+                let session = session.clone();
+                tokio::spawn(async move {
+                    session
+                        .add_remote_candidate(&RemoteCandidate {
+                            version: SIGNAL_VERSION,
+                            generation: session.generation(),
+                            candidate: CandidateInit {
+                                candidate: "candidate:2 1 udp 2122260223 127.0.0.1 5001 typ host"
+                                    .to_owned(),
+                                ..Default::default()
+                            },
+                        })
+                        .await
+                })
+            };
+            // The candidate has passed the early closed check and is paused
+            // before acquiring the remote mutex.
+            gate.reached.wait().await;
+            session.close().await.expect("close");
+            assert!(session.inner.closed.load(Ordering::Acquire));
+            assert!(
+                session
+                    .inner
+                    .remote
+                    .lock()
+                    .expect("remote description mutex poisoned")
+                    .early_candidates
+                    .is_empty()
+            );
+
+            gate.release.wait().await;
+            let result = racing_candidate.await.unwrap();
+            assert!(matches!(result, Err(RtcError::Closed)), "{result:?}");
+            assert!(
+                session
+                    .inner
+                    .remote
+                    .lock()
+                    .expect("remote description mutex poisoned")
+                    .early_candidates
+                    .is_empty()
+            );
         }
     }
 }

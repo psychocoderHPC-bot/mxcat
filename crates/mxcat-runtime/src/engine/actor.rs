@@ -6505,7 +6505,6 @@ impl Actor {
             self.retry_enrollment_decision_fetch(inbound, attempts, "device refresh failed");
             return;
         };
-        let now = proto::now_ms();
         let message = inbound.message.clone();
         if message.single_use != Some(true) {
             return;
@@ -6532,6 +6531,9 @@ impl Actor {
             self.stop_admissions_for_approval_failure(&error);
             return;
         }
+        // Expiry is evaluated inside the approval-gate critical section so a
+        // decision queued behind the gate cannot act on a pre-wait timestamp.
+        let now = proto::now_ms();
         let (credentials_ok, stale_snapshot) = {
             let auth = self.auth.lock().expect("auth mutex poisoned");
             (auth.credentials().is_ok(), auth.trust_epoch != trust_epoch)
@@ -10543,6 +10545,104 @@ mod tests {
             device: device.to_owned(),
             status: VerificationStatus::Requested,
         }
+    }
+
+    #[tokio::test]
+    async fn enrollment_decision_expires_after_approval_gate_delay() {
+        use crate::store::{CREDENTIALS_SCHEMA_VERSION, MemoryStateStore, StoredCredentials};
+
+        let request_id = "0123456789abcdef0123456789abcdef";
+        let challenge = "fedcba9876543210fedcba9876543210";
+        let requester_key = mxcat_matrix::identity::DeviceKey::parse("curve-key-NEW").unwrap();
+        let approver_key = mxcat_matrix::identity::DeviceKey::parse("curve-key-ADMIN").unwrap();
+        let approver_fp = approver_key.full_fingerprint();
+        let start = proto::now_ms();
+        let expires_at_ms = start.saturating_add(100);
+        let auth = Arc::new(Mutex::new(AuthState::new()));
+        let trust_epoch = {
+            let mut state = auth.lock().unwrap();
+            state.own_identity = Some(crate::OwnIdentity {
+                user_id: "@alice:example.org".to_owned(),
+                device_id: "WORK".to_owned(),
+                device_key: Some("curve-key-WORK".to_owned()),
+            });
+            state.boot_generation = 7;
+            state.credentials = Some(StoredCredentials {
+                schema_version: CREDENTIALS_SCHEMA_VERSION,
+                user_id: "@alice:example.org".to_owned(),
+                device_id: "WORK".to_owned(),
+                homeserver: "https://matrix.example.org".to_owned(),
+                access_token: SecretText::new("ACCESS-TOKEN"),
+                refresh_token: None,
+                oauth_session_json: None,
+                access_token_expires_at_ms: None,
+                saved_at_ms: 1,
+            });
+            state.pending_requests.insert(
+                request_id.to_owned(),
+                PendingApproval {
+                    request_id: request_id.to_owned(),
+                    requester_device: "NEW".to_owned(),
+                    requester_key: requester_key.as_str().to_owned(),
+                    requester_key_fingerprint: requester_key.full_fingerprint(),
+                    approver_device: "ADMIN".to_owned(),
+                    approver_key_fingerprint: approver_fp.clone(),
+                    listener_device: "WORK".to_owned(),
+                    challenge: challenge.to_owned(),
+                    confirmation_phrase: "ABCD-EF01-2345-6789".to_owned(),
+                    boot_generation: 7,
+                    created_at_ms: start,
+                    expires_at_ms,
+                },
+            );
+            state.trust_epoch
+        };
+        let message = proto::enrollment_decision(
+            EnrollmentKind::EnrollmentApproval,
+            "WORK",
+            request_id,
+            7,
+            challenge,
+            "NEW",
+            requester_key.as_str(),
+            "ADMIN",
+            start,
+        )
+        .expect("enrollment decision");
+        let inbound = InboundEnrollment {
+            sender_device: "ADMIN".to_owned(),
+            sender_key: approver_key.as_str().to_owned(),
+            sender_key_fingerprint: approver_fp,
+            verified: true,
+            message,
+        };
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let (tx, _rx) = mpsc::channel(8);
+        let mut actor = verification_test_actor(auth.clone(), tx);
+        *actor.store.lock().unwrap() = Some(store.clone());
+        let gate = actor.approval_gate.clone();
+        let mut guard = Some(gate.lock_raw().await);
+        let decision =
+            actor.handle_inbound_enrollment_decision(inbound, Ok(Vec::new()), trust_epoch, 0);
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(guard.take());
+        };
+        tokio::join!(release, decision);
+        let audit = store.load_audit_log().expect("persisted audit");
+        let expired = audit
+            .records
+            .iter()
+            .find(|record| {
+                record.request_id.as_deref() == Some(request_id)
+                    && record.decision == AuditDecision::Expired
+            })
+            .expect("expired audit record");
+        assert!(expired.timestamp_ms >= expires_at_ms);
+        let state = auth.lock().unwrap();
+        assert!(!state.pending_requests.contains_key(request_id));
+        assert_eq!(state.closed_state(request_id), Some("expired"));
+        assert!(state.approvals.approved_devices.is_empty());
     }
 
     #[tokio::test]

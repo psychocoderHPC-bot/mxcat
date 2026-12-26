@@ -133,6 +133,7 @@ pub struct ControlledStore {
     policy_save_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
     delete_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
     is_locked_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
+    is_locked_after_read_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
     store_lock_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
     load_credentials_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
     save_credentials_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
@@ -164,6 +165,10 @@ impl ControlledStore {
             )),
             delete_block: Arc::new((Mutex::new(ControlledStoreBlock::default()), Condvar::new())),
             is_locked_block: Arc::new((
+                Mutex::new(ControlledStoreBlock::default()),
+                Condvar::new(),
+            )),
+            is_locked_after_read_block: Arc::new((
                 Mutex::new(ControlledStoreBlock::default()),
                 Condvar::new(),
             )),
@@ -479,6 +484,58 @@ impl ControlledStore {
         }
     }
 
+    pub fn arm_block_next_is_locked_after_read(&self) {
+        let mut state = self.is_locked_after_read_block.0.lock().unwrap();
+        state.armed = true;
+        state.skip_calls = 0;
+        state.entered = false;
+        state.released = false;
+    }
+
+    pub fn wait_for_blocked_is_locked_after_read(&self, timeout: Duration) -> bool {
+        let (lock, condvar) = &*self.is_locked_after_read_block;
+        let mut state = lock.lock().unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if state.entered {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = condvar.wait_timeout(state, remaining).unwrap();
+            state = next;
+            if result.timed_out() && !state.entered {
+                return false;
+            }
+        }
+    }
+
+    pub fn release_blocked_is_locked_after_read(&self) {
+        let mut state = self.is_locked_after_read_block.0.lock().unwrap();
+        state.released = true;
+        self.is_locked_after_read_block.1.notify_all();
+    }
+
+    fn block_is_locked_after_read_if_armed(&self) {
+        let (lock, condvar) = &*self.is_locked_after_read_block;
+        let mut state = lock.lock().unwrap();
+        if !state.armed {
+            return;
+        }
+        if state.skip_calls > 0 {
+            state.skip_calls -= 1;
+            return;
+        }
+        state.armed = false;
+        state.entered = true;
+        condvar.notify_all();
+        while !state.released {
+            state = condvar.wait(state).unwrap();
+        }
+    }
+
     pub fn arm_block_next_store_lock(&self) {
         let mut state = self.store_lock_block.0.lock().unwrap();
         state.armed = true;
@@ -747,6 +804,10 @@ impl StateStore for ControlledStore {
         self.inner.unlock(passphrase)
     }
 
+    fn unlock_for_new_login(&self, passphrase: &str) -> Result<(), StoreError> {
+        self.inner.unlock_for_new_login(passphrase)
+    }
+
     fn lock(&self) {
         self.block_store_lock_if_armed();
         self.inner.lock();
@@ -754,7 +815,9 @@ impl StateStore for ControlledStore {
 
     fn is_locked(&self) -> bool {
         self.block_is_locked_if_armed();
-        self.inner.is_locked()
+        let locked = self.inner.is_locked();
+        self.block_is_locked_after_read_if_armed();
+        locked
     }
 
     fn key_material_unlocked(&self) -> bool {

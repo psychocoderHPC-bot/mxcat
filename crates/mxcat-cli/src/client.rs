@@ -393,12 +393,14 @@ struct TtyTermiosGuard {
 
 impl TtyTermiosGuard {
     fn new<F: AsFd>(fd: F) -> io::Result<Self> {
-        use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+        use nix::sys::termios::{InputFlags, LocalFlags, SetArg, tcgetattr, tcsetattr};
 
         let original = tcgetattr(fd.as_fd())?;
         let restore_fd = fd.as_fd().try_clone_to_owned()?;
         let mut quiet = original.clone();
         quiet.local_flags.remove(LocalFlags::ECHO);
+        quiet.input_flags.insert(InputFlags::ICRNL);
+        quiet.input_flags.remove(InputFlags::IGNCR);
         let guard = Self {
             fd: restore_fd,
             original,
@@ -517,10 +519,10 @@ where
             Err(error) => return Err(error),
         };
         for byte in &buffer[..read] {
-            if *byte == b'\n' {
+            if *byte == b'\n' || *byte == b'\r' {
                 return Ok(Some(ConfirmationLine { bytes, invalid }));
             }
-            if *byte == b'\r' || invalid {
+            if invalid {
                 continue;
             }
             if bytes.len() >= 64 {
@@ -699,7 +701,7 @@ pub fn prompt_passphrase_blocking(
     cancel: &CancellationToken,
 ) -> io::Result<Option<SecretText>> {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+    use nix::sys::termios::{InputFlags, LocalFlags, SetArg, tcgetattr, tcsetattr};
 
     if cancel.is_cancelled() {
         return Err(io::Error::new(
@@ -738,6 +740,8 @@ pub fn prompt_passphrase_blocking(
     };
     let mut quiet = original;
     quiet.local_flags.remove(LocalFlags::ECHO);
+    quiet.input_flags.insert(InputFlags::ICRNL);
+    quiet.input_flags.remove(InputFlags::IGNCR);
     tcsetattr(tty.as_fd(), SetArg::TCSANOW, &quiet)?;
     tty.write_all(prompt.as_bytes())?;
     tty.flush()?;
@@ -777,14 +781,14 @@ pub fn prompt_passphrase_blocking(
             }
             Ok(_) => {
                 let byte = buffer[0];
-                if byte == b'\n' {
+                if byte == b'\n' || byte == b'\r' {
                     break if overlong {
                         Err(overlong_error())
                     } else {
                         Ok(())
                     };
                 }
-                if byte == b'\r' || overlong {
+                if overlong {
                     continue;
                 }
                 if bytes.len() >= MAX_PASSPHRASE_BYTES {

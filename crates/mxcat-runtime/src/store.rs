@@ -2017,6 +2017,11 @@ pub trait StateStore: Send + Sync {
             "profile store does not support runtime unlock".into(),
         ))
     }
+    /// Unlock for a fresh login that will replace stale revoked credentials.
+    /// Must validate the passphrase but must not restore revoked credentials.
+    fn unlock_for_new_login(&self, passphrase: &str) -> Result<(), StoreError> {
+        self.unlock(passphrase)
+    }
     /// Lock any runtime-installed key material.
     fn lock(&self) {}
     /// Whether runtime key material is currently unlocked, independent of whether credentials exist.
@@ -2225,6 +2230,24 @@ impl StateStore for ProfileStateStore {
         if let Some(reason) = self.active_credentials_revoked_reason()? {
             return Err(StoreError::CredentialsRevoked(reason));
         }
+        self.key_provider.unlock(passphrase)?;
+        match self.credentials_file_present() {
+            Ok(true) => match self.read_credentials_raw() {
+                Ok(_) => Ok(()),
+                Err(_) => {
+                    self.key_provider.lock();
+                    Err(StoreError::UnlockFailed)
+                }
+            },
+            Ok(false) => Ok(()),
+            Err(_) => {
+                self.key_provider.lock();
+                Err(StoreError::UnlockFailed)
+            }
+        }
+    }
+
+    fn unlock_for_new_login(&self, passphrase: &str) -> Result<(), StoreError> {
         self.key_provider.unlock(passphrase)?;
         match self.credentials_file_present() {
             Ok(true) => match self.read_credentials_raw() {

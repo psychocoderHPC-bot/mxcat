@@ -1029,3 +1029,59 @@ fn verify_cli_pty_after_prompt_signal_while_unlock_held_exits_130() {
     server.abort();
     let _ = std::fs::remove_file(socket);
 }
+
+#[test]
+fn verify_cli_pty_icrnl_cleared_confirmation_accepts_cr_and_restores_termios() {
+    use nix::sys::termios::{InputFlags, LocalFlags};
+
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_verify_server_with_mode(&rt, &env, "default", VerifyMode::InteractivePrompt);
+    let mut session = PtySession::spawn_without_icrnl(
+        &env,
+        &["--json", "verify", "--device", "ELEMENT_DEVICE"],
+        &[],
+    );
+    let initial = session.initial_termios();
+    assert!(!initial.input_flags.contains(InputFlags::ICRNL));
+    assert!(initial.local_flags.contains(LocalFlags::ECHO));
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            session.output_text().contains("Matches the other device?")
+        }),
+        "SAS prompt was not rendered on the controlling terminal: {}",
+        session.output_text()
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let termios = session.termios();
+            !termios.local_flags.contains(LocalFlags::ECHO)
+                && termios.input_flags.contains(InputFlags::ICRNL)
+                && !termios.input_flags.contains(InputFlags::IGNCR)
+        }),
+        "SAS confirmation guard did not disable echo or update input flags: {}",
+        session.output_text()
+    );
+    session.write_input("y\r");
+    let result = session.finish(Duration::from_secs(10));
+    assert_eq!(result.status, Some(0), "output: {}", result.output);
+    assert!(
+        result.echo_enabled_after,
+        "terminal echo was not restored after SAS confirmation: {}",
+        result.output
+    );
+    let restored = result
+        .termios_after
+        .as_ref()
+        .expect("pty slave termios captured after exit");
+    assert_eq!(restored.local_flags, initial.local_flags);
+    assert_eq!(restored.input_flags, initial.input_flags);
+    assert_json_lines_hide_sas_symbols(&result.output);
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.responds, 1);
+    assert_eq!(guard.confirmations, vec![true]);
+    drop(guard);
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}

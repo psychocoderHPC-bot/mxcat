@@ -876,6 +876,7 @@ struct Fixture {
     backend: Arc<MockLoginBackend>,
     engine: Arc<RuntimeEngine>,
     store: Arc<dyn StateStore>,
+    controlled: Arc<ControlledStore>,
     cancel: CancellationToken,
     handle: tokio::task::JoinHandle<
         Result<mxcat_runtime::DaemonExitReport, mxcat_runtime::DaemonError>,
@@ -894,7 +895,7 @@ async fn start_policy_fixture(
 ) -> Fixture {
     let env = EngineEnv::new(label);
     let paths = env.paths("default");
-    let store: Arc<dyn StateStore> = if seed_locked_credentials {
+    let inner_store: Arc<dyn StateStore> = if seed_locked_credentials {
         {
             let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
             let seed = ProfileStateStore::open(&paths, provider).expect("open seed store");
@@ -922,6 +923,8 @@ async fn start_policy_fixture(
         let store_impl = ProfileStateStore::open(&paths, provider).expect("open store");
         Arc::new(store_impl)
     };
+    let controlled = ControlledStore::new(inner_store);
+    let store: Arc<dyn StateStore> = controlled.clone();
     let clock = Arc::new(TestClock::new(1_000_000));
     let backend = Arc::new(MockLoginBackend::new());
     let backend_trait: SharedBackend = backend.clone();
@@ -943,6 +946,7 @@ async fn start_policy_fixture(
         backend,
         engine,
         store,
+        controlled,
         cancel,
         handle,
         client,
@@ -1004,7 +1008,9 @@ fn seed_locked_stale_store(paths: &ProfilePaths) -> Arc<dyn StateStore> {
 async fn start_stale_locked_fixture(label: &str, refresh_outcomes: Vec<RefreshOutcome>) -> Fixture {
     let env = EngineEnv::new(label);
     let paths = env.paths("default");
-    let store = seed_locked_stale_store(&paths);
+    let inner_store = seed_locked_stale_store(&paths);
+    let controlled = ControlledStore::new(inner_store);
+    let store: Arc<dyn StateStore> = controlled.clone();
     let clock = Arc::new(TestClock::new(1_000_000));
     let backend = Arc::new(MockLoginBackend::new());
     for outcome in refresh_outcomes {
@@ -1027,6 +1033,7 @@ async fn start_stale_locked_fixture(label: &str, refresh_outcomes: Vec<RefreshOu
         backend,
         engine,
         store,
+        controlled,
         cancel,
         handle,
         client,
@@ -8102,6 +8109,383 @@ async fn lock_racing_login_start_cancels_pending_flow() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn login_failure_relock_waits_for_restore_and_preserves_accepted_unlock() {
+    let fixture = start_policy_fixture("login-relock", false, true).await;
+    let user = "@alice:example.org";
+    assert!(fixture.store.is_locked());
+    fixture
+        .backend
+        .set_start_unsupported("login start failed for relock test");
+    let start_gate = fixture.backend.block_next_start_login();
+    let restore_gate = fixture.backend.block_next_restore_session();
+    let paths = fixture.paths.clone();
+    let login_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::Login {
+                user: user.to_owned(),
+                homeserver: None,
+                passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+                strict_isolation: false,
+                device_name: None,
+            })
+            .await
+    });
+    assert!(
+        start_gate.wait_entered(Duration::from_secs(3)).await,
+        "login start must pause after unlocking the store"
+    );
+    assert!(!fixture.store.is_locked());
+    let unlock_paths = fixture.paths.clone();
+    let unlock_task = tokio::spawn(async move {
+        let mut client = ready_client(&unlock_paths).await;
+        client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+            })
+            .await
+    });
+    assert!(
+        restore_gate.wait_entered(Duration::from_secs(3)).await,
+        "unlock restore must pause while holding session_restore_lock"
+    );
+    start_gate.release();
+    assert!(
+        fixture
+            .engine
+            .wait_for_session_restore_lock_waiter(Duration::from_secs(3))
+            .await,
+        "failed login relock must queue behind the in-flight restore section"
+    );
+    assert!(
+        !login_task.is_finished(),
+        "failed login relock must wait for the in-flight restore section"
+    );
+    assert!(
+        !fixture.store.is_locked(),
+        "failed login must not lock the store during restore"
+    );
+    restore_gate.release();
+    let login_error = login_task
+        .await
+        .expect("login join")
+        .expect_err("unsupported login must fail");
+    assert_eq!(login_error.code, "LOGIN_UNSUPPORTED");
+    let unlocked = unlock_task
+        .await
+        .expect("unlock join")
+        .expect("concurrent unlock must succeed");
+    assert!(matches!(
+        unlocked,
+        IpcResult::Unlocked { ref user, .. } if user.as_deref() == Some("@alice:example.org")
+    ));
+    assert!(
+        !fixture.store.is_locked(),
+        "accepted concurrent unlock must leave the store unlocked"
+    );
+    let stored = fixture
+        .store
+        .load_credentials()
+        .expect("load credentials")
+        .expect("stored credentials");
+    let live = fixture
+        .backend
+        .live_session()
+        .expect("accepted unlock must leave a live session");
+    assert_eq!(stored.user_id, live.identity.user_id);
+    assert_eq!(stored.device_id, live.identity.device_id);
+    assert_eq!(
+        fixture.backend.own_identity().as_ref(),
+        Some(&live.identity)
+    );
+    stop_fixture(fixture).await;
+}
+
+#[cfg(feature = "totp-v1")]
+fn totp_code_for(seed: [u8; 20], unix_secs: u64) -> String {
+    totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(30)
+        .with_secret(totp_rs::Secret::new_stack(seed))
+        .build()
+        .expect("totp profile")
+        .generate(unix_secs)
+        .to_string()
+}
+
+#[cfg(feature = "totp-v1")]
+fn totp_decode_terminal_qr(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let width = lines[0].chars().count();
+    let mut bitmap = vec![vec![false; width]; lines.len() * 2];
+    for (row, line) in lines.iter().enumerate() {
+        for (col, ch) in line.chars().enumerate() {
+            let (top, bot) = match ch {
+                ' ' => (false, false),
+                '\u{2584}' => (false, true),
+                '\u{2580}' => (true, false),
+                '\u{2588}' => (true, true),
+                other => panic!("unexpected glyph {other:?}"),
+            };
+            bitmap[row * 2][col] = top;
+            bitmap[row * 2 + 1][col] = bot;
+        }
+    }
+    let mut image =
+        rqrr::PreparedImage::prepare_from_bitmap(width, lines.len() * 2, |x, y| bitmap[y][x]);
+    let grids = image.detect_grids();
+    assert_eq!(grids.len(), 1);
+    grids[0].decode().expect("decode qr").1
+}
+
+#[cfg(feature = "totp-v1")]
+fn totp_secret_from_uri(uri: &str) -> [u8; 20] {
+    let secret = uri
+        .split("secret=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .expect("secret");
+    data_encoding::BASE32_NOPAD
+        .decode(secret.as_bytes())
+        .expect("base32")
+        .try_into()
+        .expect("seed")
+}
+
+#[cfg(feature = "totp-v1")]
+async fn init_totp_vault(client: &mut IpcClient, now_ms: u64) {
+    let (enrollment_id, nonce) = match client
+        .call(IpcRequest::TotpInit {
+            name: "test".into(),
+            issuer: None,
+            account: None,
+        })
+        .await
+        .expect("totp init")
+    {
+        IpcResult::TotpEnrollmentStarted {
+            enrollment_id,
+            nonce,
+            ..
+        } => (enrollment_id, nonce),
+        other => panic!("unexpected totp init result: {other:?}"),
+    };
+    let (qr_result, qr_private) = client
+        .call_with_private(IpcRequest::TotpEnrollmentQr {
+            enrollment_id: enrollment_id.clone(),
+            nonce: nonce.clone(),
+        })
+        .await
+        .expect("totp qr");
+    assert!(matches!(qr_result, IpcResult::TotpEnrollmentQr { .. }));
+    let qr_text = qr_private
+        .expect("private QR frame")
+        .payload()
+        .expose()
+        .to_owned();
+    let seed = totp_secret_from_uri(&totp_decode_terminal_qr(&qr_text));
+    client
+        .call(IpcRequest::TotpInitConfirm {
+            enrollment_id,
+            nonce,
+            code: SecretText::new(totp_code_for(seed, now_ms / 1000)),
+        })
+        .await
+        .expect("totp init confirm");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_login_after_unlock_relocks_store_and_totp_without_deadlock() {
+    let mut fixture = start_policy_fixture("login-cancel-relock", false, true).await;
+    let user = "@alice:example.org";
+    #[cfg(feature = "totp-v1")]
+    {
+        let unlocked = fixture
+            .client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+            })
+            .await
+            .expect("pre-unlock TOTP fixture");
+        assert!(matches!(unlocked, IpcResult::Unlocked { .. }));
+        init_totp_vault(
+            &mut fixture.client,
+            fixture
+                .clock
+                .now_ms
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+        .await;
+        match fixture
+            .client
+            .call(IpcRequest::TotpList)
+            .await
+            .expect("totp list before login")
+        {
+            IpcResult::TotpList { vault_state, .. } => assert_eq!(vault_state, "unlocked"),
+            other => panic!("unexpected totp list result: {other:?}"),
+        }
+        // Leave store locked but the TOTP vault unlocked so cancellation must
+        // relock both key stores.
+        fixture.store.lock();
+        match fixture
+            .client
+            .call(IpcRequest::TotpList)
+            .await
+            .expect("totp list after store lock")
+        {
+            IpcResult::TotpList { vault_state, .. } => assert_eq!(vault_state, "unlocked"),
+            other => panic!("unexpected totp list result: {other:?}"),
+        }
+    }
+    assert!(fixture.store.is_locked());
+    let start_gate = fixture.backend.block_next_start_login();
+    let paths = fixture.paths.clone();
+    let login_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::Login {
+                user: user.to_owned(),
+                homeserver: None,
+                passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+                strict_isolation: false,
+                device_name: None,
+            })
+            .await
+    });
+    assert!(
+        start_gate.wait_entered(Duration::from_secs(3)).await,
+        "login must reach pending start_login after unlocking the store"
+    );
+    assert!(
+        !fixture.store.is_locked(),
+        "login must unlock the store before start_login"
+    );
+    // Dropping the client connection aborts its IPC handler future while the
+    // login backend call is still pending.
+    login_task.abort();
+    let _ = login_task.await;
+    wait_for_condition("cancelled login relock", || fixture.store.is_locked()).await;
+    start_gate.release();
+    #[cfg(feature = "totp-v1")]
+    {
+        let list = tokio::time::timeout(
+            Duration::from_secs(3),
+            fixture.client.call(IpcRequest::TotpList),
+        )
+        .await
+        .expect("totp list must not deadlock after cancelled login")
+        .expect("totp list");
+        match list {
+            IpcResult::TotpList { vault_state, .. } => assert_eq!(
+                vault_state, "locked",
+                "cancelled login must relock the TOTP vault"
+            ),
+            other => panic!("unexpected totp list result: {other:?}"),
+        }
+    }
+    let locked = tokio::time::timeout(
+        Duration::from_secs(3),
+        fixture.client.call(IpcRequest::Lock),
+    )
+    .await
+    .expect("lock must not deadlock after cancelled login")
+    .expect("lock succeeds");
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(fixture.store.is_locked());
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn login_failure_relock_preserves_unlock_completed_before_credential_lock() {
+    let fixture = start_policy_fixture("login-relock-unlock-race", false, true).await;
+    let user = "@alice:example.org";
+    assert!(fixture.store.is_locked());
+    fixture
+        .backend
+        .set_start_unsupported("login start failed after concurrent unlock");
+    let start_gate = fixture.backend.block_next_start_login();
+    fixture.controlled.arm_block_next_is_locked_after_read();
+    let login_paths = fixture.paths.clone();
+    let login_task = tokio::spawn(async move {
+        let mut client = ready_client(&login_paths).await;
+        client
+            .call(IpcRequest::Login {
+                user: user.to_owned(),
+                homeserver: None,
+                passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+                strict_isolation: false,
+                device_name: None,
+            })
+            .await
+    });
+    assert!(
+        fixture
+            .controlled
+            .wait_for_blocked_is_locked_after_read(Duration::from_secs(3)),
+        "login must inspect stored lock state before unlock"
+    );
+    let unlock_paths = fixture.paths.clone();
+    let unlock_task = tokio::spawn(async move {
+        let mut client = ready_client(&unlock_paths).await;
+        client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+            })
+            .await
+    });
+    assert!(
+        fixture
+            .engine
+            .wait_for_credential_lock_waiter(Duration::from_secs(3))
+            .await,
+        "unlock must queue behind login while lock state is captured"
+    );
+    fixture.controlled.release_blocked_is_locked_after_read();
+    let unlocked = tokio::time::timeout(Duration::from_secs(5), unlock_task)
+        .await
+        .expect("unlock join timeout")
+        .expect("unlock task")
+        .expect("unlock must succeed before login failure");
+    assert!(matches!(
+        unlocked,
+        IpcResult::Unlocked { ref user, .. } if user.as_deref() == Some("@alice:example.org")
+    ));
+    assert!(
+        !fixture.store.is_locked(),
+        "accepted unlock must leave the store unlocked"
+    );
+    start_gate.release();
+    let login_error = tokio::time::timeout(Duration::from_secs(5), login_task)
+        .await
+        .expect("login join timeout")
+        .expect("login task")
+        .expect_err("unsupported login must fail after accepted unlock");
+    assert_eq!(login_error.code, "LOGIN_UNSUPPORTED");
+    assert!(
+        !fixture.store.is_locked(),
+        "failed login must not relock the store after accepted unlock"
+    );
+    let stored = fixture
+        .store
+        .load_credentials()
+        .expect("load credentials")
+        .expect("stored credentials");
+    let live = fixture
+        .backend
+        .live_session()
+        .expect("accepted unlock must leave a live session");
+    assert_eq!(stored.user_id, live.identity.user_id);
+    assert_eq!(stored.device_id, live.identity.device_id);
+    assert_eq!(
+        fixture.backend.own_identity().as_ref(),
+        Some(&live.identity)
+    );
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rejected_relogin_prior_restore_persistence_failure_fails_closed() {
     let env = EngineEnv::new("reject-restore-persist-fail");
     let paths = env.paths("default");
@@ -8968,4 +9352,79 @@ async fn successful_relogin_rebuilds_session_state_for_new_device() {
         .expect_err("new own device cannot be trusted");
     assert_eq!(own_trust.code, "INVALID_REQUEST");
     fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn passphrase_login_after_failed_logout_delete_replaces_revoked_credentials() {
+    let mut fixture = start_policy_fixture("login-passphrase-revoked-marker", false, true).await;
+    fixture.controlled.set_fail_delete_credentials(true);
+    let error = fixture
+        .client
+        .call(IpcRequest::Logout)
+        .await
+        .expect_err("failed delete must surface");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    fixture.controlled.set_fail_delete_credentials(false);
+    fixture.backend.set_sync_success();
+    let started = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: "@alice:example.org".into(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("passphrase fresh login must replace revoked credentials");
+    assert!(matches!(started, IpcResult::LoginStarted { .. }));
+    let stored = fixture
+        .store
+        .load_credentials()
+        .expect("load credentials")
+        .expect("fresh credentials persisted");
+    assert_eq!(stored.access_token.expose(), "SYNC-ACCESS-TOKEN");
+    assert!(
+        fixture
+            .store
+            .credentials_revoked_reason()
+            .expect("marker read")
+            .is_none(),
+        "fresh login must clear stale revocation marker"
+    );
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_passphrase_login_after_failed_logout_delete_relocks_store() {
+    let mut fixture =
+        start_policy_fixture("login-passphrase-revoked-fail-relock", false, true).await;
+    fixture.controlled.set_fail_delete_credentials(true);
+    let error = fixture
+        .client
+        .call(IpcRequest::Logout)
+        .await
+        .expect_err("failed delete must surface");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    fixture.controlled.set_fail_delete_credentials(false);
+    fixture
+        .backend
+        .set_start_unsupported("login start fails after marker unlock");
+    let error = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: "@alice:example.org".into(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect_err("failed fresh login must surface backend error");
+    assert_eq!(error.code, "LOGIN_UNSUPPORTED");
+    assert!(
+        fixture.store.is_locked(),
+        "failed passphrase login must relock the store despite revocation marker"
+    );
+    stop_fixture(fixture).await;
 }

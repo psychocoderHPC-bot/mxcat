@@ -2593,14 +2593,89 @@ async fn run_connector_session_inner(
     )
     .map_err(EngineError::Tcp)?;
     if let Some(warning) = effective.lan_sharing_warning() {
-        let warning_rx = env
+        let mut warning_rx = env
             .events
             .lan_warning(&effective.effective_bind_description(), &warning)
             .map_err(EngineError::Negotiation)?;
-        let acknowledged = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Ok(()),
-            result = warning_rx => result.is_ok(),
+        let acknowledged = loop {
+            let session = sig
+                .as_mut()
+                .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Ok(());
+                }
+                received = session.recv() => {
+                    let envelope = match received {
+                        Ok(envelope) => envelope,
+                        Err(error) => {
+                            let _ = peer.close().await;
+                            return Err(map_local_error(error, "connect"));
+                        }
+                    };
+                    match envelope.kind {
+                        EnvelopeKind::Ice => {
+                            let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
+                            apply_remote_candidates(&peer, candidates).await?;
+                        }
+                        EnvelopeKind::IceDone | EnvelopeKind::Cancel => {}
+                        EnvelopeKind::Close => {
+                            let _ = peer.close().await;
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                received = control.recv() => {
+                    let bytes = match received {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => {
+                            let _ = peer.close().await;
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            return Err(EngineError::Negotiation(error.to_string()));
+                        }
+                    };
+                    let message = ControlMessage::decode(&bytes)
+                        .map_err(|error| EngineError::Protocol(error.to_string()))?;
+                    if let ControlMessage::Pong { .. } = &message {
+                        // The connector lease is not active until after local bind.
+                    } else {
+                        if validate_binding(&message, &core_session, generation).is_err() {
+                            return Err(EngineError::Protocol("local control binding mismatch".into()));
+                        }
+                        match message {
+                            ControlMessage::Ping { nonce, .. } => {
+                                // Keep answering listener PINGs while the local
+                                // owner is still deciding on the LAN warning, so
+                                // the listener session lease stays alive.
+                                if let Ok(reply) = ControlMessage::heartbeat(true, &core_session, generation, &nonce)
+                                    && send_control(&control, &reply).await.is_err()
+                                {
+                                    let _ = peer.close().await;
+                                    return Err(EngineError::Negotiation("local control send failed".into()));
+                                }
+                            }
+                            ControlMessage::Close { .. } => {
+                                let _ = peer.close().await;
+                                return Ok(());
+                            }
+                            _ => {
+                                return Err(EngineError::Protocol(
+                                    "unexpected local control message before LAN warning acknowledgement".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                result = &mut warning_rx => break result.is_ok(),
+                event = peer.next_signaling_event(), if !gathering_complete => {
+                    let event = event?;
+                    send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await?;
+                }
+            }
         };
         if !acknowledged {
             return Err(EngineError::Negotiation(

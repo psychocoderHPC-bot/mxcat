@@ -2893,4 +2893,98 @@ mod feature_on {
         }
         server.abort();
     }
+
+    fn assert_prompt_input_flags(session: &common::PtySession) {
+        use nix::sys::termios::InputFlags;
+        assert!(
+            wait_until(std::time::Duration::from_secs(5), || {
+                let termios = session.termios();
+                termios.input_flags.contains(InputFlags::ICRNL)
+                    && !termios.input_flags.contains(InputFlags::IGNCR)
+            }),
+            "prompt guard did not enable ICRNL and clear IGNCR: {}",
+            session.output_text()
+        );
+    }
+
+    fn assert_termios_restored(initial: &nix::sys::termios::Termios, result: &common::PtyResult) {
+        assert!(
+            result.echo_enabled_after,
+            "terminal echo was not restored after prompt completion: {}",
+            result.output
+        );
+        let restored = result
+            .termios_after
+            .as_ref()
+            .expect("pty slave termios captured after exit");
+        assert_eq!(restored.local_flags, initial.local_flags);
+        assert_eq!(restored.input_flags, initial.input_flags);
+    }
+
+    #[test]
+    fn pty_icrnl_cleared_unlock_accepts_cr_and_restores_termios() {
+        use nix::sys::termios::{InputFlags, LocalFlags};
+
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let (state, server) = spawn_admin_server(&rt, &env, "passphrase");
+        let mut session = common::PtySession::spawn_without_icrnl(&env, &["--json", "unlock"], &[]);
+        let initial = session.initial_termios();
+        assert!(!initial.input_flags.contains(InputFlags::ICRNL));
+        assert!(initial.local_flags.contains(LocalFlags::ECHO));
+        assert!(
+            session.wait_echo(false, std::time::Duration::from_secs(5)),
+            "unlock prompt did not disable terminal echo: {}",
+            session.output_text()
+        );
+        assert_prompt_input_flags(&session);
+        session.write_input("SYNTHETIC-PASS\r");
+        let result = session.finish(std::time::Duration::from_secs(10));
+        assert_eq!(result.status, Some(0), "unlock output: {}", result.output);
+        assert_termios_restored(&initial, &result);
+        assert_eq!(state.lock().unwrap().unlock_calls, 1);
+        server.abort();
+    }
+
+    #[test]
+    fn pty_icrnl_cleared_twofa_verify_accepts_cr_and_restores_termios() {
+        use nix::sys::termios::{InputFlags, LocalFlags};
+
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let (state, server) = spawn_admin_server(&rt, &env, "passphrase");
+        let mut session = common::PtySession::spawn_without_icrnl(
+            &env,
+            &["--json", "2fa", "verify", "-n", "work"],
+            &[],
+        );
+        let initial = session.initial_termios();
+        assert!(!initial.input_flags.contains(InputFlags::ICRNL));
+        assert!(initial.local_flags.contains(LocalFlags::ECHO));
+        assert!(
+            session.wait_echo(false, std::time::Duration::from_secs(5)),
+            "2fa verify prompt did not disable terminal echo: {}",
+            session.output_text()
+        );
+        assert_prompt_input_flags(&session);
+        session.write_input("123456\r");
+        let result = session.finish(std::time::Duration::from_secs(10));
+        assert_eq!(
+            result.status,
+            Some(0),
+            "2fa verify output: {}",
+            result.output
+        );
+        assert!(
+            !result.output.contains("123456"),
+            "2fa verify echoed the code: {}",
+            result.output
+        );
+        assert_termios_restored(&initial, &result);
+        assert_eq!(
+            state.lock().unwrap().verify_codes,
+            vec!["123456".to_owned()]
+        );
+        server.abort();
+    }
 }

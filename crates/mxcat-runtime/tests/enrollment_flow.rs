@@ -33,6 +33,7 @@ struct DeviceRuntime {
     handle: JoinHandle<Result<DaemonExitReport, DaemonError>>,
     client: IpcClient,
     store: Arc<dyn StateStore>,
+    controlled: Arc<ControlledStore>,
     engine: Arc<RuntimeEngine>,
 }
 
@@ -74,6 +75,8 @@ async fn spawn_device_with_store(
     key: &str,
     store: Arc<dyn StateStore>,
 ) -> DeviceRuntime {
+    let controlled = ControlledStore::new(store);
+    let store: Arc<dyn StateStore> = controlled.clone();
     let engine = Arc::new(RuntimeEngine::with_backends(
         LoopbackBackend::new(hub.clone(), loopback_identity(USER, device, key)),
         LoopbackRtcBackend::new(hub.clone(), device),
@@ -94,6 +97,7 @@ async fn spawn_device_with_store(
         handle,
         client,
         store,
+        controlled,
         engine: runtime_engine,
     }
 }
@@ -852,6 +856,190 @@ async fn enrollment_decision_stale_retry_exhaustion_drops_without_grant() {
         other => panic!("expected approvals, got {other:?}"),
     }
     assert_eq!(trio.hub.list_devices_calls_for("WORK"), calls_before + 3);
+    trio.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approve_after_expiry_during_device_refresh_is_not_found() {
+    let mut trio = setup_trio(true).await;
+    let _ = request_new_access(&mut trio).await;
+    let template = trio
+        .hub
+        .sent_enrollments()
+        .into_iter()
+        .find(|(sender, recipient, message)| {
+            sender == "WORK"
+                && recipient == "ADMIN"
+                && message.kind == EnrollmentKind::EnrollmentChallenge
+        })
+        .expect("approver challenge template")
+        .2;
+    let request_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let now = now_ms();
+    let mut synthetic = template;
+    synthetic.id = proto_id(0xE1);
+    synthetic.sent_ms = TimestampMs::from_millis(now);
+    synthetic.ttl_ms = DurationMs::from_millis(1_000);
+    synthetic.request_id =
+        Some(mxcat_protocol::RequestId::new(request_id).expect("synthetic enrollment request id"));
+    trio.hub
+        .deliver_enrollment_message("WORK", "ADMIN", synthetic)
+        .expect("synthetic challenge delivered");
+    wait_for_approval(&mut trio.admin.client, "NEW", Some(request_id)).await;
+
+    let block = trio.hub.block_next_list_devices("ADMIN");
+    let admin_paths = trio.admin.paths.clone();
+    let request_for_approve = request_id.to_owned();
+    let approve_task = tokio::spawn(async move {
+        let mut client = ready_client(&admin_paths).await;
+        client
+            .call(IpcRequest::Approve {
+                request: request_for_approve,
+            })
+            .await
+    });
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "approve must pause in list_devices"
+    );
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    block.release();
+    let error = approve_task
+        .await
+        .expect("approve join")
+        .expect_err("request expired during device refresh must not approve");
+    assert_eq!(error.code, "NOT_FOUND");
+    match trio.admin.client.call(IpcRequest::Approvals).await.unwrap() {
+        IpcResult::Approvals { requests } => assert!(
+            !requests.iter().any(|entry| entry.request == request_id),
+            "expired request must be swept from approvals"
+        ),
+        other => panic!("expected approvals, got {other:?}"),
+    }
+    let audit = trio.admin.store.load_audit_log().unwrap();
+    assert!(
+        !audit.records.iter().any(|record| {
+            record.request_id.as_deref() == Some(request_id)
+                && record.decision == AuditDecision::Approved
+        }),
+        "expired request must not be audited as approved"
+    );
+    assert!(
+        !trio
+            .hub
+            .sent_enrollments()
+            .iter()
+            .any(|(sender, recipient, message)| {
+                sender == "ADMIN"
+                    && recipient == "WORK"
+                    && message.kind == EnrollmentKind::EnrollmentApproval
+                    && message.request_id.as_ref().map(|id| id.as_str()) == Some(request_id)
+            }),
+        "expired request must not send an approval decision"
+    );
+    trio.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deny_after_expiry_while_waiting_for_approval_gate_is_not_found() {
+    let mut trio = setup_trio(true).await;
+    let admin_prompt = request_new_access(&mut trio).await;
+    let request_a = admin_prompt.request.clone();
+    let template = trio
+        .hub
+        .sent_enrollments()
+        .into_iter()
+        .find(|(sender, recipient, message)| {
+            sender == "WORK"
+                && recipient == "ADMIN"
+                && message.kind == EnrollmentKind::EnrollmentChallenge
+        })
+        .expect("approver challenge template")
+        .2;
+    let request_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let now = now_ms();
+    let mut synthetic = template;
+    synthetic.id = proto_id(0xE2);
+    synthetic.sent_ms = TimestampMs::from_millis(now);
+    synthetic.ttl_ms = DurationMs::from_millis(2_000);
+    synthetic.request_id =
+        Some(mxcat_protocol::RequestId::new(request_b).expect("synthetic request id"));
+    trio.hub
+        .deliver_enrollment_message("WORK", "ADMIN", synthetic)
+        .expect("synthetic challenge delivered");
+    wait_for_approval(&mut trio.admin.client, "NEW", Some(request_b)).await;
+
+    trio.admin.controlled.arm_block_next_audit_save();
+    let admin_paths = trio.admin.paths.clone();
+    let deny_a_id = request_a.clone();
+    let deny_a = tokio::spawn(async move {
+        let mut client = ready_client(&admin_paths).await;
+        client.call(IpcRequest::Deny { request: deny_a_id }).await
+    });
+    assert!(
+        trio.admin
+            .controlled
+            .wait_for_blocked_audit_save(Duration::from_secs(3)),
+        "first deny must hold the approval gate while persisting audit"
+    );
+    let admin_paths = trio.admin.paths.clone();
+    let deny_b_id = request_b.to_owned();
+    let deny_b = tokio::spawn(async move {
+        let mut client = ready_client(&admin_paths).await;
+        client.call(IpcRequest::Deny { request: deny_b_id }).await
+    });
+    assert!(
+        trio.admin
+            .engine
+            .wait_for_approval_gate_waiter(Duration::from_secs(3))
+            .await,
+        "second deny must queue on the approval gate until expiry"
+    );
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    trio.admin.controlled.release_blocked_audit_save();
+    let denied_a = tokio::time::timeout(Duration::from_secs(5), deny_a)
+        .await
+        .expect("first deny join timeout")
+        .expect("first deny task")
+        .expect("first deny succeeds");
+    assert!(matches!(denied_a, IpcResult::Denied { .. }));
+    let error_b = tokio::time::timeout(Duration::from_secs(5), deny_b)
+        .await
+        .expect("second deny join timeout")
+        .expect("second deny task")
+        .expect_err("expired request must not be denied after gate wait");
+    assert_eq!(error_b.code, "NOT_FOUND");
+    let audit = trio.admin.store.load_audit_log().unwrap();
+    assert!(audit.records.iter().any(|record| {
+        record.request_id.as_deref() == Some(request_a.as_str())
+            && record.decision == AuditDecision::Denied
+    }));
+    assert!(
+        !audit.records.iter().any(|record| {
+            record.request_id.as_deref() == Some(request_b)
+                && record.decision == AuditDecision::Denied
+        }),
+        "expired request must not be audited as denied"
+    );
+    assert!(
+        !trio
+            .hub
+            .sent_enrollments()
+            .iter()
+            .any(|(sender, _, message)| {
+                sender == "ADMIN"
+                    && message.kind == EnrollmentKind::EnrollmentDenial
+                    && message.request_id.as_ref().map(|id| id.as_str()) == Some(request_b)
+            }),
+        "expired request must not send a denial decision"
+    );
+    match trio.admin.client.call(IpcRequest::Approvals).await.unwrap() {
+        IpcResult::Approvals { requests } => assert!(
+            !requests.iter().any(|entry| entry.request == request_b),
+            "expired request must be swept from approvals"
+        ),
+        other => panic!("expected approvals, got {other:?}"),
+    }
     trio.shutdown().await;
 }
 
