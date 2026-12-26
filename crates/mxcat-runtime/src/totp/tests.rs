@@ -1415,6 +1415,53 @@ fn empty_keyring_vault_refuses_passphrase_fallback_and_writes_nothing() {
 }
 
 #[test]
+fn legacy_empty_passphrase_vault_without_marker_migrates_and_deleted_marker_fails() {
+    let env = TestEnv::new("legacy-empty-marker");
+    let service = env.service();
+    let anchor_path = service.inner.lock().unwrap().anchor_path.clone();
+    let marker = marker_path(&anchor_path);
+    assert!(load_binding_marker(&anchor_path).unwrap().is_some());
+    service.lock();
+    fs::remove_file(&marker).expect("remove empty marker");
+
+    let reopened = TotpService::new(env.paths.clone());
+    reopened
+        .unlock(TEST_PASSPHRASE)
+        .expect("legacy empty passphrase vault unlocks");
+    let healed = load_binding_marker(&anchor_path)
+        .expect("marker")
+        .expect("empty marker healed");
+    assert!(healed.services.is_empty());
+
+    let now = 1_700_000_010u64;
+    let _seed = confirm_new_profile(&reopened, "work", now, 1);
+    reopened.lock();
+    fs::remove_file(&marker).expect("remove marker with data");
+    let missing = TotpService::new(env.paths.clone());
+    assert_eq!(
+        missing.unlock(TEST_PASSPHRASE).unwrap_err(),
+        TotpRuntimeError::Incompatible
+    );
+}
+
+#[test]
+fn passphrase_marker_only_partial_state_fails_closed() {
+    let env = TestEnv::new("passphrase-marker-only");
+    let service = env.service();
+    let anchor_path = service.inner.lock().unwrap().anchor_path.clone();
+    let root = service.inner.lock().unwrap().root.clone();
+    service.lock();
+    assert!(load_binding_marker(&anchor_path).unwrap().is_some());
+    fs::remove_file(root.join("vault-key.vault")).expect("remove wrapped key");
+    fs::remove_file(root.join("vault-key.vault.meta")).expect("remove wrapped key marker");
+    let broken = TotpService::new(env.paths.clone());
+    assert_eq!(
+        broken.unlock(TEST_PASSPHRASE).unwrap_err(),
+        TotpRuntimeError::Incompatible
+    );
+}
+
+#[test]
 fn recovery_confirmation_flag_is_rejected_for_normal_rotation() {
     let env = TestEnv::new("confirm-recovery");
     let service = env.service();

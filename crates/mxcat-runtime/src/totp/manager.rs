@@ -853,6 +853,7 @@ fn load_data_locked(
     anchor_path: &Path,
 ) -> Result<(VaultData, u64), TotpRuntimeError> {
     let anchor = load_anchor_verified(anchor_path, key)?;
+    let marker = load_binding_marker(anchor_path)?;
     let stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
     let declared_wrapped = vault
         .load_wrapped_key()
@@ -868,6 +869,32 @@ fn load_data_locked(
             }
             if declared_wrapped.is_some() && matches!(key, UnlockedKey::Keyring(_)) {
                 return Err(TotpRuntimeError::Incompatible);
+            }
+            match &marker {
+                None => {
+                    if declared_wrapped.is_some() && matches!(key, UnlockedKey::Passphrase(_)) {
+                        // Legacy pre-marker empty passphrase vaults, and a
+                        // crash after publishing the wrapped key before the
+                        // empty marker, have no data or anchor to protect.
+                        // The passphrase key is already verified and the
+                        // profile lock is held, so heal the empty marker.
+                        write_binding_marker(
+                            anchor_path,
+                            &BindingMarker {
+                                schema_version: MARKER_SCHEMA_VERSION,
+                                services: Vec::new(),
+                            },
+                        )?;
+                    }
+                }
+                Some(marker) => {
+                    if !marker.services.is_empty() {
+                        return Err(TotpRuntimeError::Rollback);
+                    }
+                    if declared_wrapped.is_none() || !matches!(key, UnlockedKey::Passphrase(_)) {
+                        return Err(TotpRuntimeError::Incompatible);
+                    }
+                }
             }
             Ok((VaultData::empty(), 0))
         }
@@ -902,6 +929,17 @@ fn load_data_locked(
             data.validate()?;
             if data.installation_id != anchor.installation_id {
                 return Err(TotpRuntimeError::Rollback);
+            }
+            let marker = marker.ok_or(TotpRuntimeError::Incompatible)?;
+            let mut expected: Vec<String> = data
+                .bindings
+                .iter()
+                .map(|binding| binding.service.clone())
+                .collect();
+            expected.sort();
+            expected.dedup();
+            if marker.services != expected {
+                return Err(TotpRuntimeError::Incompatible);
             }
             Ok((data, stored.marker.generation))
         }
@@ -1054,9 +1092,13 @@ impl TotpService {
         let wrapped = vault.load_wrapped_key().map_err(map_vault)?;
         let stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
         let anchor = load_anchor_metadata(&anchor_path)?;
+        let binding_marker = load_binding_marker(&anchor_path)?;
         let backend_marker = load_backend_marker(&anchor_path)?;
-        let initialized =
-            wrapped.is_some() || stored.is_some() || anchor.is_some() || backend_marker.is_some();
+        let initialized = wrapped.is_some()
+            || stored.is_some()
+            || anchor.is_some()
+            || binding_marker.is_some()
+            || backend_marker.is_some();
         if backend_marker.is_some() && wrapped.is_some() {
             return Err(TotpRuntimeError::Incompatible);
         }
@@ -1075,6 +1117,10 @@ impl TotpService {
                 if initialized {
                     return Err(TotpRuntimeError::Incompatible);
                 }
+                // Publish the wrapped key before load_data_locked persists the
+                // initialized-empty binding marker: a crash between the two
+                // leaves a recoverable empty passphrase vault, never a
+                // marker-only partial state.
                 let secret = SecretString::from(passphrase.to_owned());
                 let created = PassphraseVault::create(&secret).map_err(map_vault)?;
                 vault
@@ -1160,9 +1206,13 @@ impl TotpService {
         let wrapped = vault.load_wrapped_key().map_err(map_vault)?;
         let stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
         let anchor = load_anchor_metadata(&anchor_path)?;
+        let binding_marker = load_binding_marker(&anchor_path)?;
         let backend_marker = load_backend_marker(&anchor_path)?;
-        let initialized =
-            wrapped.is_some() || stored.is_some() || anchor.is_some() || backend_marker.is_some();
+        let initialized = wrapped.is_some()
+            || stored.is_some()
+            || anchor.is_some()
+            || binding_marker.is_some()
+            || backend_marker.is_some();
         if !initialized {
             return Err(TotpRuntimeError::AdminAuthRequired);
         }
@@ -1851,7 +1901,7 @@ impl TotpService {
         // transaction. The staged generation is the factor generation observed
         // in the same locked vault state; a concurrent confirm cannot slip
         // between verification and staging and rebind stale authorization.
-        let outcome: Result<TotpEnrollmentStarted, TotpRuntimeError> =
+        let outcome: Result<Result<TotpEnrollmentStarted, TotpRuntimeError>, TotpRuntimeError> =
             self.transact(now_mono_ms, |inner, data, _generation, _key| {
                 Self::pending_slot_available(inner, &pending_name, now_mono_ms)?;
                 let factor = data
@@ -1879,7 +1929,7 @@ impl TotpService {
                                 now_mono_ms,
                                 warning.clone(),
                                 seed,
-                                enrollment_id,
+                                enrollment_id.clone(),
                                 nonce,
                                 staged_generation,
                             );
@@ -1901,7 +1951,7 @@ impl TotpService {
                         now_mono_ms,
                         warning.clone(),
                         seed,
-                        enrollment_id,
+                        enrollment_id.clone(),
                         nonce,
                         staged_generation,
                     );
@@ -1909,8 +1959,18 @@ impl TotpService {
                 } else {
                     Ok((Err(TotpRuntimeError::InvalidRequest), false))
                 }
-            })?;
-        outcome
+            });
+        if outcome.is_err() {
+            // A failed transaction commit never exposes the staged seed, so
+            // discard the orphaned pending entry instead of leaving it
+            // confirmable in memory.
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.pending.remove(&enrollment_id);
+        }
+        outcome?
     }
 
     /// Confirm a staged rotation; atomically switches seed and generation and
@@ -2150,8 +2210,20 @@ impl TotpService {
             return Err(TotpRuntimeError::Incompatible);
         }
         if stored.is_none() {
-            if anchor.is_some() || marker.is_some() {
+            if anchor.is_some() {
                 return Err(TotpRuntimeError::Rollback);
+            }
+            match (&marker, wrapped.is_some()) {
+                (Some(marker), true) if marker.services.is_empty() => {}
+                (Some(_), true) => return Err(TotpRuntimeError::Rollback),
+                (Some(_), false) => return Err(TotpRuntimeError::Incompatible),
+                (None, true) => {
+                    // A passphrase vault with a wrapped key but without its
+                    // initialized-empty or binding marker is a deleted-marker
+                    // partial state.
+                    return Err(TotpRuntimeError::Incompatible);
+                }
+                (None, false) => {}
             }
             if existing_required_method.is_none() && wrapped.is_some() {
                 // An initialized locked vault must not advertise device-v1 when

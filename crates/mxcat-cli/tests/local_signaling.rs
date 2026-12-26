@@ -162,6 +162,29 @@ fn local_signaling_args_normalize_by_role_and_mode() {
 }
 
 #[test]
+fn relative_identity_dir_is_absolutized_at_parse_time() {
+    let invocation = parse(&[
+        "listen",
+        "foo",
+        "-p",
+        "18080",
+        "--signaling",
+        "direct",
+        "--signal-bind",
+        "127.0.0.1:19000",
+        "--identity-dir",
+        "relative/identity",
+    ]);
+    let expected = std::env::current_dir()
+        .expect("current dir")
+        .join("relative/identity");
+    assert_eq!(
+        invocation.signaling.identity_dir.as_deref(),
+        expected.to_str()
+    );
+}
+
+#[test]
 fn local_direct_signaling_accepts_ipv4_link_local_and_rejects_ipv6_link_local() {
     let bind = parse(&[
         "listen",
@@ -1565,6 +1588,60 @@ mod local_on {
                     other => panic!("unexpected signaling: {other:?}"),
                 }
             }
+            other => panic!("unexpected request: {other:?}"),
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn local_relative_identity_dir_is_absolutized_on_the_ipc_wire() {
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let (state, server) = spawn_fake_server(
+            &rt,
+            &env,
+            "lab-rel",
+            vec!["forwarding.v1", "signaling.local.v1", "attach.v1"],
+            None,
+        );
+        let mut command = std::process::Command::new(common::mxcat_bin());
+        env.configure_command(&mut command);
+        let output = command
+            .current_dir(&env.base)
+            .args([
+                "--profile",
+                "lab-rel",
+                "--json",
+                "discover",
+                "foo",
+                "--signaling",
+                "direct",
+                "--peer",
+                "127.0.0.1:19000",
+                "--identity-dir",
+                "relative/identity",
+                "--startup-timeout",
+                "5s",
+                "--ice-interface",
+                "lo",
+            ])
+            .output()
+            .expect("run mxcat");
+        let (_stdout, stderr) = output_text(&output);
+        assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+        assert!(stderr.is_empty(), "stderr: {stderr}");
+        let requests = state.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "expected ping + local discover");
+        let expected = fs::canonicalize(&env.base)
+            .expect("canonical env base")
+            .join("relative/identity");
+        match &requests[1].0 {
+            IpcRequest::LocalDiscover { signaling, .. } => match signaling {
+                mxcat_runtime::LocalSignalingSpecWire::Direct { identity_dir, .. } => {
+                    assert_eq!(identity_dir, expected.to_str().unwrap());
+                }
+                other => panic!("unexpected signaling: {other:?}"),
+            },
             other => panic!("unexpected request: {other:?}"),
         }
         server.abort();

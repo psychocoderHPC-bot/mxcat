@@ -1051,6 +1051,7 @@ fn login_cli_strict_isolation_refuses_generic_token_with_dedicated_account_guida
     std::fs::create_dir_all(&config_dir).expect("create config dir");
     let config_path = config_dir.join("config.toml");
     std::fs::write(&config_path, "[privacy]\nstrict_isolation = true\n").expect("write config");
+    set_mode(&config_path, 0o600);
     let from_config = env.run(&[
         "--config",
         config_path.to_str().unwrap(),

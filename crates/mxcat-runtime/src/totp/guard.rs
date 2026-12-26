@@ -335,14 +335,22 @@ fn validate_guard_metadata(
     backend: Option<BackendMarker>,
     vault: VaultInspection,
 ) -> Result<ListenerMetadataGuard, TotpRuntimeError> {
-    if marker.is_some() != anchor.is_some() {
+    let initialized_empty = marker
+        .as_ref()
+        .is_some_and(|marker| marker.services.is_empty())
+        && anchor.is_none()
+        && backend.is_none()
+        && vault.wrapped_key_generation.is_some()
+        && vault.data_generation.is_none()
+        && vault.any_artifact;
+    if marker.is_some() != anchor.is_some() && !initialized_empty {
         return Err(TotpRuntimeError::Incompatible);
     }
     if backend.is_some() && vault.wrapped_key_generation.is_some() {
         return Err(TotpRuntimeError::Incompatible);
     }
     let metadata_present = marker.is_some() && anchor.is_some();
-    if vault.any_artifact != metadata_present {
+    if !initialized_empty && vault.any_artifact != metadata_present {
         return Err(TotpRuntimeError::Incompatible);
     }
     if let Some(data_generation) = vault.data_generation {
@@ -359,7 +367,7 @@ fn validate_guard_metadata(
             (None, 0) => {}
             _ => return Err(TotpRuntimeError::Incompatible),
         }
-    } else if metadata_present {
+    } else if metadata_present || (vault.any_artifact && !initialized_empty) {
         return Err(TotpRuntimeError::Incompatible);
     }
     if let Some(marker) = &marker
@@ -413,4 +421,78 @@ pub(crate) fn guard_listener_metadata(
         );
     }
     Err(TotpRuntimeError::Storage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn marker(services: &[&str]) -> BindingMarker {
+        BindingMarker {
+            schema_version: MARKER_SCHEMA_VERSION,
+            services: services
+                .iter()
+                .map(|service| (*service).to_owned())
+                .collect(),
+        }
+    }
+
+    fn fresh_vault() -> VaultInspection {
+        VaultInspection {
+            wrapped_key_generation: Some(1),
+            data_generation: None,
+            any_artifact: true,
+        }
+    }
+
+    #[test]
+    fn fresh_passphrase_vault_passes_guard_while_partial_states_fail_closed() {
+        let guard = validate_guard_metadata("svc", Some(marker(&[])), None, None, fresh_vault())
+            .expect("fresh initialized passphrase vault");
+        assert!(guard.initialized);
+
+        // Deleted marker or anchor metadata with a wrapped key fails closed.
+        assert!(matches!(
+            validate_guard_metadata("svc", None, None, None, fresh_vault()),
+            Err(TotpRuntimeError::Incompatible)
+        ));
+        assert!(matches!(
+            validate_guard_metadata("svc", Some(marker(&["svc"])), None, None, fresh_vault()),
+            Err(TotpRuntimeError::Incompatible)
+        ));
+
+        // A data artifact without metadata, or metadata without data, fails.
+        let data_vault = VaultInspection {
+            wrapped_key_generation: Some(1),
+            data_generation: Some(1),
+            any_artifact: true,
+        };
+        assert!(matches!(
+            validate_guard_metadata("svc", Some(marker(&[])), None, None, data_vault),
+            Err(TotpRuntimeError::Incompatible)
+        ));
+        let anchor = AnchorFileMetadata {
+            schema_version: TOTP_VAULT_SCHEMA_VERSION,
+            installation_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            data_generation: 1,
+            wrapped_generation: 1,
+            proof: serde_json::Value::Null,
+        };
+        let empty_vault = VaultInspection::default();
+        assert!(matches!(
+            validate_guard_metadata("svc", Some(marker(&[])), Some(anchor), None, empty_vault),
+            Err(TotpRuntimeError::Incompatible)
+        ));
+
+        // The initialized-empty marker cannot be combined with a keyring
+        // backend marker.
+        let backend = BackendMarker {
+            schema_version: BACKEND_MARKER_SCHEMA_VERSION,
+            backend: BACKEND_KEYRING.to_owned(),
+        };
+        assert!(matches!(
+            validate_guard_metadata("svc", Some(marker(&[])), None, Some(backend), fresh_vault()),
+            Err(TotpRuntimeError::Incompatible)
+        ));
+    }
 }

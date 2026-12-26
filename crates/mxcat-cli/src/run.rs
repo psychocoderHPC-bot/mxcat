@@ -1816,13 +1816,10 @@ fn interactive_required(output: &Output, detail: &str) -> i32 {
     write_stderr_error(output, &event)
 }
 
-fn emit_verify_waiting(output: &Output, state: &str) -> i32 {
+fn emit_verify_waiting(output: &Output, state: &str) -> Result<(), StdoutError> {
     let event = ResultEvent::new("verify_waiting", verification_waiting_message(state));
     let text = output.result_text(&event);
-    match emit_stdout(output, &text) {
-        Ok(()) => EXIT_SUCCESS,
-        Err(error) => error.into_status(output),
-    }
+    emit_stdout(output, &text)
 }
 
 async fn run_verify(
@@ -1852,11 +1849,8 @@ async fn run_verify(
     };
     let mut last_state = match &start {
         IpcResult::VerifyWaiting { state, .. } => {
-            if !quiet {
-                let status = emit_verify_waiting(output, state);
-                if status != EXIT_SUCCESS {
-                    return status;
-                }
+            if !quiet && let Err(error) = emit_verify_waiting(output, state) {
+                return error.into_status(output);
             }
             Some(state.clone())
         }
@@ -1892,11 +1886,8 @@ async fn run_verify(
         match poll {
             IpcResult::VerifyWaiting { state, .. } => {
                 if last_state.as_deref() != Some(state.as_str()) {
-                    if !quiet {
-                        let status = emit_verify_waiting(output, &state);
-                        if status != EXIT_SUCCESS {
-                            return status;
-                        }
+                    if !quiet && let Err(error) = emit_verify_waiting(output, &state) {
+                        return error.into_status(output);
                     }
                     last_state = Some(state);
                 }
@@ -1911,7 +1902,14 @@ async fn run_verify(
                 emojis, decimals, ..
             } => {
                 if prompted {
-                    continue;
+                    cancel_verification(client, &device).await;
+                    let event = ErrorEvent::new(
+                        "VERIFICATION_UNSUPPORTED",
+                        format!(
+                            "daemon returned a repeated SAS verification prompt for device {device} after confirmation"
+                        ),
+                    );
+                    return write_stderr_error(output, &event);
                 }
                 if !quiet {
                     let event = ResultEvent::new(
@@ -1977,11 +1975,8 @@ async fn run_verify(
                 };
                 if let IpcResult::VerifyWaiting { state, .. } = &response {
                     if last_state.as_deref() != Some(state.as_str()) {
-                        if !quiet {
-                            let status = emit_verify_waiting(output, state);
-                            if status != EXIT_SUCCESS {
-                                return status;
-                            }
+                        if !quiet && let Err(error) = emit_verify_waiting(output, state) {
+                            return error.into_status(output);
                         }
                         last_state = Some(state.clone());
                     }

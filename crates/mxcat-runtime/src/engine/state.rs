@@ -739,6 +739,16 @@ impl AuthState {
         devices: &[DirectoryDevice],
         now: u64,
     ) -> Result<(), EngineError> {
+        self.sync_devices_with_outcome(devices, now).map(|_| ())
+    }
+
+    /// Synchronize a backend device snapshot and report any approval/audit
+    /// changes caused by revoking stale approvals or approvers.
+    pub fn sync_devices_with_outcome(
+        &mut self,
+        devices: &[DirectoryDevice],
+        now: u64,
+    ) -> Result<TrustChangeOutcome, EngineError> {
         let snapshot_devices: BTreeMap<String, DirectoryDevice> = devices
             .iter()
             .map(|device| (device.device_id.clone(), device.clone()))
@@ -749,7 +759,7 @@ impl AuthState {
             if changed {
                 self.bump_trust_epoch();
             }
-            return Ok(());
+            return Ok(TrustChangeOutcome::default());
         }
         let approvals = self.approvals.approved_devices.clone();
         let approvers = self.approvals.approvers.clone();
@@ -791,11 +801,7 @@ impl AuthState {
                         .key
                         .as_deref()
                         .and_then(|key| DeviceKey::parse(key).ok());
-                    let key_changed = match (&prior_key, &key) {
-                        (Some(old), Some(new)) => old != new,
-                        (Some(_), None) => true,
-                        _ => false,
-                    };
+                    let key_changed = prior_key != key;
                     if key_changed || (prior.verified && !device.verified) {
                         reset_required = true;
                     }
@@ -908,23 +914,51 @@ impl AuthState {
             }
             Ok(())
         })();
+        let mut reconcile_outcome = TrustChangeOutcome::default();
         if adapter_result.is_ok() {
             for (device_id, key, verified, verification_reset) in trust_updates {
                 if self.set_device_trust(&device_id, key, verified, verification_reset) {
                     changed = true;
                 }
             }
+            reconcile_outcome = self.reconcile_approvals_inner(devices, now);
+            if reconcile_outcome.approvals_changed || reconcile_outcome.audit_changed {
+                changed = true;
+            }
         }
         if changed {
             self.bump_trust_epoch();
         }
-        adapter_result
+        adapter_result.map(|_| reconcile_outcome)
     }
 
     /// Drop approvals whose device is missing from the authoritative directory,
     /// whose live key no longer matches, or which lost Matrix verification.
     /// Missing/unknown devices fail closed. Returns true when approvals changed.
     pub fn reconcile_approvals(&mut self, devices: &[DirectoryDevice]) -> bool {
+        let outcome = self.reconcile_approvals_at(devices, now_ms());
+        outcome.approvals_changed || outcome.audit_changed
+    }
+
+    /// Reconcile approvals and pending enrollment state against a fresh device
+    /// snapshot, recording audit entries with an explicit timestamp.
+    pub fn reconcile_approvals_at(
+        &mut self,
+        devices: &[DirectoryDevice],
+        now: u64,
+    ) -> TrustChangeOutcome {
+        let outcome = self.reconcile_approvals_inner(devices, now);
+        if outcome.approvals_changed || outcome.audit_changed {
+            self.bump_trust_epoch();
+        }
+        outcome
+    }
+
+    fn reconcile_approvals_inner(
+        &mut self,
+        devices: &[DirectoryDevice],
+        now: u64,
+    ) -> TrustChangeOutcome {
         let map: BTreeMap<&str, &DirectoryDevice> = devices
             .iter()
             .map(|device| (device.device_id.as_str(), device))
@@ -935,10 +969,23 @@ impl AuthState {
             .iter()
             .map(|approver| approver.device_id.clone())
             .collect();
+        let prior_approved = self.approvals.approved_devices.clone();
         let trust = &self.device_trust;
         let changed_ids =
             sanitize_approval_provenance(&mut self.approvals, |device_id, fingerprint| {
-                !trust.is_reset(device_id)
+                let trust_ok = match trust.get(device_id) {
+                    Some(record) => {
+                        !record.verification_reset
+                            && record.verified
+                            && record
+                                .key
+                                .as_deref()
+                                .and_then(|key| DeviceKey::parse(key).ok())
+                                .is_some_and(|key| key.full_fingerprint() == fingerprint)
+                    }
+                    None => true,
+                };
+                trust_ok
                     && map.get(device_id).is_some_and(|device| {
                         device.verified
                             && device
@@ -948,122 +995,62 @@ impl AuthState {
                                 .is_some_and(|key| key.full_fingerprint() == fingerprint)
                     })
             });
-        let changed = !changed_ids.is_empty();
-        if changed {
-            let approved_ids: BTreeSet<String> = self
-                .approvals
-                .approved_devices
-                .iter()
-                .map(|device| device.device_id.clone())
-                .collect();
-            if let Some(adapter) = self.adapter.as_mut() {
-                for approver_id in previous_approvers {
-                    if !self
-                        .approvals
-                        .approvers
-                        .iter()
-                        .any(|approver| approver.device_id == approver_id)
-                        && let Ok(device_id) = MatrixDeviceId::parse(&approver_id)
-                    {
-                        let _ = adapter
-                            .enrollment
-                            .remove_approver(&mut adapter.directory, &device_id);
-                    }
-                }
-                let directory_ids: Vec<MatrixDeviceId> = adapter
-                    .directory
-                    .list()
-                    .into_iter()
-                    .map(|summary| summary.device_id)
-                    .collect();
-                for device_id in directory_ids {
-                    if !approved_ids.contains(device_id.as_str()) {
-                        let _ = adapter.revoke_trust(&device_id);
-                    }
-                }
-            }
-            self.bump_trust_epoch();
-        }
-        changed
-    }
-
-    /// Apply a Matrix trust change/revocation for `affected` devices.
-    ///
-    /// Removes affected approvals and approvers, revokes approvals derived from
-    /// a removed approver, cancels affected pending enrollment requests/prompts,
-    /// updates the pinned adapter directory and records bounded audit entries.
-    pub fn apply_trust_change(
-        &mut self,
-        affected: &BTreeSet<String>,
-        now: u64,
-    ) -> TrustChangeOutcome {
-        if affected.is_empty() {
+        if changed_ids.is_empty() {
             return TrustChangeOutcome::default();
         }
-        self.bump_trust_epoch();
-        for device in affected {
-            if let Some(entry) = self.devices.get_mut(device) {
-                entry.verified = false;
-                entry.cross_signed_by_owner = false;
-            }
-            let key = MatrixDeviceId::parse(device)
-                .ok()
-                .and_then(|id| {
-                    self.adapter
-                        .as_ref()
-                        .and_then(|adapter| adapter.directory.get(&id))
-                        .and_then(|record| record.key.clone())
-                })
-                .map(|key| key.as_str().to_owned())
-                .or_else(|| self.devices.get(device).and_then(|entry| entry.key.clone()));
-            self.mark_device_reset(device, key);
-        }
-        let own_device = self.own_device_id().unwrap_or_else(|| "local".to_owned());
-        let boot_generation = self.boot_generation;
-        let removed_approvers: Vec<String> = self
+        let current_approvers: BTreeSet<&str> = self
             .approvals
             .approvers
             .iter()
-            .filter(|approver| affected.contains(&approver.device_id))
-            .map(|approver| approver.device_id.clone())
+            .map(|approver| approver.device_id.as_str())
             .collect();
-        let before_approvers = self.approvals.approvers.len();
-        self.approvals
-            .approvers
-            .retain(|approver| !affected.contains(&approver.device_id));
-
-        let before_approved = self.approvals.approved_devices.len();
-        let mut removed_approved = Vec::new();
-        self.approvals.approved_devices.retain(|device| {
-            let delegated_to_affected = device
-                .delegated_by
-                .as_ref()
-                .is_some_and(|approver| affected.contains(approver));
-            let remove = affected.contains(&device.device_id) || delegated_to_affected;
-            if remove {
-                removed_approved.push(device.clone());
-            }
-            !remove
-        });
-        let approvals_changed = before_approvers != self.approvals.approvers.len()
-            || before_approved != self.approvals.approved_devices.len();
-
-        let mut revoked: BTreeSet<String> = affected.clone();
-        for device in &removed_approved {
-            revoked.insert(device.device_id.clone());
-        }
+        let removed_approvers: Vec<String> = previous_approvers
+            .into_iter()
+            .filter(|approver| !current_approvers.contains(approver.as_str()))
+            .collect();
+        let removed_approved: Vec<ApprovedDevice> = prior_approved
+            .into_iter()
+            .filter(|device| !self.approvals.approved_devices.contains(device))
+            .collect();
+        let approved_ids: BTreeSet<String> = self
+            .approvals
+            .approved_devices
+            .iter()
+            .map(|device| device.device_id.clone())
+            .collect();
         if let Some(adapter) = self.adapter.as_mut() {
-            for device in affected {
-                if let Ok(device_id) = MatrixDeviceId::parse(device) {
-                    let _ = adapter.directory.reset_verification(&device_id);
+            let directory_ids: Vec<MatrixDeviceId> = adapter
+                .directory
+                .list()
+                .into_iter()
+                .map(|summary| summary.device_id)
+                .collect();
+            for device_id in directory_ids {
+                if !approved_ids.contains(device_id.as_str()) {
+                    let _ = adapter.revoke_trust(&device_id);
                 }
             }
-            for device in &revoked {
+        }
+        let revoked: BTreeSet<String> = changed_ids;
+        self.apply_approval_removals(&removed_approvers, &removed_approved, &revoked, now)
+    }
+
+    fn apply_approval_removals(
+        &mut self,
+        removed_approvers: &[String],
+        removed_approved: &[ApprovedDevice],
+        revoked: &BTreeSet<String>,
+        now: u64,
+    ) -> TrustChangeOutcome {
+        let own_device = self.own_device_id().unwrap_or_else(|| "local".to_owned());
+        let boot_generation = self.boot_generation;
+        if let Some(adapter) = self.adapter.as_mut() {
+            for device in revoked {
                 if let Ok(device_id) = MatrixDeviceId::parse(device) {
                     let _ = adapter.revoke_trust(&device_id);
                 }
             }
-            for approver in &removed_approvers {
+            for approver in removed_approvers {
                 if let Ok(device_id) = MatrixDeviceId::parse(approver) {
                     let _ = adapter
                         .enrollment
@@ -1108,13 +1095,11 @@ impl AuthState {
         self.outgoing_requests
             .retain(|_, target| !revoked.contains(target));
 
-        let audit_changed =
-            !cancelled.is_empty() || !removed_approved.is_empty() || !removed_approvers.is_empty();
         for pending in &cancelled {
             self.audit_log
                 .push(pending.audit_record(now, &own_device, AuditDecision::Cancelled));
         }
-        for approver in &removed_approvers {
+        for approver in removed_approvers {
             self.audit_log.push(AuditRecord {
                 timestamp_ms: now,
                 actor_device: own_device.clone(),
@@ -1127,7 +1112,7 @@ impl AuthState {
                 boot_generation: Some(boot_generation),
             });
         }
-        for device in &removed_approved {
+        for device in removed_approved {
             self.audit_log.push(AuditRecord {
                 timestamp_ms: now,
                 actor_device: own_device.clone(),
@@ -1140,11 +1125,82 @@ impl AuthState {
                 boot_generation: Some(boot_generation),
             });
         }
+        let audit_changed =
+            !cancelled.is_empty() || !removed_approved.is_empty() || !removed_approvers.is_empty();
         TrustChangeOutcome {
-            revoked_devices: revoked.into_iter().collect(),
-            approvals_changed,
+            revoked_devices: revoked.iter().cloned().collect(),
+            approvals_changed: !removed_approvers.is_empty() || !removed_approved.is_empty(),
             audit_changed,
         }
+    }
+
+    /// Apply a Matrix trust change/revocation for `affected` devices.
+    ///
+    /// Removes affected approvals and approvers, revokes approvals derived from
+    /// a removed approver, cancels affected pending enrollment requests/prompts,
+    /// updates the pinned adapter directory and records bounded audit entries.
+    pub fn apply_trust_change(
+        &mut self,
+        affected: &BTreeSet<String>,
+        now: u64,
+    ) -> TrustChangeOutcome {
+        if affected.is_empty() {
+            return TrustChangeOutcome::default();
+        }
+        self.bump_trust_epoch();
+        for device in affected {
+            if let Some(entry) = self.devices.get_mut(device) {
+                entry.verified = false;
+                entry.cross_signed_by_owner = false;
+            }
+            let key = MatrixDeviceId::parse(device)
+                .ok()
+                .and_then(|id| {
+                    self.adapter
+                        .as_ref()
+                        .and_then(|adapter| adapter.directory.get(&id))
+                        .and_then(|record| record.key.clone())
+                })
+                .map(|key| key.as_str().to_owned())
+                .or_else(|| self.devices.get(device).and_then(|entry| entry.key.clone()));
+            self.mark_device_reset(device, key);
+        }
+        let removed_approvers: Vec<String> = self
+            .approvals
+            .approvers
+            .iter()
+            .filter(|approver| affected.contains(&approver.device_id))
+            .map(|approver| approver.device_id.clone())
+            .collect();
+        self.approvals
+            .approvers
+            .retain(|approver| !affected.contains(&approver.device_id));
+
+        let mut removed_approved = Vec::new();
+        self.approvals.approved_devices.retain(|device| {
+            let delegated_to_affected = device
+                .delegated_by
+                .as_ref()
+                .is_some_and(|approver| affected.contains(approver));
+            let remove = affected.contains(&device.device_id) || delegated_to_affected;
+            if remove {
+                removed_approved.push(device.clone());
+            }
+            !remove
+        });
+
+        let mut revoked: BTreeSet<String> = affected.clone();
+        for device in &removed_approved {
+            revoked.insert(device.device_id.clone());
+        }
+        if let Some(adapter) = self.adapter.as_mut() {
+            for device in affected {
+                if let Ok(device_id) = MatrixDeviceId::parse(device) {
+                    let _ = adapter.directory.reset_verification(&device_id);
+                }
+            }
+        }
+        self.apply_approval_removals(&removed_approvers, &removed_approved, &revoked, now)
     }
 
     /// Persistable service policy record for `device-v1`.
@@ -1498,12 +1554,94 @@ impl AuthState {
                 ));
             }
         }
+        let requester_key = DeviceKey::parse(&request.requester_key).map_err(|err| {
+            EngineError::TrustRequired(format!("requesting device key is invalid: {err}"))
+        })?;
+        if request.requester_key_fingerprint.is_empty()
+            || requester_key.full_fingerprint() != request.requester_key_fingerprint
+        {
+            return Err(EngineError::TrustRequired(
+                "requester key does not match the access request fingerprint".into(),
+            ));
+        }
+        if self.device_trust.is_reset(&request.requester_device) {
+            return Err(EngineError::TrustRequired(
+                "requesting device verification is reset".into(),
+            ));
+        }
+        let requester_ok = self
+            .devices
+            .get(&request.requester_device)
+            .is_some_and(|device| {
+                device.verified
+                    && device
+                        .key
+                        .as_deref()
+                        .and_then(|key| DeviceKey::parse(key).ok())
+                        .is_some_and(|key| {
+                            key.full_fingerprint() == request.requester_key_fingerprint
+                        })
+            });
+        if !requester_ok {
+            return Err(EngineError::TrustRequired(
+                "requesting device is not verified for the requested key".into(),
+            ));
+        }
+        let requester_device = MatrixDeviceId::parse(&request.requester_device)
+            .map_err(|err| EngineError::TrustRequired(err.to_string()))?;
+        {
+            let adapter = self.adapter.as_ref().ok_or_else(|| {
+                EngineError::TrustRequired("device trust directory is unavailable".into())
+            })?;
+            let record = adapter.directory.get(&requester_device).ok_or_else(|| {
+                EngineError::TrustRequired("requesting device is not in the trust directory".into())
+            })?;
+            if record.session_revoked
+                || record.verification != VerificationState::Verified
+                || record.key.as_ref() != Some(&requester_key)
+            {
+                return Err(EngineError::TrustRequired(
+                    "requesting device is not verified for the requested key".into(),
+                ));
+            }
+        }
         let preserve_local = delegated_by.is_some()
             && self.approvals.approved_devices.iter().any(|device| {
                 device.device_id == request.requester_device
                     && device.delegated_by.is_none()
                     && device.key_fingerprint == request.requester_key_fingerprint
             });
+        {
+            let adapter = self.adapter.as_mut().ok_or_else(|| {
+                EngineError::TrustRequired("device trust directory is unavailable".into())
+            })?;
+            if let Some(delegated) = delegated_by.as_ref().filter(|_| !preserve_local) {
+                let approver = MatrixDeviceId::parse(delegated)
+                    .map_err(|err| EngineError::TrustRequired(err.to_string()))?;
+                let matrix_request = MatrixRequestId::parse(request_id)
+                    .map_err(|err| EngineError::TrustRequired(err.to_string()))?;
+                adapter
+                    .directory
+                    .apply_delegated_grant(
+                        &requester_device,
+                        &requester_key,
+                        approver,
+                        matrix_request,
+                        now,
+                    )
+                    .map_err(|err| {
+                        EngineError::TrustRequired(format!(
+                            "delegated approval grant failed: {err}"
+                        ))
+                    })?;
+            } else {
+                adapter
+                    .trust_device(&requester_device, &requester_key, now)
+                    .map_err(|err| {
+                        EngineError::TrustRequired(format!("adapter trust update failed: {err}"))
+                    })?;
+            }
+        }
         self.pending_requests.remove(request_id);
         self.mark_closed(request_id, "approved");
         if !preserve_local {
@@ -1517,25 +1655,6 @@ impl AuthState {
                 approved_at_ms: now,
             });
         }
-        let mut adapter_updated = false;
-        if let Ok(device_id) = MatrixDeviceId::parse(&request.requester_device)
-            && let Ok(key) = DeviceKey::parse(&request.requester_key)
-            && let Some(adapter) = self.adapter.as_mut()
-        {
-            if let Some(delegated) = delegated_by.filter(|_| !preserve_local) {
-                if let Ok(approver) = MatrixDeviceId::parse(&delegated)
-                    && let Ok(matrix_request) = MatrixRequestId::parse(request_id)
-                {
-                    adapter_updated = adapter
-                        .directory
-                        .apply_delegated_grant(&device_id, &key, approver, matrix_request, now)
-                        .is_ok();
-                }
-            } else {
-                adapter_updated = adapter.trust_device(&device_id, &key, now).is_ok();
-            }
-        }
-        let _ = adapter_updated;
         self.bump_trust_epoch();
         Ok((request, true))
     }
@@ -1947,8 +2066,10 @@ mod tests {
                 cross_signed_by_owner: false,
             },
         ];
-        state.sync_devices(&devices, 10).unwrap();
-        assert!(state.reconcile_approvals(&devices));
+        let outcome = state.sync_devices_with_outcome(&devices, 10).unwrap();
+        assert!(outcome.approvals_changed);
+        assert!(outcome.audit_changed);
+        assert!(!state.reconcile_approvals(&devices));
         let remaining: Vec<&str> = state
             .approvals
             .approved_devices
@@ -2300,6 +2421,60 @@ mod tests {
     }
 
     #[test]
+    fn keyless_to_keyed_while_restored_requires_explicit_verification() {
+        let new_key = DeviceKey::parse("curve-key-peer-new").unwrap();
+        let trust_snapshot = DeviceTrustState {
+            schema_version: 1,
+            devices: vec![DeviceTrustRecord {
+                device_id: "PEER".into(),
+                key: None,
+                verified: true,
+                verification_reset: false,
+            }],
+        };
+        let mut restored = AuthState::new();
+        restored
+            .restore(restored_with_trust(trust_snapshot))
+            .unwrap();
+        restored.own_identity = Some(OwnIdentity {
+            user_id: "@alice:example.org".to_owned(),
+            device_id: "WORK".to_owned(),
+            device_key: None,
+        });
+        let epoch_after_restore = restored.trust_epoch;
+        restored
+            .sync_devices(&[directory_device("PEER", &new_key, true)], 20)
+            .unwrap();
+        let id = MatrixDeviceId::parse("PEER").unwrap();
+        assert_eq!(
+            restored
+                .adapter
+                .as_ref()
+                .unwrap()
+                .directory
+                .get(&id)
+                .unwrap()
+                .verification,
+            VerificationState::Reset,
+            "keyless-to-keyed change across restore must require fresh verification"
+        );
+        assert!(restored.device_trust.is_reset("PEER"));
+        let record = restored.device_trust.get("PEER").unwrap();
+        assert!(!record.verified);
+        assert_eq!(record.key.as_deref(), Some(new_key.as_str()));
+        assert!(restored.trust_epoch > epoch_after_restore);
+        assert!(
+            restored
+                .adapter
+                .as_mut()
+                .unwrap()
+                .directory
+                .trust_device(&id, &new_key, 30)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn trust_epoch_bumps_for_approver_and_adapter_reset_changes() {
         let mut state = state_with_own_identity();
         let key = DeviceKey::parse("curve-key-peer").unwrap();
@@ -2334,6 +2509,9 @@ mod tests {
 
         let mut state = state_with_own_identity();
         let requester_key = DeviceKey::parse("curve-key-requester").unwrap();
+        state
+            .sync_devices(&[directory_device("NEW", &requester_key, true)], 10)
+            .unwrap();
         let request = PendingApproval {
             request_id: String::new(),
             requester_device: "NEW".to_owned(),
@@ -2898,6 +3076,15 @@ mod tests {
             Err(EngineError::AuthDenied(_))
         ));
         assert!(!state.is_approved("C"));
+        state
+            .sync_devices(
+                &[
+                    directory_device("ADMIN", &admin_key, true),
+                    directory_device("B", &b_key, true),
+                ],
+                1_050,
+            )
+            .unwrap();
         let legit = state
             .insert_pending_request(
                 make_request("B", &b_key, "ADMIN", &admin_key.full_fingerprint()),
@@ -2941,6 +3128,15 @@ mod tests {
                 granted_at_ms: 1,
             }],
         };
+        state
+            .sync_devices(
+                &[
+                    directory_device("ADMIN", &admin_key, true),
+                    directory_device("PEER", &peer_key, true),
+                ],
+                1_000,
+            )
+            .unwrap();
         let request_id = state
             .insert_pending_request(
                 PendingApproval {
@@ -3203,5 +3399,383 @@ mod tests {
             EnrollmentReplayCheckResult::Accepted(_)
         ));
         assert_eq!(state.enrollment_replay_snapshot().entries.len(), 1);
+    }
+
+    #[test]
+    fn sync_devices_reconciles_removed_rotated_unverified_and_revoked_approvals() {
+        let mut state = state_with_own_identity();
+        let admin_key = DeviceKey::parse("curve-key-admin").unwrap();
+        let derived_key = DeviceKey::parse("curve-key-derived").unwrap();
+        let removed_key = DeviceKey::parse("curve-key-removed").unwrap();
+        let rotated_old = DeviceKey::parse("curve-key-rotated-old").unwrap();
+        let rotated_new = DeviceKey::parse("curve-key-rotated-new").unwrap();
+        let unverified_key = DeviceKey::parse("curve-key-unverified").unwrap();
+        let gone_approver_key = DeviceKey::parse("curve-key-gone-approver").unwrap();
+        let approved = |device: &str, key: &DeviceKey, delegated_by: Option<&str>| ApprovedDevice {
+            device_id: device.to_owned(),
+            key_fingerprint: key.full_fingerprint(),
+            delegated_by: delegated_by.map(str::to_owned),
+            approved_at_ms: 1,
+        };
+        state.approvals = ApprovalState {
+            schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
+            approved_devices: vec![
+                approved("ADMIN", &admin_key, None),
+                approved("DERIVED", &derived_key, Some("ADMIN")),
+                approved("REMOVED", &removed_key, None),
+                approved("ROTATED", &rotated_old, None),
+                approved("UNVERIFIED", &unverified_key, None),
+                approved("GONE_APPROVER", &gone_approver_key, None),
+            ],
+            approvers: vec![
+                ApproverRecord {
+                    device_id: "ADMIN".into(),
+                    key_fingerprint: admin_key.full_fingerprint(),
+                    granted_at_ms: 1,
+                },
+                ApproverRecord {
+                    device_id: "GONE_APPROVER".into(),
+                    key_fingerprint: gone_approver_key.full_fingerprint(),
+                    granted_at_ms: 1,
+                },
+            ],
+        };
+        let initial = [
+            directory_device("ADMIN", &admin_key, true),
+            directory_device("DERIVED", &derived_key, true),
+            directory_device("REMOVED", &removed_key, true),
+            directory_device("ROTATED", &rotated_old, true),
+            directory_device("UNVERIFIED", &unverified_key, true),
+            directory_device("GONE_APPROVER", &gone_approver_key, true),
+        ];
+        state.sync_devices(&initial, 10).unwrap();
+        let mut request = pending("REMOVED");
+        request.request_id = "req-removed".into();
+        state.pending_requests.insert("req-removed".into(), request);
+        let mut kept_request = pending("NEW");
+        kept_request.request_id = "req-keep".into();
+        state
+            .pending_requests
+            .insert("req-keep".into(), kept_request);
+        let mut prompt = pending("NEW");
+        prompt.request_id = "prompt-removed".into();
+        prompt.listener_device = "REMOVED".into();
+        state
+            .requester_prompts
+            .insert("prompt-removed".into(), prompt);
+        state
+            .outgoing_requests
+            .insert("out-removed".into(), "REMOVED".into());
+        state
+            .outgoing_requests
+            .insert("out-keep".into(), "ADMIN".into());
+
+        let next = [
+            directory_device("ADMIN", &admin_key, true),
+            directory_device("DERIVED", &derived_key, true),
+            directory_device("ROTATED", &rotated_new, true),
+            directory_device("UNVERIFIED", &unverified_key, false),
+        ];
+        let outcome = state.sync_devices_with_outcome(&next, 20).unwrap();
+        assert!(outcome.approvals_changed);
+        assert!(outcome.audit_changed);
+        for removed in ["REMOVED", "ROTATED", "UNVERIFIED", "GONE_APPROVER"] {
+            assert!(
+                outcome
+                    .revoked_devices
+                    .iter()
+                    .any(|device| device == removed),
+                "expected {removed} to be revoked"
+            );
+            assert!(!state.is_approved(removed));
+            assert!(!state.is_approver(removed));
+        }
+        let remaining: Vec<&str> = state
+            .approvals
+            .approved_devices
+            .iter()
+            .map(|device| device.device_id.as_str())
+            .collect();
+        assert_eq!(remaining, vec!["ADMIN", "DERIVED"]);
+        let approvers: Vec<&str> = state
+            .approvals
+            .approvers
+            .iter()
+            .map(|approver| approver.device_id.as_str())
+            .collect();
+        assert_eq!(approvers, vec!["ADMIN"]);
+        assert!(!state.pending_requests.contains_key("req-removed"));
+        assert_eq!(state.closed_state("req-removed"), Some("cancelled"));
+        assert!(state.pending_requests.contains_key("req-keep"));
+        assert!(!state.requester_prompts.contains_key("prompt-removed"));
+        assert_eq!(state.closed_state("prompt-removed"), Some("cancelled"));
+        assert!(!state.outgoing_requests.contains_key("out-removed"));
+        assert_eq!(
+            state.outgoing_requests.get("out-keep").map(String::as_str),
+            Some("ADMIN")
+        );
+        assert!(state.audit_log.records.iter().any(|record| {
+            record.decision == AuditDecision::ApproverRemoved
+                && record.approver_device.as_deref() == Some("GONE_APPROVER")
+        }));
+        for removed in ["REMOVED", "ROTATED", "UNVERIFIED", "GONE_APPROVER"] {
+            assert!(state.audit_log.records.iter().any(|record| {
+                record.decision == AuditDecision::Revoked
+                    && record.requester_device.as_deref() == Some(removed)
+            }));
+        }
+        assert!(state.audit_log.records.iter().any(|record| {
+            record.decision == AuditDecision::Cancelled
+                && record.request_id.as_deref() == Some("req-removed")
+        }));
+        let adapter = state.adapter.as_ref().expect("adapter initialized");
+        for removed in ["REMOVED", "ROTATED", "UNVERIFIED", "GONE_APPROVER"] {
+            if let Ok(device_id) = MatrixDeviceId::parse(removed) {
+                assert!(
+                    adapter
+                        .directory
+                        .get(&device_id)
+                        .is_none_or(|record| !record.approval.is_approved()),
+                    "adapter approval for {removed} was not revoked"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn approve_pending_rejects_untrusted_requester_before_mutation() {
+        let mut state = state_with_own_identity();
+        let admin_key = DeviceKey::parse("curve-key-admin").unwrap();
+        let requester_key = DeviceKey::parse("curve-key-requester").unwrap();
+        let other_key = DeviceKey::parse("curve-key-other").unwrap();
+        state.approvals = ApprovalState {
+            schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
+            approved_devices: vec![ApprovedDevice {
+                device_id: "ADMIN".into(),
+                key_fingerprint: admin_key.full_fingerprint(),
+                delegated_by: None,
+                approved_at_ms: 1,
+            }],
+            approvers: vec![ApproverRecord {
+                device_id: "ADMIN".into(),
+                key_fingerprint: admin_key.full_fingerprint(),
+                granted_at_ms: 1,
+            }],
+        };
+        state
+            .sync_devices(
+                &[
+                    directory_device("ADMIN", &admin_key, true),
+                    directory_device("NEW", &requester_key, true),
+                ],
+                10,
+            )
+            .unwrap();
+        let admin_fp = admin_key.full_fingerprint();
+        let requester_key_text = requester_key.as_str().to_owned();
+        let requester_fp = requester_key.full_fingerprint();
+        let other_fp = other_key.full_fingerprint();
+        let boot_generation = state.boot_generation;
+        let make_request = |fingerprint: &str| PendingApproval {
+            request_id: String::new(),
+            requester_device: "NEW".into(),
+            requester_key: requester_key_text.clone(),
+            requester_key_fingerprint: fingerprint.to_owned(),
+            approver_device: "ADMIN".into(),
+            approver_key_fingerprint: admin_fp.clone(),
+            listener_device: "WORK".into(),
+            challenge: String::new(),
+            confirmation_phrase: String::new(),
+            boot_generation,
+            created_at_ms: 1_000,
+            expires_at_ms: 10_000,
+        };
+        let approvals_before = state.approvals.clone();
+        let check_rejected = |state: &AuthState, request_id: &str| {
+            assert!(state.pending_requests.contains_key(request_id));
+            assert_eq!(state.closed_state(request_id), None);
+            assert_eq!(state.approvals, approvals_before);
+            assert!(state.audit_log.records.is_empty());
+            assert!(!state.is_approved("NEW"));
+        };
+
+        let mismatched = state
+            .insert_pending_request(make_request(&other_fp), 1_000)
+            .unwrap();
+        assert!(matches!(
+            state.approve_pending(&mismatched, 1_100),
+            Err(EngineError::TrustRequired(_))
+        ));
+        check_rejected(&state, &mismatched);
+
+        state.devices.get_mut("NEW").unwrap().verified = false;
+        let unverified = state
+            .insert_pending_request(make_request(&requester_fp), 1_000)
+            .unwrap();
+        assert!(matches!(
+            state.approve_pending(&unverified, 1_100),
+            Err(EngineError::TrustRequired(_))
+        ));
+        check_rejected(&state, &unverified);
+        state.devices.get_mut("NEW").unwrap().verified = true;
+
+        state.device_trust.upsert(DeviceTrustRecord {
+            device_id: "NEW".into(),
+            key: Some(requester_key_text.clone()),
+            verified: true,
+            verification_reset: true,
+        });
+        let reset = state
+            .insert_pending_request(make_request(&requester_fp), 1_000)
+            .unwrap();
+        assert!(matches!(
+            state.approve_pending(&reset, 1_100),
+            Err(EngineError::TrustRequired(_))
+        ));
+        check_rejected(&state, &reset);
+        state.device_trust.upsert(DeviceTrustRecord {
+            device_id: "NEW".into(),
+            key: Some(requester_key_text.clone()),
+            verified: true,
+            verification_reset: false,
+        });
+
+        let new_id = MatrixDeviceId::parse("NEW").unwrap();
+        state
+            .adapter
+            .as_mut()
+            .unwrap()
+            .directory
+            .reset_verification(&new_id)
+            .unwrap();
+        let adapter_reset = state
+            .insert_pending_request(make_request(&requester_fp), 1_000)
+            .unwrap();
+        assert!(matches!(
+            state.approve_pending(&adapter_reset, 1_100),
+            Err(EngineError::TrustRequired(_))
+        ));
+        check_rejected(&state, &adapter_reset);
+    }
+
+    #[test]
+    fn reconcile_approvals_cancels_pending_and_records_revocation_audit() {
+        let mut state = state_with_own_identity();
+        let admin_key = DeviceKey::parse("curve-key-admin").unwrap();
+        let derived_key = DeviceKey::parse("curve-key-derived").unwrap();
+        let peer_key = DeviceKey::parse("curve-key-peer").unwrap();
+        state.approvals = ApprovalState {
+            schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
+            approved_devices: vec![
+                ApprovedDevice {
+                    device_id: "ADMIN".into(),
+                    key_fingerprint: admin_key.full_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                },
+                ApprovedDevice {
+                    device_id: "DERIVED".into(),
+                    key_fingerprint: derived_key.full_fingerprint(),
+                    delegated_by: Some("ADMIN".into()),
+                    approved_at_ms: 1,
+                },
+                ApprovedDevice {
+                    device_id: "PEER".into(),
+                    key_fingerprint: peer_key.full_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                },
+            ],
+            approvers: vec![ApproverRecord {
+                device_id: "ADMIN".into(),
+                key_fingerprint: admin_key.full_fingerprint(),
+                granted_at_ms: 1,
+            }],
+        };
+        let mut admin_request = pending("PEER");
+        admin_request.request_id = "req-admin".into();
+        state
+            .pending_requests
+            .insert("req-admin".into(), admin_request);
+        let mut derived_request = pending("DERIVED");
+        derived_request.request_id = "req-derived".into();
+        derived_request.approver_device = "PEER".into();
+        state
+            .pending_requests
+            .insert("req-derived".into(), derived_request);
+        let mut kept_request = pending("PEER");
+        kept_request.request_id = "req-keep".into();
+        kept_request.approver_device = "PEER".into();
+        state
+            .pending_requests
+            .insert("req-keep".into(), kept_request);
+        let mut admin_prompt = pending("PEER");
+        admin_prompt.request_id = "prompt-admin".into();
+        admin_prompt.listener_device = "ADMIN".into();
+        state
+            .requester_prompts
+            .insert("prompt-admin".into(), admin_prompt);
+        let mut kept_prompt = pending("PEER");
+        kept_prompt.request_id = "prompt-keep".into();
+        kept_prompt.approver_device = "PEER".into();
+        state
+            .requester_prompts
+            .insert("prompt-keep".into(), kept_prompt);
+        state
+            .outgoing_requests
+            .insert("out-admin".into(), "ADMIN".into());
+        state
+            .outgoing_requests
+            .insert("out-peer".into(), "PEER".into());
+
+        let devices = [
+            directory_device("DERIVED", &derived_key, true),
+            directory_device("PEER", &peer_key, true),
+        ];
+        let outcome = state.reconcile_approvals_at(&devices, 5_000);
+        assert!(outcome.approvals_changed);
+        assert!(outcome.audit_changed);
+        assert!(outcome.revoked_devices.iter().any(|id| id == "ADMIN"));
+        assert!(outcome.revoked_devices.iter().any(|id| id == "DERIVED"));
+        let remaining: Vec<&str> = state
+            .approvals
+            .approved_devices
+            .iter()
+            .map(|device| device.device_id.as_str())
+            .collect();
+        assert_eq!(remaining, vec!["PEER"]);
+        assert!(state.approvals.approvers.is_empty());
+        assert!(!state.pending_requests.contains_key("req-admin"));
+        assert_eq!(state.closed_state("req-admin"), Some("cancelled"));
+        assert!(!state.pending_requests.contains_key("req-derived"));
+        assert_eq!(state.closed_state("req-derived"), Some("cancelled"));
+        assert!(state.pending_requests.contains_key("req-keep"));
+        assert!(!state.requester_prompts.contains_key("prompt-admin"));
+        assert_eq!(state.closed_state("prompt-admin"), Some("cancelled"));
+        assert!(state.requester_prompts.contains_key("prompt-keep"));
+        assert!(!state.outgoing_requests.contains_key("out-admin"));
+        assert_eq!(
+            state.outgoing_requests.get("out-peer").map(String::as_str),
+            Some("PEER")
+        );
+        assert!(state.audit_log.records.iter().any(|record| {
+            record.decision == AuditDecision::ApproverRemoved
+                && record.approver_device.as_deref() == Some("ADMIN")
+                && record.timestamp_ms == 5_000
+        }));
+        for revoked in ["ADMIN", "DERIVED"] {
+            assert!(state.audit_log.records.iter().any(|record| {
+                record.decision == AuditDecision::Revoked
+                    && record.requester_device.as_deref() == Some(revoked)
+                    && record.timestamp_ms == 5_000
+            }));
+        }
+        for cancelled in ["req-admin", "req-derived", "prompt-admin"] {
+            assert!(state.audit_log.records.iter().any(|record| {
+                record.decision == AuditDecision::Cancelled
+                    && record.request_id.as_deref() == Some(cancelled)
+                    && record.timestamp_ms == 5_000
+            }));
+        }
     }
 }

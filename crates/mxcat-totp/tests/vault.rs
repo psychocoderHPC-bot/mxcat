@@ -678,6 +678,19 @@ fn store_wrapped_key_atomic_rejects_rollback_and_tamper_without_mutation() {
     ));
 }
 
+fn assert_no_temp_files(root: &std::path::Path) {
+    let leftovers: Vec<String> = fs::read_dir(root)
+        .expect("read root")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary files leaked: {leftovers:?}"
+    );
+}
+
 #[test]
 fn rollback_data_generation_restores_previous_or_removes_first() {
     let dir = TestDir::new("rollback-data");
@@ -700,6 +713,7 @@ fn rollback_data_generation_restores_previous_or_removes_first() {
         .expect("present");
     assert_eq!(loaded.envelope, envelope1);
     assert_eq!(loaded.marker.generation, 1);
+    assert_no_temp_files(&dir.path);
     store
         .rollback_data_generation(KeyNamespace::Totp, 1)
         .expect("rollback1");
@@ -712,10 +726,12 @@ fn rollback_data_generation_restores_previous_or_removes_first() {
     assert!(!store.current_path_for_test("totp").exists());
     assert!(!store.backup_path_for_test("totp").exists());
     assert!(!store.marker_path_for_test("totp").exists());
+    assert_no_temp_files(&dir.path);
     let envelope3 = vault
         .seal_data(KeyNamespace::Totp, 1, b"again")
         .expect("seal1b");
     store.store_data_atomic(&envelope3).expect("store1b");
+    assert_no_temp_files(&dir.path);
     assert!(matches!(
         store.rollback_data_generation(KeyNamespace::Totp, 2),
         Err(VaultError::StoreInconsistent)

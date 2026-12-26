@@ -380,12 +380,12 @@ fn parse_https_url_with_query(
         return Err(IdentityError::InvalidHomeserverUrl);
     }
     let rest = &input[scheme_len + 3..];
-    if rest.is_empty() || rest.contains('@') {
+    if rest.is_empty() {
         return Err(IdentityError::InvalidHomeserverUrl);
     }
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let (authority, suffix) = rest.split_at(authority_end);
-    if authority.is_empty() {
+    if authority.is_empty() || authority.contains('@') {
         return Err(IdentityError::InvalidHomeserverUrl);
     }
     let (host, port) = parse_authority(authority)?;
@@ -836,6 +836,13 @@ impl DeviceCodeFlow {
             || verification_uri_complete
                 .as_deref()
                 .is_some_and(|uri| uri.chars().any(char::is_control))
+        {
+            return Err(DeviceCodeError::InvalidPrompt);
+        }
+        if parse_https_url(&verification_uri).is_err()
+            || verification_uri_complete
+                .as_deref()
+                .is_some_and(|uri| parse_https_url_with_query(uri, true).is_err())
         {
             return Err(DeviceCodeError::InvalidPrompt);
         }
@@ -1544,15 +1551,10 @@ impl DeviceDirectory {
         let existing = self.devices.get(&device_id).cloned();
         let (key_changed, verification_reset) = match &existing {
             Some(record) => {
-                let key_changed =
-                    record.key.is_some() && key.is_some() && record.key.as_ref() != key.as_ref();
-                let key_removed = record.key.is_some() && key.is_none();
+                let key_changed = record.key.as_ref() != key.as_ref();
                 let dropped_verification =
                     record.verification == VerificationState::Verified && !verified_by_matrix;
-                (
-                    key_changed || key_removed,
-                    key_changed || key_removed || dropped_verification,
-                )
+                (key_changed, key_changed || dropped_verification)
             }
             None => (false, false),
         };
@@ -2236,6 +2238,45 @@ mod tests {
     }
 
     #[test]
+    fn https_url_allows_at_in_path_and_query_but_rejects_userinfo() {
+        let parsed = parse_https_url("https://auth.example.org/user@example").unwrap();
+        assert_eq!(parsed.authority, "auth.example.org");
+        assert_eq!(parsed.normalized, "https://auth.example.org/user@example");
+        let parsed = parse_https_url_with_query(
+            "https://auth.example.org/authorize?login_hint=alice@example.org",
+            true,
+        )
+        .unwrap();
+        assert_eq!(parsed.authority, "auth.example.org");
+        assert_eq!(
+            parsed.normalized,
+            "https://auth.example.org/authorize?login_hint=alice@example.org"
+        );
+        let metadata = AuthMetadata::parse(
+            r#"{"authorization_endpoint":"https://auth.example.org/authorize?login_hint=alice@example.org","token_endpoint":"https://auth.example.org/token","code_challenge_methods_supported":["S256"]}"#,
+        )
+        .unwrap();
+        assert!(metadata.browser_pkce_supported());
+        for url in [
+            "https://user@auth.example.org",
+            "https://user:pass@auth.example.org",
+            "https://auth.example.org@evil.example.org",
+            "https://auth.example.org:443@evil.example.org",
+        ] {
+            assert_eq!(
+                parse_https_url(url),
+                Err(IdentityError::InvalidHomeserverUrl),
+                "{url:?} must be rejected"
+            );
+            assert_eq!(
+                parse_https_url_with_query(url, true),
+                Err(IdentityError::InvalidHomeserverUrl),
+                "{url:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn device_code_polling_interval_slow_down_cancel_expiry() {
         let mut flow = DeviceCodeFlow::new(
             "https://auth.example.org/device".into(),
@@ -2345,6 +2386,76 @@ mod tests {
             0,
         );
         assert_eq!(result.err(), Some(DeviceCodeError::InvalidPrompt));
+    }
+
+    #[test]
+    fn device_code_flow_requires_strict_https_verification_uris() {
+        for uri in [
+            "http://auth.example.org/device",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "not-a-url",
+            "https://",
+            "https://auth.example.org:0/device",
+            "https://user:pass@auth.example.org/device",
+            "https://auth.example.org/device#fragment",
+            "https://auth.example.org/dev ice",
+            "https://auth.example.org/device?user_code=ABCD",
+        ] {
+            let result = DeviceCodeFlow::new(
+                uri.into(),
+                None,
+                "ABCD-EFGH".into(),
+                "internal-device-code-secret".into(),
+                30_000,
+                None,
+                0,
+            );
+            assert_eq!(
+                result.err(),
+                Some(DeviceCodeError::InvalidPrompt),
+                "verification_uri {uri:?} must be rejected"
+            );
+        }
+        for uri in [
+            "http://auth.example.org/device?user_code=ABCD",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "not-a-url",
+            "https://",
+            "https://user:pass@auth.example.org/device?user_code=ABCD",
+            "https://auth.example.org/device?user_code=ABCD#fragment",
+            "https://auth.example.org/device?user code=ABCD",
+        ] {
+            let result = DeviceCodeFlow::new(
+                "https://auth.example.org/device".into(),
+                Some(uri.into()),
+                "ABCD-EFGH".into(),
+                "internal-device-code-secret".into(),
+                30_000,
+                None,
+                0,
+            );
+            assert_eq!(
+                result.err(),
+                Some(DeviceCodeError::InvalidPrompt),
+                "verification_uri_complete {uri:?} must be rejected"
+            );
+        }
+        let complete =
+            "https://auth.example.org/device?user_code=ABCD-EFGH&login_hint=alice@example.org";
+        let flow = DeviceCodeFlow::new(
+            "https://auth.example.org/device".into(),
+            Some(complete.into()),
+            "ABCD-EFGH".into(),
+            "internal-device-code-secret".into(),
+            30_000,
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(flow.verification_uri(), "https://auth.example.org/device");
+        assert_eq!(flow.verification_uri_complete(), Some(complete));
     }
 
     #[test]

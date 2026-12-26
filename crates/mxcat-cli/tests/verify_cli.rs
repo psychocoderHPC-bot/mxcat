@@ -7,6 +7,7 @@ mod common;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -184,6 +185,7 @@ enum VerifyMode {
     InteractivePrompt,
     ImmediateCompletion,
     PromptReady,
+    RepeatedPrompt,
 }
 
 struct VerifyServerState {
@@ -311,7 +313,8 @@ fn spawn_fake_verify_server_with_mode(
                             | VerifyMode::StoreLockedPoll
                             | VerifyMode::InteractivePrompt
                             | VerifyMode::ImmediateCompletion
-                            | VerifyMode::PromptReady => IpcResponse::Ok {
+                            | VerifyMode::PromptReady
+                            | VerifyMode::RepeatedPrompt => IpcResponse::Ok {
                                 result: IpcResult::VerifyWaiting {
                                     device,
                                     state: "requested".into(),
@@ -329,7 +332,8 @@ fn spawn_fake_verify_server_with_mode(
                             | VerifyMode::StoreLockedPoll
                             | VerifyMode::InteractivePrompt
                             | VerifyMode::ImmediateCompletion
-                            | VerifyMode::PromptReady => IpcResponse::Ok {
+                            | VerifyMode::PromptReady
+                            | VerifyMode::RepeatedPrompt => IpcResponse::Ok {
                                 result: IpcResult::Unlocked {
                                     user: None,
                                     device: None,
@@ -360,6 +364,14 @@ fn spawn_fake_verify_server_with_mode(
                             } else if matches!(mode, VerifyMode::PromptReady) {
                                 IpcResponse::Ok {
                                     result: IpcResult::VerifyPromptReady { device },
+                                }
+                            } else if matches!(mode, VerifyMode::RepeatedPrompt) {
+                                IpcResponse::Ok {
+                                    result: IpcResult::VerifyPrompt {
+                                        device,
+                                        emojis: sample_emojis(),
+                                        decimals: vec![12345, 54321, 11111],
+                                    },
                                 }
                             } else if matches!(
                                 mode,
@@ -426,7 +438,10 @@ fn spawn_fake_verify_server_with_mode(
                                         ),
                                     }
                                 }
-                            } else if matches!(mode, VerifyMode::InteractivePrompt) {
+                            } else if matches!(
+                                mode,
+                                VerifyMode::InteractivePrompt | VerifyMode::RepeatedPrompt
+                            ) {
                                 if confirm {
                                     IpcResponse::Ok {
                                         result: IpcResult::VerifyWaiting {
@@ -517,6 +532,38 @@ fn verify_cli_json_waiting_and_completion_flow_has_no_symbols_or_auto_confirm() 
     assert_eq!(guard.include_symbols.len(), 2);
     drop(guard);
     server.abort();
+}
+
+#[test]
+fn verify_cli_broken_stdout_on_waiting_stops_without_polling() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) = spawn_fake_verify_server(&rt, &env, "default");
+    let mut command = Command::new(mxcat_bin());
+    env.configure_command(&mut command);
+    let output = command
+        .args(["--json", "verify", "--device", "ELEMENT_DEVICE"])
+        .stdin(Stdio::null())
+        .stdout(broken_stdout_stdio())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mxcat")
+        .wait_with_output()
+        .expect("wait mxcat");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        output_text(&output).1
+    );
+    let (stdout, stderr) = output_text(&output);
+    assert!(stdout.is_empty(), "stdout: {stdout}");
+    assert!(stderr.is_empty(), "stderr: {stderr}");
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.polls, 0, "broken verify waiting output must not poll");
+    drop(guard);
+    server.abort();
+    let _ = std::fs::remove_file(socket);
 }
 
 #[test]
@@ -708,6 +755,52 @@ fn verify_cli_pty_immediate_done_response_completes_without_another_poll() {
     assert_eq!(
         guard.polls, 1,
         "immediate VerifyCompleted must not poll again"
+    );
+    drop(guard);
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn verify_cli_pty_repeated_prompt_after_confirmation_fails_closed() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_verify_server_with_mode(&rt, &env, "default", VerifyMode::RepeatedPrompt);
+    let mut session = PtySession::spawn(
+        &env,
+        &["--json", "verify", "--device", "ELEMENT_DEVICE"],
+        &[],
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            session.output_text().contains("Matches the other device?")
+        }),
+        "SAS prompt was not rendered on the controlling terminal: {}",
+        session.output_text()
+    );
+    session.write_input("y\n");
+    let result = session.finish(Duration::from_secs(5));
+    assert_eq!(result.status, Some(10), "output: {}", result.output);
+    assert!(
+        result.echo_enabled_after,
+        "terminal echo was not restored after repeated prompt failure"
+    );
+    assert!(
+        result.output.contains("VERIFICATION_UNSUPPORTED"),
+        "missing repeated prompt error: {}",
+        result.output
+    );
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.responds, 1);
+    assert_eq!(guard.confirmations, vec![true]);
+    assert_eq!(
+        guard.cancels, 1,
+        "repeated prompt must cancel active verification"
+    );
+    assert_eq!(
+        guard.polls, 2,
+        "repeated prompt must not tight-loop polling"
     );
     drop(guard);
     server.abort();

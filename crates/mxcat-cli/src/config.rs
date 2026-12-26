@@ -610,25 +610,23 @@ fn load_config_file(
     explicit: bool,
     profile: &str,
 ) -> Result<(PartialSettings, bool), ConfigError> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if explicit {
+    let text = if explicit {
+        read_explicit_config_file(path)?
+    } else {
+        match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((PartialSettings::default(), false));
+            }
+            Err(error) => {
                 return Err(ConfigError::new(
-                    CONFIG_NOT_FOUND,
-                    format!("configuration file {} does not exist", path.display()),
+                    CONFIG_INVALID,
+                    format!(
+                        "failed to read configuration file {}: {error}",
+                        path.display()
+                    ),
                 ));
             }
-            return Ok((PartialSettings::default(), false));
-        }
-        Err(error) => {
-            return Err(ConfigError::new(
-                CONFIG_INVALID,
-                format!(
-                    "failed to read configuration file {}: {error}",
-                    path.display()
-                ),
-            ));
         }
     };
     let table: toml::Table = text
@@ -636,6 +634,41 @@ fn load_config_file(
         .map_err(|error| format_toml_error(path, &text, &error))?;
     let settings = parse_config_table(&table, profile)?;
     Ok((settings, true))
+}
+
+fn read_explicit_config_file(path: &Path) -> Result<String, ConfigError> {
+    let mut file = match mxcat_runtime::open_private_read(path) {
+        Ok(Some(file)) => file,
+        Ok(None) => {
+            return Err(ConfigError::new(
+                CONFIG_NOT_FOUND,
+                format!("configuration file {} does not exist", path.display()),
+            ));
+        }
+        Err(error) => {
+            return Err(ConfigError::new(
+                CONFIG_INVALID,
+                format!(
+                    "explicit configuration file {} must be a private 0600 regular file owned by the current user with no symlink: {error}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    let mut text = String::new();
+    {
+        use std::io::Read;
+        file.read_to_string(&mut text).map_err(|error| {
+            ConfigError::new(
+                CONFIG_INVALID,
+                format!(
+                    "failed to read configuration file {}: {error}",
+                    path.display()
+                ),
+            )
+        })?;
+    }
+    Ok(text)
 }
 
 fn format_toml_error(path: &Path, text: &str, error: &toml::de::Error) -> ConfigError {

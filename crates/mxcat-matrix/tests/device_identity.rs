@@ -142,3 +142,54 @@ fn reinstall_same_display_name_needs_new_approval_and_key_change_resets_approval
     };
     assert!(approval_only.cancels_attempts());
 }
+
+#[test]
+fn update_device_treats_key_additions_and_removals_as_key_changes() {
+    let mut directory = DeviceDirectory::new();
+    let added_id = device("PEER-KEY-ADDED");
+    let added_key = key("curve-key-added");
+    directory.update_device(added_id.clone(), None, None, false, false);
+    let epoch_before = directory.epoch();
+    let added =
+        directory.update_device(added_id.clone(), None, Some(added_key.clone()), true, false);
+    assert!(added.key_changed);
+    assert!(added.verification_reset);
+    assert!(added.cancels_attempts());
+    assert!(added.epoch > epoch_before);
+    assert_eq!(
+        directory.get(&added_id).unwrap().verification,
+        VerificationState::Reset
+    );
+    assert_eq!(
+        directory.get(&added_id).unwrap().approval,
+        ApprovalState::None
+    );
+
+    let removed_id = device("PEER-KEY-REMOVED");
+    let removed_key = key("curve-key-removed");
+    directory.update_device(
+        removed_id.clone(),
+        None,
+        Some(removed_key.clone()),
+        false,
+        false,
+    );
+    directory
+        .mark_verified(&removed_id, &removed_key, true)
+        .unwrap();
+    directory
+        .trust_device(&removed_id, &removed_key, 10)
+        .unwrap();
+    assert!(directory.is_approved_with_key(&removed_id, &removed_key));
+    let removed = directory.update_device(removed_id.clone(), None, None, false, false);
+    assert!(removed.key_changed);
+    assert!(removed.verification_reset);
+    assert!(removed.approval_removed);
+    assert!(removed.cancels_attempts());
+    let record = directory.get(&removed_id).unwrap();
+    assert!(record.key.is_none());
+    assert!(record.pinned_key.is_none());
+    assert_eq!(record.approval, ApprovalState::None);
+    assert_eq!(record.verification, VerificationState::Reset);
+    assert!(!directory.is_approved_with_key(&removed_id, &removed_key));
+}
