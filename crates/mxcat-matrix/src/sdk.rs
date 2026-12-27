@@ -2158,7 +2158,9 @@ async fn complete_oauth_login(
             return Err(stored_room_content_failure(state_dir));
         }
         let session = client.oauth().full_session().ok_or(SdkError::NotLoggedIn)?;
-        if session.user.meta.user_id.as_str() != whoami_user
+        let session_user =
+            UserId::parse(session.user.meta.user_id.as_str()).map_err(SdkError::Identity)?;
+        if session_user != whoami_user
             || whoami_device != Some(session.user.meta.device_id.as_str())
         {
             return Err(SdkError::AccountMismatch);

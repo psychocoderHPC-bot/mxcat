@@ -10359,6 +10359,8 @@ mod tests {
             session_id.clone(),
             SessionEntry {
                 generation,
+                cancel: tokio_util::sync::CancellationToken::new(),
+                pending_totp_denial: Arc::new(Mutex::new(None)),
                 service,
                 peer: core::DeviceId::new("PEER1").expect("peer"),
                 peer_fingerprint: "fp".into(),
