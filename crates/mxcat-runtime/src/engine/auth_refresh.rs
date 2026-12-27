@@ -674,6 +674,17 @@ impl EngineInner {
                 "profile store is locked; passphrase required".into(),
             ));
         }
+        // Hold the shared refresh gate across the backend call and persistence
+        // so Lock cannot drop the store key and temporary unlock/relock guards
+        // cannot relock the store until rotated credentials are written to
+        // disk. Lock order: refresh_gate -> session_restore_lock ->
+        // credential_lock.
+        let _refresh_gate = self.refresh_gate.read().await;
+        if store.is_locked() {
+            return Err(EngineError::StoreLocked(
+                "profile store is locked; passphrase required".into(),
+            ));
+        }
         let initial = self
             .credentials_snapshot_with_epoch()?
             .ok_or_else(|| EngineError::LoginRequired("Matrix login is required".into()))?;

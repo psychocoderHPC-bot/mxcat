@@ -1273,7 +1273,7 @@ async fn terminal_stream_failure_releases_backend_and_other_channels_progress() 
         max_frame_bytes: 4096,
         send_buffer_limit_bytes: 16 * 1024,
         per_stream_queue_bytes: 64 * 1024,
-        per_session_queue_bytes: 256 * 1024,
+        per_session_queue_bytes: 1024 * 1024,
         ..SessionLimits::default()
     };
     let listener_limits = SessionLimits {
@@ -1364,6 +1364,120 @@ async fn terminal_stream_failure_releases_backend_and_other_channels_progress() 
     let _ = bad_accepted.close().await;
     let _ = bad_sender.close().await;
     let _ = accepted2.close().await;
+    let _ = connector.close().await;
+    let _ = listener.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_queue_budget_accounts_for_both_directions() {
+    let limits = SessionLimits {
+        max_open_streams: 4,
+        per_stream_queue_bytes: 4 * 1024,
+        per_session_queue_bytes: 16 * 1024,
+        send_buffer_limit_bytes: 4 * 1024,
+        outbound_queue_frames: 4,
+        receive_queue_frames: 4,
+        receive_queue_bytes: 4 * 1024,
+        max_frame_bytes: 1024,
+        sctp_receive_buffer_bytes: 8 * 1024,
+        credit: CreditConfig {
+            initial_receive_credit: 1024,
+            max_receive_credit: 4 * 1024,
+        },
+        ..SessionLimits::default()
+    };
+    limits
+        .validate()
+        .expect("combined per-stream queue reservation must fit the session budget");
+    let (connector, listener) = connect_pair(limits.clone()).await;
+    let (connector1, listener1) = open_stream_pair(&connector, &listener, 1).await;
+    let (connector2, listener2) = open_stream_pair(&connector, &listener, 2).await;
+    let reservation = limits.per_stream_queue_bytes + limits.receive_queue_bytes;
+    assert_eq!(connector.active_stream_count(), 2);
+    assert_eq!(connector.reserved_stream_bytes(), 2 * reservation);
+    assert_eq!(listener.active_stream_count(), 2);
+    assert_eq!(listener.reserved_stream_bytes(), 2 * reservation);
+
+    let rejected = connector.create_stream_channel(3).await;
+    assert!(
+        matches!(rejected, Err(RtcError::QueueBudgetExhausted)),
+        "third stream must be rejected by the combined session queue budget: {:?}",
+        rejected.as_ref().err()
+    );
+    assert_eq!(connector.active_stream_count(), 2);
+    assert_eq!(connector.reserved_stream_bytes(), 2 * reservation);
+
+    let mut senders = Vec::new();
+    for channel in [&connector1, &listener1, &connector2, &listener2] {
+        let sender_channel = channel.clone();
+        senders.push(tokio::spawn(async move {
+            let frame = [0x5A_u8; 1024];
+            loop {
+                if sender_channel.send(&frame).await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    let connector_channels = [&connector1, &connector2];
+    let listener_channels = [&listener1, &listener2];
+    let aggregate_queued = |channels: &[&mxcat_rtc::Channel]| -> usize {
+        channels
+            .iter()
+            .map(|channel| channel.outbound_reserved_bytes() + channel.inbound_queued_bytes())
+            .sum()
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let connector_queued = aggregate_queued(&connector_channels);
+        let listener_queued = aggregate_queued(&listener_channels);
+        assert!(
+            connector_queued <= limits.per_session_queue_bytes,
+            "connector aggregate queued bytes {connector_queued} exceed session budget {}",
+            limits.per_session_queue_bytes
+        );
+        assert!(
+            listener_queued <= limits.per_session_queue_bytes,
+            "listener aggregate queued bytes {listener_queued} exceed session budget {}",
+            limits.per_session_queue_bytes
+        );
+        let filled = connector_channels
+            .iter()
+            .chain(listener_channels.iter())
+            .all(|channel| {
+                channel.outbound_reserved_bytes() == limits.per_stream_queue_bytes
+                    && channel.inbound_queued_bytes() == limits.receive_queue_bytes
+            });
+        if filled {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both directions never filled the bounded queues: connector_queued={connector_queued} listener_queued={listener_queued}"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(
+        aggregate_queued(&connector_channels),
+        limits.per_session_queue_bytes
+    );
+    assert_eq!(
+        aggregate_queued(&listener_channels),
+        limits.per_session_queue_bytes
+    );
+
+    for sender in &senders {
+        sender.abort();
+    }
+    for sender in senders {
+        let _ = sender.await;
+    }
+    let _ = connector1.close().await;
+    let _ = listener1.close().await;
+    let _ = connector2.close().await;
+    let _ = listener2.close().await;
     let _ = connector.close().await;
     let _ = listener.close().await;
 }

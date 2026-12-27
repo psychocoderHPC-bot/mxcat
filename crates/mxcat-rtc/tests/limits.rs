@@ -149,6 +149,14 @@ fn session_cross_field_limits_are_validated() {
     assert_eq!(limits.validate(), Err(ConfigError::PerStreamExceedsSession));
 
     let limits = SessionLimits {
+        per_stream_queue_bytes: 128 * 1024,
+        receive_queue_bytes: 256 * 1024,
+        per_session_queue_bytes: 256 * 1024,
+        ..SessionLimits::default()
+    };
+    assert_eq!(limits.validate(), Err(ConfigError::PerStreamExceedsSession));
+
+    let limits = SessionLimits {
         per_session_queue_bytes: 65 * 1024 * 1024,
         ..SessionLimits::default()
     };

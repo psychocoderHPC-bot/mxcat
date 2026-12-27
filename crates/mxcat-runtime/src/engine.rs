@@ -634,9 +634,10 @@ pub struct EngineInner {
     /// Such commands hold a shared read guard for their full operation; Lock
     /// takes the exclusive write guard before lifecycle/login cleanup and
     /// store locking. Lock order: operation_lock -> lifecycle_lock ->
-    /// login_start_lock -> credential_lock -> totp_policy_lock -> store/TOTP
-    /// inner locks. Commands allowed while locked do not take this guard and
-    /// use their existing narrower serialization.
+    /// login_start_lock -> refresh_gate -> session_restore_lock ->
+    /// credential_lock -> totp_policy_lock -> ProfileStateStore operation
+    /// lock / TOTP inner locks. Commands allowed while locked do not take this
+    /// guard and use their existing narrower serialization.
     pub(crate) operation_lock: tokio::sync::RwLock<()>,
     pub(crate) shutdown_token: CancellationToken,
     actor_tx: Mutex<Option<mpsc::Sender<actor::ActorMsg>>>,
@@ -645,16 +646,21 @@ pub struct EngineInner {
     /// Serializes binding/policy/lifecycle changes (bind, unbind, implicit
     /// listener binding, listener start, Lock cleanup) so an active service
     /// cannot be rebound or unbound while a listener is starting or running.
-    /// Lock order: lifecycle_lock -> session_restore_lock -> credential_lock ->
-    /// totp_policy_lock -> ProfileStateStore operation lock / TOTP inner locks;
-    /// session_restore_lock -> credential_lock -> approval_gate. Unlock
-    /// key-store changes take credential_lock (not lifecycle_lock) and its
-    /// restore section takes session_restore_lock -> credential_lock. Lock
-    /// takes session_restore_lock -> credential_lock around store.lock so it
-    /// serializes with refresh persistence; never acquire these locks in
-    /// reverse. Login holds login_start_lock then credential_lock around its
-    /// store.unlock. The ProfileStateStore operation lock is a leaf: never
-    /// acquire engine locks while holding it.
+    /// Lock order: operation_lock -> lifecycle_lock -> login_start_lock ->
+    /// refresh_gate -> session_restore_lock -> credential_lock ->
+    /// totp_policy_lock -> ProfileStateStore operation lock / TOTP inner
+    /// locks; session_restore_lock -> credential_lock -> approval_gate.
+    /// Unlock key-store changes take credential_lock (not lifecycle_lock or
+    /// login_start_lock) and its restore section takes session_restore_lock ->
+    /// credential_lock. Login holds login_start_lock -> refresh_gate ->
+    /// credential_lock around its store.unlock. Lock takes refresh_gate
+    /// (exclusive) then session_restore_lock -> credential_lock ->
+    /// totp_policy_lock around store.lock and TOTP lock, and temporary
+    /// unlock/relock paths hold the refresh_gate writer from before
+    /// store.unlock through store.lock so refresh cannot rotate credentials
+    /// across a relock; never acquire these locks in reverse. The
+    /// ProfileStateStore operation lock is a leaf: never acquire engine locks
+    /// while holding it.
     pub(crate) lifecycle_lock: tokio::sync::Mutex<()>,
     /// Active local listener/connector job names registered under the
     /// lifecycle lock so bind/unbind active checks include local jobs.
@@ -685,6 +691,22 @@ pub struct EngineInner {
     /// against a session generation that a restore is replacing. Order this
     /// lock before `credential_lock` when both are held (never the reverse).
     pub(crate) session_restore_lock: CredentialLock,
+    /// Serializes automatic refresh persistence (shared) with Lock's store key
+    /// drop and temporary unlock/relock sections (exclusive). Refresh holds
+    /// the reader across the backend call and persistence; Lock and the
+    /// login/unlock relock guards hold the writer so an in-flight refresh
+    /// finishes and persists its rotated credentials before the key is
+    /// dropped, and no refresh starts while a temporary unlock will relock.
+    /// Acquire after operation_lock/lifecycle_lock/login_start_lock when
+    /// those are held and before session_restore_lock/credential_lock (never
+    /// while holding either).
+    pub(crate) refresh_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Number of Unlock commands currently past refresh-gate acquisition.
+    /// Login failure/cancellation relock waits for these to finish before
+    /// deciding whether to lock the key store, so an in-flight unlock cannot
+    /// have its snapshot invalidated by a concurrent relock.
+    unlock_active: AtomicUsize,
+    unlock_idle: tokio::sync::Notify,
     pub(crate) refresh_wakeup: tokio::sync::Notify,
     pub(crate) verification_timeout_ms: u64,
     /// Serializes backend verification commits and their local trust
@@ -781,20 +803,14 @@ pub(crate) fn credential_snapshot_unchanged(
     }
 }
 
-/// Validate credentials rotated by a restore-time OAuth refresh before they
-/// are persisted and installed under the credential lock.
-pub(crate) fn prepare_refreshed_restore_credentials(
+/// Validate credentials rotated by a restore-time OAuth refresh against the
+/// original stored account/device/homeserver and required OAuth session.
+pub(crate) fn validate_refreshed_restore_credentials(
     inner: &EngineInner,
     original: &StoredCredentials,
     mut refreshed: StoredCredentials,
-    session: Option<&backend::InstalledSession>,
     now_ms: u64,
 ) -> Result<StoredCredentials, EngineError> {
-    let Some(session) = session else {
-        return Err(EngineError::LoginRequired(
-            "restored session refresh had no installed backend session; login required".into(),
-        ));
-    };
     if refreshed.user_id != original.user_id
         || refreshed.device_id != original.device_id
         || !homeserver_urls_equal(&refreshed.homeserver, &original.homeserver)
@@ -804,6 +820,26 @@ pub(crate) fn prepare_refreshed_restore_credentials(
             "restored session refresh changed account, device or homeserver; login required".into(),
         ));
     }
+    inner.stamp_credentials_expiry(&mut refreshed, now_ms);
+    refreshed.validate().map_err(EngineError::Storage)?;
+    Ok(refreshed)
+}
+
+/// Validate credentials rotated by a restore-time OAuth refresh before they
+/// are persisted and installed under the credential lock.
+pub(crate) fn prepare_refreshed_restore_credentials(
+    inner: &EngineInner,
+    original: &StoredCredentials,
+    refreshed: StoredCredentials,
+    session: Option<&backend::InstalledSession>,
+    now_ms: u64,
+) -> Result<StoredCredentials, EngineError> {
+    let Some(session) = session else {
+        return Err(EngineError::LoginRequired(
+            "restored session refresh had no installed backend session; login required".into(),
+        ));
+    };
+    let refreshed = validate_refreshed_restore_credentials(inner, original, refreshed, now_ms)?;
     if session.identity.user_id != refreshed.user_id
         || session.identity.device_id != refreshed.device_id
     {
@@ -811,8 +847,6 @@ pub(crate) fn prepare_refreshed_restore_credentials(
             "restored session refresh does not match the installed backend session".into(),
         ));
     }
-    inner.stamp_credentials_expiry(&mut refreshed, now_ms);
-    refreshed.validate().map_err(EngineError::Storage)?;
     Ok(refreshed)
 }
 
@@ -824,25 +858,15 @@ pub(crate) async fn persist_refreshed_restore_on_failure(
     store: Option<&dyn StateStore>,
     snapshot: &CredentialStateSnapshot,
     original: &StoredCredentials,
-    mut refreshed: StoredCredentials,
+    refreshed: StoredCredentials,
     now_ms: u64,
 ) -> Result<CredentialStateSnapshot, EngineError> {
-    if refreshed.user_id != original.user_id
-        || refreshed.device_id != original.device_id
-        || !homeserver_urls_equal(&refreshed.homeserver, &original.homeserver)
-        || !refreshed.has_oauth_session()
-    {
-        return Err(EngineError::LoginAccountMismatch(
-            "restored session refresh changed account, device or homeserver; login required".into(),
-        ));
-    }
+    let refreshed = validate_refreshed_restore_credentials(inner, original, refreshed, now_ms)?;
     let Some(store) = store else {
         return Err(EngineError::Storage(StoreError::InvalidMetadata(
             "profile store unavailable",
         )));
     };
-    inner.stamp_credentials_expiry(&mut refreshed, now_ms);
-    refreshed.validate().map_err(EngineError::Storage)?;
     let _credential = inner.credential_lock.lock().await;
     let _operation = inner.approval_gate.lock_raw().await;
     let mut auth = inner.auth.lock().expect("auth mutex poisoned");
@@ -874,6 +898,32 @@ pub(crate) fn homeserver_urls_equal(left: &str, right: &str) -> bool {
 impl EngineInner {
     pub(crate) fn now_ms(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    pub(crate) fn begin_unlock_activity(&self) {
+        self.unlock_active.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn end_unlock_activity(&self) {
+        if self.unlock_active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.unlock_idle.notify_waiters();
+        }
+    }
+
+    pub(crate) fn has_active_unlock(&self) -> bool {
+        self.unlock_active.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) async fn wait_for_unlocks_idle(&self) {
+        loop {
+            let notified = self.unlock_idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.has_active_unlock() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub(crate) fn totp_now_mono_ms(&self) -> u64 {
@@ -1402,6 +1452,9 @@ impl RuntimeEngine {
             store: Arc::new(Mutex::new(None)),
             credential_lock: CredentialLock::new(),
             session_restore_lock: CredentialLock::new(),
+            refresh_gate: Arc::new(tokio::sync::RwLock::new(())),
+            unlock_active: AtomicUsize::new(0),
+            unlock_idle: tokio::sync::Notify::new(),
             refresh_wakeup: tokio::sync::Notify::new(),
             verification_timeout_ms: u64::try_from(verification_timeout.as_millis())
                 .unwrap_or(u64::MAX)

@@ -25,6 +25,9 @@ use crate::store::{
 
 /// Maximum pending delegated enrollment requests.
 pub const MAX_PENDING_APPROVALS: usize = 16;
+/// Maximum tracked outgoing access requests. Oldest entries are evicted when
+/// the bound is reached and all entries expire with the enrollment TTL.
+pub const MAX_OUTGOING_REQUESTS: usize = MAX_PENDING_APPROVALS;
 /// Enrollment request expiry (120 s).
 pub const ENROLLMENT_EXPIRY_MS: u64 = 120_000;
 /// Rate limit window for enrollment requests (60 s).
@@ -172,6 +175,9 @@ pub struct AuthState {
     enrollment_seen: BTreeMap<(String, String, String), u64>,
     /// Outgoing access request message ids mapped to their target device.
     pub outgoing_requests: BTreeMap<String, String>,
+    /// Creation wall time for each outgoing access request, bounded together
+    /// with `outgoing_requests`.
+    outgoing_request_times: BTreeMap<String, u64>,
     /// Last restored or refreshed device error, for diagnostics only.
     pub restore_complete: bool,
     /// Monotonic generation bumped on any trust-relevant directory,
@@ -215,6 +221,7 @@ impl AuthState {
             enrollment_rates: BTreeMap::new(),
             enrollment_seen: BTreeMap::new(),
             outgoing_requests: BTreeMap::new(),
+            outgoing_request_times: BTreeMap::new(),
             restore_complete: false,
             trust_epoch: 0,
             device_trust_generations: BTreeMap::new(),
@@ -351,6 +358,7 @@ impl AuthState {
         self.enrollment_rates.clear();
         self.enrollment_seen.clear();
         self.outgoing_requests.clear();
+        self.outgoing_request_times.clear();
         self.boot_generation = now_ms().max(1);
         self.own_identity = None;
         self.own_session_generation = None;
@@ -449,6 +457,7 @@ impl AuthState {
         self.pending_requests.clear();
         self.requester_prompts.clear();
         self.outgoing_requests.clear();
+        self.outgoing_request_times.clear();
         self.enrollment_rates.clear();
     }
 
@@ -1275,6 +1284,7 @@ impl AuthState {
         }
 
         let cancelled = self.cancel_pending_for_revoked(revoked);
+        self.retain_outgoing_request_times();
 
         for pending in &cancelled {
             self.audit_log
@@ -1498,7 +1508,64 @@ impl AuthState {
         Ok(())
     }
 
-    /// Remove expired pending approval requests and requester prompts.
+    /// Record an outgoing access request with its creation timestamp.
+    pub fn insert_outgoing_request(&mut self, request_id: String, target: String, now: u64) {
+        self.prune_outgoing_requests(now);
+        while self.outgoing_requests.len() >= MAX_OUTGOING_REQUESTS {
+            let Some(oldest_id) = self
+                .outgoing_requests
+                .keys()
+                .min_by_key(|id| {
+                    self.outgoing_request_times
+                        .get(*id)
+                        .copied()
+                        .unwrap_or_default()
+                })
+                .cloned()
+            else {
+                break;
+            };
+            self.remove_outgoing_request(&oldest_id);
+        }
+        self.outgoing_request_times.insert(request_id.clone(), now);
+        self.outgoing_requests.insert(request_id, target);
+    }
+
+    /// Remove one outgoing access request by id.
+    pub fn remove_outgoing_request(&mut self, request_id: &str) -> Option<String> {
+        self.outgoing_request_times.remove(request_id);
+        self.outgoing_requests.remove(request_id)
+    }
+
+    fn retain_outgoing_request_times(&mut self) {
+        let live: BTreeSet<String> = self.outgoing_requests.keys().cloned().collect();
+        self.outgoing_request_times
+            .retain(|request_id, _| live.contains(request_id));
+    }
+
+    fn prune_outgoing_requests(&mut self, now: u64) -> usize {
+        let expired: Vec<String> = self
+            .outgoing_requests
+            .keys()
+            .filter(|request_id| {
+                self.outgoing_request_times
+                    .get(*request_id)
+                    .is_none_or(|created| now >= created.saturating_add(ENROLLMENT_EXPIRY_MS))
+            })
+            .cloned()
+            .collect();
+        let mut removed = 0;
+        for request_id in expired {
+            if self.remove_outgoing_request(&request_id).is_some() {
+                removed += 1;
+            }
+        }
+        self.retain_outgoing_request_times();
+        removed
+    }
+
+    /// Remove expired pending approval requests, requester prompts and
+    /// unmatched outgoing access requests.
     pub fn sweep_pending(&mut self, now: u64) -> usize {
         let expired_requests: Vec<String> = self
             .pending_requests
@@ -1519,8 +1586,9 @@ impl AuthState {
         for request_id in &expired_prompts {
             self.requester_prompts.remove(request_id);
             self.mark_closed(request_id, "expired");
+            self.remove_outgoing_request(request_id);
         }
-        expired_requests.len() + expired_prompts.len()
+        expired_requests.len() + expired_prompts.len() + self.prune_outgoing_requests(now)
     }
 
     /// Directory display label for a local device ID when known.
@@ -3060,6 +3128,41 @@ mod tests {
         }
         assert!(state.admit_enrollment_request("R", 1_000).is_err());
         assert!(state.admit_enrollment_request("R", 61_000).is_ok());
+    }
+
+    #[test]
+    fn outgoing_requests_expire_after_enrollment_ttl_and_prompt_expiry() {
+        let mut state = AuthState::new();
+        state.boot_generation = 7;
+        state.insert_outgoing_request("out-ttl".into(), "PEER".into(), 1_000);
+        assert!(state.outgoing_requests.contains_key("out-ttl"));
+        let expired = state.sweep_pending(1_000 + ENROLLMENT_EXPIRY_MS);
+        assert!(expired >= 1);
+        assert!(!state.outgoing_requests.contains_key("out-ttl"));
+
+        let mut prompt = pending("WORK");
+        prompt.request_id = "out-prompt".into();
+        prompt.expires_at_ms = 1_000 + ENROLLMENT_EXPIRY_MS;
+        state.insert_outgoing_request("out-prompt".into(), "LISTENER".into(), 1_000);
+        state
+            .insert_received_prompt(prompt, true)
+            .expect("insert requester prompt");
+        state.sweep_pending(1_000 + ENROLLMENT_EXPIRY_MS);
+        assert!(!state.requester_prompts.contains_key("out-prompt"));
+        assert!(
+            !state.outgoing_requests.contains_key("out-prompt"),
+            "prompt expiry must remove the matching outgoing request"
+        );
+
+        for index in 0..(MAX_OUTGOING_REQUESTS + 8) {
+            state.insert_outgoing_request(format!("out-{index}"), "PEER".into(), 2_000);
+        }
+        assert!(
+            state.outgoing_requests.len() <= MAX_OUTGOING_REQUESTS,
+            "outgoing request state must stay bounded"
+        );
+        state.sweep_pending(2_000 + ENROLLMENT_EXPIRY_MS);
+        assert!(state.outgoing_requests.is_empty());
     }
 
     #[test]

@@ -128,6 +128,7 @@ struct MockState {
     restore_failures: VecDeque<String>,
     restore_error_refreshed_failures: VecDeque<(EngineError, StoredCredentials)>,
     restore_refresh_failures: VecDeque<(String, StoredCredentials)>,
+    restore_terminal_refresh_failures: VecDeque<(String, StoredCredentials)>,
     restore_refreshed: VecDeque<Option<StoredCredentials>>,
     poll_failures: VecDeque<String>,
     start_gates: VecDeque<LoginBlock>,
@@ -174,6 +175,7 @@ impl MockLoginBackend {
                 restore_failures: VecDeque::new(),
                 restore_error_refreshed_failures: VecDeque::new(),
                 restore_refresh_failures: VecDeque::new(),
+                restore_terminal_refresh_failures: VecDeque::new(),
                 restore_refreshed: VecDeque::new(),
                 poll_failures: VecDeque::new(),
                 start_gates: VecDeque::new(),
@@ -321,6 +323,18 @@ impl MockLoginBackend {
             .unwrap()
             .restore_error_refreshed_failures
             .push_back((error, credentials));
+    }
+
+    fn fail_next_restore_login_required_with_refreshed(
+        &self,
+        message: &str,
+        credentials: StoredCredentials,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .restore_terminal_refresh_failures
+            .push_back((message.to_owned(), credentials));
     }
 
     fn fail_next_poll(&self, message: &str) {
@@ -581,6 +595,14 @@ impl MatrixBackend for MockLoginBackend {
                 if let Some((message, refreshed)) = guard.restore_refresh_failures.pop_front() {
                     return Err(RestoreFailure {
                         error: EngineError::Network(message),
+                        refreshed_credentials: Some(refreshed),
+                    });
+                }
+                if let Some((message, refreshed)) =
+                    guard.restore_terminal_refresh_failures.pop_front()
+                {
+                    return Err(RestoreFailure {
+                        error: EngineError::LoginRequired(message),
                         refreshed_credentials: Some(refreshed),
                     });
                 }
@@ -5128,7 +5150,7 @@ async fn locked_logout_deletes_credentials_and_restart_cannot_restore() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn locked_successful_refresh_preserves_and_rotates_credentials_on_unlock() {
+async fn locked_successful_refresh_persists_rotated_credentials_before_lock() {
     let mut fx = start_seeded_fixture(
         "locked-successful-refresh",
         ApprovalState::empty(),
@@ -5151,24 +5173,44 @@ async fn locked_successful_refresh_preserves_and_rotates_credentials_on_unlock()
     let ctx = fx.context();
     let refresh_task = tokio::spawn(async move { engine.refresh_session(&ctx).await });
     assert!(gate.wait_entered(Duration::from_secs(3)).await);
-    let locked = fx
-        .client
-        .call(IpcRequest::Lock)
-        .await
-        .expect("lock profile");
-    assert!(matches!(locked, IpcResult::Locked));
-    assert!(fx.store.is_locked());
+    let lock_paths = fx.paths.clone();
+    let lock_task = tokio::spawn(async move {
+        let mut client = ready_client(&lock_paths).await;
+        client.call(IpcRequest::Lock).await
+    });
     gate.release();
-    let error = refresh_task
+    let refreshed = refresh_task
         .await
         .expect("refresh join")
-        .expect_err("successful refresh while locked must pause");
-    assert!(matches!(error, EngineError::StoreLocked(_)), "{error:?}");
+        .expect("successful refresh must persist before lock key drop");
+    assert_eq!(refreshed.access_token.expose(), "REFRESHED-TOKEN");
+    let locked = lock_task.await.expect("lock join").expect("lock profile");
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(fx.store.is_locked());
     assert!(
         fx.paths.profile_state_dir.join("credentials.enc").exists(),
         "locked successful refresh must preserve credentials.enc"
     );
-    assert!(fx.store.is_locked());
+    // A fresh store reader proves the rotated single-use token is already on
+    // disk while the daemon is locked, so a daemon exit/restart cannot lose it.
+    let persisted_store = ProfileStateStore::open(
+        &fx.paths,
+        Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+    )
+    .expect("reopen store while daemon locked");
+    persisted_store
+        .unlock("passphrase")
+        .expect("unlock disk copy");
+    let persisted = persisted_store
+        .load_credentials()
+        .expect("load persisted credentials")
+        .expect("rotated credentials persisted before lock");
+    assert_eq!(persisted.access_token.expose(), "REFRESHED-TOKEN");
+    assert_eq!(
+        persisted.refresh_token.as_ref().map(SecretText::expose),
+        Some("ROTATED-REFRESH-TOKEN")
+    );
+    drop(persisted_store);
     assert!(fx.backend.live_session().is_some());
     assert_eq!(fx.backend.discard_calls(), 0);
     assert!(matches!(
@@ -5191,7 +5233,7 @@ async fn locked_successful_refresh_preserves_and_rotates_credentials_on_unlock()
         .store
         .load_credentials()
         .expect("load stored credentials")
-        .expect("pending refreshed credentials persisted on unlock");
+        .expect("persisted refreshed credentials");
     assert_eq!(stored.access_token.expose(), "REFRESHED-TOKEN");
     assert_eq!(
         stored.refresh_token.as_ref().map(SecretText::expose),
@@ -5203,7 +5245,7 @@ async fn locked_successful_refresh_preserves_and_rotates_credentials_on_unlock()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn locked_terminal_refresh_deletes_credentials_and_restart_cannot_restore() {
-    let mut fx = start_seeded_fixture(
+    let fx = start_seeded_fixture(
         "locked-terminal-refresh",
         ApprovalState::empty(),
         Vec::new(),
@@ -5218,19 +5260,19 @@ async fn locked_terminal_refresh_deletes_credentials_and_restart_cannot_restore(
     let ctx = fx.context();
     let refresh_task = tokio::spawn(async move { engine.refresh_session(&ctx).await });
     assert!(gate.wait_entered(Duration::from_secs(3)).await);
-    let locked = fx
-        .client
-        .call(IpcRequest::Lock)
-        .await
-        .expect("lock profile");
-    assert!(matches!(locked, IpcResult::Locked));
-    assert!(fx.store.is_locked());
+    let lock_paths = fx.paths.clone();
+    let lock_task = tokio::spawn(async move {
+        let mut client = ready_client(&lock_paths).await;
+        client.call(IpcRequest::Lock).await
+    });
     gate.release();
     let error = refresh_task
         .await
         .expect("refresh join")
-        .expect_err("terminal refresh after lock fails closed");
+        .expect_err("terminal refresh before lock fails closed");
     assert!(matches!(error, EngineError::LoginRequired(_)));
+    let locked = lock_task.await.expect("lock join").expect("lock profile");
+    assert!(matches!(locked, IpcResult::Locked));
     assert!(
         !fx.paths.profile_state_dir.join("credentials.enc").exists(),
         "locked terminal refresh must unlink credentials.enc"
@@ -5490,6 +5532,72 @@ async fn restore_time_refresh_failure_persists_rotated_credentials_for_retry() {
     let report = handle.await.expect("daemon join").expect("daemon result");
     assert_eq!(report.remaining_tasks, 0);
     assert!(wait_socket_gone(&paths).await);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlock_restore_terminal_failure_with_rotated_credentials_clears_credentials() {
+    let env = EngineEnv::new("unlock-restore-terminal-refresh-clear");
+    let paths = env.paths("default");
+    {
+        let seed = ProfileStateStore::open(
+            &paths,
+            Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+        )
+        .expect("open seed store");
+        seed.unlock("passphrase").expect("unlock seed store");
+        seed.save_credentials(&refreshed_credentials("OLD-RESTORE-TOKEN", 10))
+            .expect("seed credentials");
+    }
+    let store: Arc<dyn StateStore> = Arc::new(
+        ProfileStateStore::open(
+            &paths,
+            Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+        )
+        .expect("reopen locked store"),
+    );
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    backend.fail_next_restore_login_required_with_refreshed(
+        "restored session rejected after refresh",
+        refreshed_credentials("ROTATED-TERMINAL-TOKEN", 20),
+    );
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("daemon config"),
+        engine,
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let error = client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("passphrase"),
+        })
+        .await
+        .expect_err("terminal restore failure with rotated credentials must fail closed");
+    assert_eq!(error.code, "LOGIN_REQUIRED");
+    assert!(
+        store.load_credentials().unwrap().is_none(),
+        "terminal unlock restore failure must clear rotated credentials"
+    );
+    assert!(!paths.profile_state_dir.join("credentials.enc").exists());
+    assert!(backend.live_session().is_none());
+    let devices = client
+        .call(IpcRequest::Devices)
+        .await
+        .expect_err("terminal restore failure leaves no session");
+    assert_eq!(devices.code, "LOGIN_REQUIRED");
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.expect("daemon join").expect("daemon result");
+    assert_eq!(report.remaining_tasks, 0);
     let _ = env;
 }
 
@@ -8435,27 +8543,16 @@ async fn login_failure_relock_preserves_unlock_completed_before_credential_lock(
             })
             .await
     });
-    assert!(
-        fixture
-            .engine
-            .wait_for_credential_lock_waiter(Duration::from_secs(3))
-            .await,
-        "unlock must queue behind login while lock state is captured"
-    );
-    fixture.controlled.release_blocked_is_locked_after_read();
     let unlocked = tokio::time::timeout(Duration::from_secs(5), unlock_task)
         .await
         .expect("unlock join timeout")
         .expect("unlock task")
-        .expect("unlock must succeed before login failure");
+        .expect("unlock must complete while login is blocked before relock");
     assert!(matches!(
         unlocked,
         IpcResult::Unlocked { ref user, .. } if user.as_deref() == Some("@alice:example.org")
     ));
-    assert!(
-        !fixture.store.is_locked(),
-        "accepted unlock must leave the store unlocked"
-    );
+    fixture.controlled.release_blocked_is_locked_after_read();
     start_gate.release();
     let login_error = tokio::time::timeout(Duration::from_secs(5), login_task)
         .await
@@ -8953,6 +9050,142 @@ async fn unlock_rotated_restore_failure_does_not_adopt_concurrent_login_snapshot
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_relogin_account_mismatch_persists_rotated_credentials() {
+    let mut fx = start_seeded_fixture(
+        "reject-restore-refreshed",
+        ApprovalState::empty(),
+        Vec::new(),
+    )
+    .await;
+    let user = "@alice:example.org";
+    fx.backend.set_expected_device("DEV-EXPECTED");
+    fx.backend.push_outcome(success_outcome(
+        user,
+        "DEV-NEW",
+        "https://matrix.example.org",
+        "REJECTED-RELOGIN-TOKEN",
+    ));
+    fx.backend.fail_next_restore_network_with_refreshed(
+        "transient whoami failure after refresh",
+        refreshed_credentials("PRIOR-REFRESHED-TOKEN", 20),
+    );
+    let started = fx
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("passphrase")),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("relogin start");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fx.clock.advance(1_000);
+    let error = fx
+        .client
+        .call(IpcRequest::LoginPoll { login_id })
+        .await
+        .expect_err("rejected relogin with rotated prior credentials");
+    assert_eq!(error.code, "LOGIN_ACCOUNT_MISMATCH");
+    let stored = fx
+        .store
+        .load_credentials()
+        .expect("load credentials")
+        .expect("rotated prior credentials must be persisted");
+    assert_eq!(stored.access_token.expose(), "PRIOR-REFRESHED-TOKEN");
+    assert!(fx.store.load_account_binding().unwrap().is_some());
+    assert!(fx.backend.live_session().is_none());
+    let unlocked = fx
+        .client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("passphrase"),
+        })
+        .await
+        .expect("unlock persists and restores rotated prior credentials");
+    assert!(matches!(
+        unlocked,
+        IpcResult::Unlocked { user: Some(_), .. }
+    ));
+    {
+        let guard = fx.backend.state.lock().unwrap();
+        let restore = guard.restore_requests.last().expect("restore request");
+        assert_eq!(
+            restore.access_token, "PRIOR-REFRESHED-TOKEN",
+            "in-memory auth credentials must match the persisted rotated token"
+        );
+    }
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_relogin_terminal_restore_failure_clears_credentials() {
+    let mut fx = start_seeded_fixture(
+        "reject-restore-terminal",
+        ApprovalState::empty(),
+        Vec::new(),
+    )
+    .await;
+    let user = "@alice:example.org";
+    fx.backend.set_expected_device("DEV-EXPECTED");
+    fx.backend.push_outcome(success_outcome(
+        user,
+        "DEV-NEW",
+        "https://matrix.example.org",
+        "REJECTED-RELOGIN-TOKEN",
+    ));
+    fx.backend.fail_next_restore_login_required_with_refreshed(
+        "prior session is terminally invalid",
+        refreshed_credentials("ROTATED-BUT-TERMINAL", 20),
+    );
+    let started = fx
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("passphrase")),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("relogin start");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fx.clock.advance(1_000);
+    let error = fx
+        .client
+        .call(IpcRequest::LoginPoll { login_id })
+        .await
+        .expect_err("terminal prior restore failure must fail closed");
+    assert_eq!(error.code, "LOGIN_REQUIRED");
+    assert!(
+        fx.store.load_credentials().unwrap().is_none(),
+        "terminal prior restore failure must clear stored credentials"
+    );
+    assert!(
+        fx.store.load_account_binding().unwrap().is_some(),
+        "logout-independent account binding must remain"
+    );
+    assert!(fx.backend.live_session().is_none());
+    let devices = fx
+        .client
+        .call(IpcRequest::Devices)
+        .await
+        .expect_err("failed prior restore leaves no session");
+    assert_eq!(devices.code, "LOGIN_REQUIRED");
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unlock_post_save_binding_failure_clears_refreshed_credentials() {
     let env = EngineEnv::new("unlock-post-save-binding-fail");
     let paths = env.paths("default");
@@ -9392,6 +9625,93 @@ async fn passphrase_login_after_failed_logout_delete_replaces_revoked_credential
             .is_none(),
         "fresh login must clear stale revocation marker"
     );
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_passphrase_login_terminal_restore_failure_relocks_store() {
+    let mut fixture =
+        start_policy_fixture("login-terminal-restore-failure-relock", false, true).await;
+    #[cfg(feature = "totp-v1")]
+    {
+        fixture
+            .client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+            })
+            .await
+            .expect("pre-unlock for TOTP fixture");
+        let now_ms = fixture
+            .clock
+            .now_ms
+            .load(std::sync::atomic::Ordering::SeqCst);
+        init_totp_vault(&mut fixture.client, now_ms).await;
+        fixture
+            .backend
+            .logout()
+            .await
+            .expect("clear pre-unlock mock session");
+        fixture
+            .client
+            .call(IpcRequest::Lock)
+            .await
+            .expect("lock pre-unlocked fixture with initialized TOTP");
+        match fixture
+            .client
+            .call(IpcRequest::TotpList)
+            .await
+            .expect("totp list before failing login")
+        {
+            IpcResult::TotpList { vault_state, .. } => {
+                assert_eq!(vault_state, "locked", "precondition TOTP vault locked")
+            }
+            other => panic!("unexpected list result: {other:?}"),
+        }
+    }
+    fixture.backend.set_sync_success();
+    fixture.backend.set_sync_live_device(Some("DEV-MISMATCH"));
+    fixture
+        .backend
+        .fail_next_restore_login_required("prior session revoked");
+    let error = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: "@alice:example.org".into(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect_err("terminal prior-restore failure must fail login");
+    assert_eq!(error.code, "LOGIN_REQUIRED");
+    assert!(
+        fixture
+            .store
+            .load_credentials()
+            .expect("load credentials")
+            .is_none(),
+        "terminal restore failure must clear credentials"
+    );
+    assert!(
+        !fixture.store.key_material_unlocked(),
+        "failed passphrase login must re-lock key material after cleanup removed credentials"
+    );
+    #[cfg(feature = "totp-v1")]
+    {
+        match fixture
+            .client
+            .call(IpcRequest::TotpList)
+            .await
+            .expect("totp list")
+        {
+            IpcResult::TotpList { vault_state, .. } => assert_eq!(
+                vault_state, "locked",
+                "failed passphrase login must re-lock the TOTP vault"
+            ),
+            other => panic!("unexpected list result: {other:?}"),
+        }
+    }
     stop_fixture(fixture).await;
 }
 

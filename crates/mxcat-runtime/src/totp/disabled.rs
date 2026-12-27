@@ -294,6 +294,7 @@ impl TotpService {
     }
 
     /// Feature-off authorizer creation fails closed.
+    #[allow(dead_code)]
     pub(crate) fn authorizer_for(
         &self,
         _service: &ServiceName,
@@ -304,6 +305,17 @@ impl TotpService {
         if let Some(authorizer) = existing.as_mut() {
             authorizer.invalidate_all();
         }
+        Err(TotpRuntimeError::Unsupported)
+    }
+
+    /// Feature-off authorizer update fails closed without dropping the slot.
+    pub(crate) fn authorizer_for_existing(
+        &self,
+        _service: &ServiceName,
+        _existing: &mut Option<TotpAuthorizer>,
+        _approved_peers: impl IntoIterator<Item = (mxcat_core::DeviceId, String)>,
+        _now_mono_ms: u64,
+    ) -> Result<(), TotpRuntimeError> {
         Err(TotpRuntimeError::Unsupported)
     }
 }

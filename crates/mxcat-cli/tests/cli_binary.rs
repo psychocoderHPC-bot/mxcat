@@ -373,6 +373,81 @@ fn completions_ignore_forbidden_env_invalid_config_and_unsafe_log_file() {
 }
 
 #[test]
+fn completions_are_offline_with_malformed_env_config_secret_and_log_file() {
+    let env = TestEnv::new();
+    let invalid_config = env.base.join("invalid.toml");
+    fs::write(&invalid_config, "not valid = [").expect("write invalid config");
+    set_mode(&invalid_config, 0o600);
+    let invalid_config = invalid_config
+        .to_str()
+        .expect("utf8 config path")
+        .to_owned();
+    let log_path = env.base.join("completions.log");
+    let log_path_str = log_path.to_str().expect("utf8 log path").to_owned();
+
+    let assert_script = |out: &ProcessOutput, shell: &str| {
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "shell {shell}: {}",
+            output_text(out).1
+        );
+        let (stdout, stderr) = output_text(out);
+        assert!(stderr.is_empty(), "shell {shell} stderr: {stderr}");
+        assert!(!stdout.trim().is_empty(), "shell {shell} empty output");
+        assert!(stdout.contains("mxcat"), "shell {shell} script: {stdout}");
+        assert!(
+            !stdout.contains("SECRETVALUE123"),
+            "shell {shell} leaked secret: {stdout}"
+        );
+    };
+
+    for shell in ["bash", "zsh", "fish"] {
+        let args = [
+            "--log-file",
+            log_path_str.as_str(),
+            "completions",
+            "--shell",
+            shell,
+        ];
+        assert_script(
+            &env.run_with_env(&args, &[("MXCAT_STUN", "not-a-stun-uri")]),
+            shell,
+        );
+        assert_script(
+            &env.run_with_env(
+                &args,
+                &[
+                    ("MXCAT_CONFIG", invalid_config.as_str()),
+                    ("MXCAT_HEARTBEAT", "not-a-duration"),
+                ],
+            ),
+            shell,
+        );
+        assert_script(
+            &env.run_with_env(&args, &[("MXCAT_ACCESS_TOKEN", "SECRETVALUE123")]),
+            shell,
+        );
+        assert_script(
+            &env.run_with_env(
+                &args,
+                &[
+                    ("MXCAT_CONFIG", invalid_config.as_str()),
+                    ("MXCAT_STUN", "not-a-stun-uri"),
+                    ("MXCAT_ACCESS_TOKEN", "SECRETVALUE123"),
+                ],
+            ),
+            shell,
+        );
+        assert!(
+            !log_path.exists(),
+            "--log-file was created for completions shell {shell}"
+        );
+        assert!(!env.runtime_dir.join("mxcat").exists());
+    }
+}
+
+#[test]
 fn invalid_input_and_old_two_positional_exit_2() {
     let env = TestEnv::new();
 

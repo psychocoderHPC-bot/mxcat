@@ -3763,21 +3763,6 @@ impl Actor {
             let auth = self.auth.lock().expect("auth mutex poisoned");
             auth.approved_peer_bindings()
         };
-        let existing = self.totp_authorizers.remove(&service);
-        let mut authorizer =
-            match totp.authorizer_for(&service, existing, peers, self.monotonic_clock.now_millis())
-            {
-                Ok(authorizer) => authorizer,
-                Err(error) => {
-                    tracing::debug!(%error, "TOTP authorizer setup denied");
-                    self.apply_authorization_denied(
-                        session_id,
-                        generation,
-                        core::DenialCode::PolicyDenied,
-                    );
-                    return;
-                }
-            };
         let challenge_hex = match proto::random_hex_16() {
             Ok(value) => value,
             Err(_) => {
@@ -3827,16 +3812,44 @@ impl Actor {
                 return;
             }
         };
-        let prompt = match authorizer.begin(
-            context,
-            service.clone(),
-            connection_id.clone(),
-            challenge_id.clone(),
-            mono_now,
+        let mut authorizer_slot = self.totp_authorizers.remove(&service);
+        if let Err(error) = totp.authorizer_for_existing(
+            &service,
+            &mut authorizer_slot,
+            peers,
+            self.monotonic_clock.now_millis(),
         ) {
-            Ok(prompt) => prompt,
-            Err(error) => {
+            tracing::debug!(%error, "TOTP authorizer setup denied");
+            if let Some(existing) = authorizer_slot {
+                self.totp_authorizers.insert(service.clone(), existing);
+            }
+            self.apply_authorization_denied(session_id, generation, core::DenialCode::PolicyDenied);
+            return;
+        }
+        let prompt_result = authorizer_slot.as_mut().map(|authorizer| {
+            authorizer.begin(
+                context,
+                service.clone(),
+                connection_id.clone(),
+                challenge_id.clone(),
+                mono_now,
+            )
+        });
+        let prompt = match prompt_result {
+            Some(Ok(prompt)) => prompt,
+            Some(Err(error)) => {
                 tracing::debug!(%error, "TOTP authorization begin denied");
+                if let Some(existing) = authorizer_slot {
+                    self.totp_authorizers.insert(service.clone(), existing);
+                }
+                self.apply_authorization_denied(
+                    session_id,
+                    generation,
+                    core::DenialCode::PolicyDenied,
+                );
+                return;
+            }
+            None => {
                 self.apply_authorization_denied(
                     session_id,
                     generation,
@@ -3854,6 +3867,9 @@ impl Actor {
         ) {
             Ok(handle) => handle,
             Err(_) => {
+                if let Some(existing) = authorizer_slot {
+                    self.totp_authorizers.insert(service.clone(), existing);
+                }
                 self.apply_authorization_denied(
                     session_id,
                     generation,
@@ -3861,6 +3877,10 @@ impl Actor {
                 );
                 return;
             }
+        };
+        let Some(authorizer) = authorizer_slot else {
+            self.apply_authorization_denied(session_id, generation, core::DenialCode::PolicyDenied);
+            return;
         };
         self.totp_authorizers.insert(service.clone(), authorizer);
         self.apply_input(
@@ -3890,7 +3910,9 @@ impl Actor {
                 .is_ok()
             });
         if !sent {
-            self.totp_authorizers.remove(&service);
+            if let Some(authorizer) = self.totp_authorizers.get_mut(&service) {
+                authorizer.cancel(&session_id);
+            }
             self.totp_pending.remove(&session_id);
             self.apply_input(
                 Input::Completion(Completion::new(
@@ -6743,16 +6765,18 @@ impl Actor {
         let mut trust_update = None;
         let mut approvals_snapshot: Option<ApprovalState> = None;
         let mut audit_snapshot: Option<AuditLog> = None;
+        let revoked_devices;
         let mut decision = DecisionSend::None;
         {
             let mut auth = self.auth.lock().expect("auth mutex poisoned");
-            let sync_outcome = match auth.sync_devices_with_outcome(&devices, now) {
+            let mut sync_outcome = match auth.sync_devices_with_outcome(&devices, now) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::debug!(%error, "failed to sync device snapshot for enrollment decision");
                     return;
                 }
             };
+            revoked_devices = std::mem::take(&mut sync_outcome.revoked_devices);
             if auth.take_device_trust_dirty() {
                 trust_update = Some(auth.device_trust_snapshot());
             }
@@ -6863,6 +6887,13 @@ impl Actor {
             )
             .await;
         drop(operation);
+        for revoked in revoked_devices {
+            if let Ok(core_device) = core::DeviceId::new(&revoked)
+                && let Err(error) = self.handle_core_command(CoreCommand::Revoke(core_device))
+            {
+                tracing::error!(%error, device = %revoked, "failed to revoke core sessions");
+            }
+        }
         if let Err(error) = persist_result {
             self.stop_admissions_for_approval_failure(&error);
             return;
@@ -10234,6 +10265,87 @@ mod tests {
             &mut verifier,
             recheck,
         )
+    }
+
+    #[test]
+    #[cfg(feature = "totp-v1")]
+    fn totp_begin_setup_error_preserves_existing_pending_authorizer() {
+        let service = core::ServiceName::new("opencode").unwrap();
+        let factor = core::TotpFactorName::new("work").unwrap();
+        let installation = core::TotpInstallationId::new("laptop-profile").unwrap();
+        let binding = core::TotpBinding::new(
+            service.clone(),
+            factor,
+            installation,
+            core::FactorGeneration::new(1).unwrap(),
+            core::PolicyGeneration::new(1).unwrap(),
+        )
+        .unwrap();
+        let peer_id = core::DeviceId::new("PEER1").unwrap();
+        let policy = core::TotpListenerPolicy::new(binding)
+            .unwrap()
+            .with_approved_peers([(peer_id.clone(), "peer-fp")]);
+        let mut authorizer = core::TotpAuthorizer::new(policy).unwrap();
+        let generation = CoreGeneration::new(1).unwrap();
+        let peer = core::VerifiedPeer::trusted(peer_id.clone(), "peer-fp").unwrap();
+        let context = core::VerifiedSessionContext::new(
+            CoreSessionId::from_bytes([0x11; 16]),
+            generation,
+            peer.clone(),
+            true,
+            core::AuthorizationMethod::TotpV1,
+        )
+        .unwrap();
+        authorizer
+            .begin(
+                context,
+                service.clone(),
+                TotpConnectionId::from_bytes([0x22; 16]),
+                ChallengeId::from_bytes([0x33; 16]),
+                core::lease::MonotonicMs::from_millis(0),
+            )
+            .unwrap();
+        let auth = Arc::new(Mutex::new(AuthState::new()));
+        {
+            let mut state = auth.lock().unwrap();
+            state.own_identity = Some(crate::OwnIdentity {
+                user_id: "@alice:example.org".to_owned(),
+                device_id: "WORK".to_owned(),
+                device_key: Some("curve-key-WORK".to_owned()),
+            });
+            state.approvals = ApprovalState {
+                schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
+                approved_devices: vec![crate::store::ApprovedDevice {
+                    device_id: "PEER1".into(),
+                    key_fingerprint: "peer-fp".into(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                }],
+                approvers: Vec::new(),
+            };
+            state.install_policy_record(crate::store::ServicePolicyRecord {
+                schema_version: crate::store::STATE_SCHEMA_VERSION,
+                service: "opencode".to_owned(),
+                required_method: TOTP_AUTH_METHOD.to_owned(),
+                require_verified_device: true,
+            });
+        }
+        let (tx, _rx) = mpsc::channel(8);
+        let mut actor = verification_test_actor(auth, tx);
+        *actor.totp.lock().unwrap() = Some(dummy_totp_service());
+        actor.totp_authorizers.insert(service.clone(), authorizer);
+        actor.effect_begin_totp_authorization(
+            CoreSessionId::from_bytes([0x44; 16]),
+            generation,
+            service.clone(),
+            peer,
+            true,
+        );
+        let retained = actor
+            .totp_authorizers
+            .get(&service)
+            .expect("existing authorizer must be preserved on setup failure");
+        assert_eq!(retained.pending_count(), 1);
     }
 
     #[test]
