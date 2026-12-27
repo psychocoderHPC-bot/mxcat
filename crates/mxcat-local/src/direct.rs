@@ -333,8 +333,18 @@ struct ConnectionTasks {
 #[cfg(test)]
 #[derive(Clone)]
 struct AcceptPause {
-    reached: Arc<std::sync::Barrier>,
-    release: Arc<std::sync::Barrier>,
+    reached: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+struct AcceptLoopExitGuard(Arc<SharedState>);
+
+#[cfg(test)]
+impl Drop for AcceptLoopExitGuard {
+    fn drop(&mut self) {
+        self.0.mark_accept_loop_exited();
+    }
 }
 
 struct SharedState {
@@ -422,15 +432,15 @@ impl SharedState {
     }
 
     #[cfg(test)]
-    fn pause_after_accept(&self) {
+    async fn pause_after_accept(&self) {
         let pause = self
             .accept_pause
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(pause) = pause {
-            pause.reached.wait();
-            pause.release.wait();
+            pause.reached.notify_one();
+            pause.release.notified().await;
         }
     }
 
@@ -697,6 +707,8 @@ async fn accept_loop(
     shared: Arc<SharedState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    #[cfg(test)]
+    let _accept_loop_exit_guard = AcceptLoopExitGuard(shared.clone());
     let mut error_backoff = AcceptErrorBackoff::new();
     loop {
         let accepted = tokio::select! {
@@ -718,7 +730,7 @@ async fn accept_loop(
             }
         };
         #[cfg(test)]
-        shared.pause_after_accept();
+        shared.pause_after_accept().await;
         let Ok(connection_permit) = shared.connections.clone().try_acquire_owned() else {
             shared.pending_rejections.fetch_add(1, Ordering::Relaxed);
             drop(tcp);
@@ -740,8 +752,6 @@ async fn accept_loop(
         tasks.tasks.retain(|task| !task.is_finished());
         tasks.tasks.push(handle);
     }
-    #[cfg(test)]
-    shared.mark_accept_loop_exited();
 }
 
 fn spawn_connection(
@@ -3074,8 +3084,7 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(5));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn drop_after_accept_before_spawn_leaves_no_untracked_handshake_task() {
+    async fn paused_listener_after_accept() -> (DirectListener, AcceptPause, TcpStream) {
         let mut entropy = [0u8; 8];
         getrandom::fill(&mut entropy).unwrap();
         let root = std::env::temp_dir().join(format!(
@@ -3112,25 +3121,19 @@ mod tests {
         let shared = listener.shared.clone();
 
         let pause = AcceptPause {
-            reached: Arc::new(std::sync::Barrier::new(2)),
-            release: Arc::new(std::sync::Barrier::new(2)),
+            reached: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
         };
         shared.set_accept_pause(Some(pause.clone()));
 
         let client = TcpStream::connect(addr).await.unwrap();
-        pause.reached.wait();
+        tokio::time::timeout(Duration::from_secs(2), pause.reached.notified())
+            .await
+            .expect("accept loop must reach pause after accept");
+        (listener, pause, client)
+    }
 
-        drop(listener);
-        pause.release.wait();
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !shared.accept_loop_exited() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("accept loop must exit promptly after shutdown");
-
+    fn assert_accept_cleanup(shared: &Arc<SharedState>) {
         assert_eq!(shared.pending_handshakes.load(Ordering::Relaxed), 0);
         assert_eq!(shared.registry.count(), 0);
         assert_eq!(
@@ -3147,9 +3150,62 @@ mod tests {
             let tasks = shared.lock_connection_tasks();
             assert!(
                 tasks.tasks.is_empty(),
-                "no handle_connection task may remain after listener drop"
+                "no handle_connection task may remain after listener stop"
             );
         }
+    }
+
+    async fn wait_accept_loop_exited(shared: &Arc<SharedState>) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !shared.accept_loop_exited() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("accept loop must exit promptly after shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn drop_after_accept_before_spawn_leaves_no_untracked_handshake_task() {
+        let (listener, pause, client) = paused_listener_after_accept().await;
+        let shared = listener.shared.clone();
+        drop(listener);
+        pause.release.notify_one();
+        wait_accept_loop_exited(&shared).await;
+        assert_accept_cleanup(&shared);
+
+        let mut client = client;
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("client must observe listener teardown promptly");
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "accepted connection must be closed without a handshake"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_after_accept_before_spawn_rejects_task() {
+        let (listener, pause, client) = paused_listener_after_accept().await;
+        let shared = listener.shared.clone();
+        let shutdown = tokio::spawn(async move {
+            listener.shutdown().await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !shared.is_shutting_down() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown must start while accept loop is paused");
+        pause.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), shutdown)
+            .await
+            .expect("listener shutdown timed out")
+            .expect("listener shutdown task panicked");
+        wait_accept_loop_exited(&shared).await;
+        assert_accept_cleanup(&shared);
 
         let mut client = client;
         let mut buf = [0u8; 1];
