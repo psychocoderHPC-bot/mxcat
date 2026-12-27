@@ -93,20 +93,40 @@ for path in sorted(p for p in (root / "scripts").rglob("*.sh") if p.is_file()):
         fail(f"{rel(path)}: metadata header must follow the shebang")
 
 
+def parse_fence_opening(line: str) -> tuple[str, int] | None:
+    stripped = line.lstrip()
+    if not stripped or stripped[0] not in ("`", "~"):
+        return None
+    fence_char = stripped[0]
+    fence_len = len(stripped) - len(stripped.lstrip(fence_char))
+    if fence_len < 3:
+        return None
+    return fence_char, fence_len
+
+
+def is_fence_closing(line: str, fence_char: str, fence_len: int) -> bool:
+    stripped = line.lstrip()
+    run_len = len(stripped) - len(stripped.lstrip(fence_char))
+    return run_len >= fence_len and stripped[run_len:].strip() == ""
+
+
 def strip_fenced_blocks(text: str) -> list[str]:
     kept: list[str] = []
     in_fence = False
-    fence = ""
+    fence_char = ""
+    fence_len = 0
     for line in text.splitlines():
-        stripped = line.lstrip()
-        if not in_fence and (stripped.startswith("```") or stripped.startswith("~~~")):
+        opening = parse_fence_opening(line)
+        if not in_fence and opening is not None:
             in_fence = True
-            fence = stripped[:3]
+            fence_char, fence_len = opening
             kept.append("")
             continue
         if in_fence:
-            if stripped.startswith(fence) and stripped.strip(fence) == "":
+            if is_fence_closing(line, fence_char, fence_len):
                 in_fence = False
+                fence_char = ""
+                fence_len = 0
             kept.append("")
             continue
         kept.append(line)
@@ -128,16 +148,19 @@ def anchors_for(path: Path) -> set[str]:
     counts: dict[str, int] = {}
     anchors: set[str] = set()
     in_fence = False
-    fence = ""
+    fence_char = ""
+    fence_len = 0
     for line in text.splitlines():
-        stripped = line.lstrip()
-        if not in_fence and (stripped.startswith("```") or stripped.startswith("~~~")):
+        opening = parse_fence_opening(line)
+        if not in_fence and opening is not None:
             in_fence = True
-            fence = stripped[:3]
+            fence_char, fence_len = opening
             continue
         if in_fence:
-            if stripped.startswith(fence) and stripped.strip(fence) == "":
+            if is_fence_closing(line, fence_char, fence_len):
                 in_fence = False
+                fence_char = ""
+                fence_len = 0
             continue
         match = re.match(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$", line)
         if not match:
@@ -454,22 +477,26 @@ def strip_console_prompt(line: str) -> str:
 for path in markdown_files:
     text = path.read_text(encoding="utf-8")
     in_fence = False
-    fence = ""
+    fence_char = ""
+    fence_len = 0
     fence_lang = ""
     pending_line = None
     pending_line_no = 0
     for line_no, line in enumerate(text.splitlines(), start=1):
         stripped = line.lstrip()
-        if not in_fence and (stripped.startswith("```") or stripped.startswith("~~~")):
+        opening = parse_fence_opening(line)
+        if not in_fence and opening is not None:
             in_fence = True
-            fence = stripped[:3]
-            info = stripped[3:].strip().split()
+            fence_char, fence_len = opening
+            info = stripped[fence_len:].strip().split()
             fence_lang = info[0].lower() if info else ""
             pending_line = None
             continue
         if in_fence:
-            if stripped.startswith(fence) and stripped.strip(fence) == "":
+            if is_fence_closing(line, fence_char, fence_len):
                 in_fence = False
+                fence_char = ""
+                fence_len = 0
                 fence_lang = ""
                 pending_line = None
                 continue

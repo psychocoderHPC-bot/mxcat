@@ -4898,6 +4898,112 @@ async fn lan_warning_must_be_acknowledged_before_connector_binds_and_accepts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_warning_delayed_ack_past_listener_lease_keeps_session_alive() {
+    let Some(bind_ip) = local_private_ipv4() else {
+        eprintln!("SKIP: no local RFC1918 IPv4 interface available for delayed LAN warning test");
+        return;
+    };
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    // 100 ms heartbeat with the minimum 3x = 300 ms listener lease timeout.
+    start_listen(&mut listener_client, target_addr.port(), 100, 300).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+    let probe = std::net::TcpListener::bind((bind_ip, 0)).expect("probe private bind port");
+    let bind_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let request = ConnectRequest {
+        name: "foo".into(),
+        bind: Some(format!("{bind_ip}:{bind_port}")),
+        interface: None,
+        port: None,
+        allow_from: vec![format!("{bind_ip}/32")],
+        device: None,
+        wait_ms: 2_000,
+        discovery_timeout_ms: 300,
+        ice: mxcat_runtime::IcePolicyWire {
+            stun: Vec::new(),
+            no_stun: true,
+            turn: mxcat_runtime::TurnModeWire::Off,
+            relay_only: false,
+            ip_family: mxcat_runtime::IpFamilyWire::Auto,
+            network_consent: false,
+        },
+    };
+    let connect_job = match connector_client
+        .call(IpcRequest::Connect { job: request })
+        .await
+        .expect("connect accepted")
+    {
+        IpcResult::JobAccepted { job, .. } => job,
+        other => panic!("expected JobAccepted, got {other:?}"),
+    };
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), connector_client.next_event())
+            .await
+            .expect("LAN warning timeout")
+            .expect("event");
+        match event {
+            mxcat_runtime::IpcEvent::LanWarning { job, .. } if job == connect_job => break,
+            mxcat_runtime::IpcEvent::JobEnded { job, status, error } if job == connect_job => {
+                panic!("connect job ended before LAN warning: {status} {error:?}")
+            }
+            _ => {}
+        }
+    }
+    // Withhold the acknowledgement past several listener lease timeouts.
+    // Answering listener PINGs during this wait must keep the session alive.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    match connector_client
+        .call(IpcRequest::LanWarningAck {
+            job: connect_job.clone(),
+        })
+        .await
+        .expect("LAN warning ack")
+    {
+        IpcResult::LanWarningAcked { job } => assert_eq!(job, connect_job),
+        other => panic!("unexpected ack result: {other:?}"),
+    }
+    let (ready_job, local, _, _) = wait_for_ready_event(&mut connector_client, "connect").await;
+    assert_eq!(ready_job, connect_job);
+    assert_eq!(
+        local.as_deref(),
+        Some(format!("{bind_ip}:{bind_port}").as_str())
+    );
+    let after_ack = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect((bind_ip, bind_port)),
+    )
+    .await
+    .expect("connect timeout after delayed ack")
+    .expect("connector must accept after delayed LAN warning acknowledgement");
+    drop(after_ack);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        status_jobs(&mut connector_client)
+            .await
+            .iter()
+            .any(|job| job.job == connect_job && job.state == "active"),
+        "connector session must stay active past the listener lease timeout"
+    );
+    let still_active = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect((bind_ip, bind_port)),
+    )
+    .await
+    .expect("connect timeout after session settle")
+    .expect("connector socket must remain open after delayed acknowledgement");
+
+    drop(still_active);
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    drop(target_listener);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reserve_send_failure_cleans_attempt_and_allows_same_name_retry() {
     let setup = PairSetup::new(true).await;
     let mut listener_client = setup.listener_client().await;

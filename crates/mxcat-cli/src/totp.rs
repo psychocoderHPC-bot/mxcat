@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 use mxcat_runtime::{IpcRequest, IpcResult, PrivateFrame, SecretText};
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use nix::sys::termios::{FlushArg, LocalFlags, SetArg, Termios, tcflush, tcgetattr, tcsetattr};
+use nix::sys::termios::{
+    FlushArg, InputFlags, LocalFlags, SetArg, Termios, tcflush, tcgetattr, tcsetattr,
+};
 use tokio_util::sync::CancellationToken;
 
 /// Stable error code for missing interactive input.
@@ -220,6 +222,8 @@ impl EchoOffGuard {
         let owned = fd.as_fd().try_clone_to_owned()?;
         let mut quiet = original.clone();
         quiet.local_flags.remove(LocalFlags::ECHO);
+        quiet.input_flags.insert(InputFlags::ICRNL);
+        quiet.input_flags.remove(InputFlags::IGNCR);
         tcsetattr(fd.as_fd(), SetArg::TCSANOW, &quiet).map_err(io::Error::from)?;
         Ok(Self {
             fd: owned,
@@ -312,7 +316,8 @@ pub fn read_stdin_totp_blocking(
         return Err(TotpInputError::Canceled);
     }
     let stdin = io::stdin();
-    let terminal_guard = if stdin.is_terminal() {
+    let stdin_is_terminal = stdin.is_terminal();
+    let terminal_guard = if stdin_is_terminal {
         Some(EchoOffGuard::new(stdin.as_fd()).map_err(|_| TotpInputError::Io)?)
     } else {
         None
@@ -329,11 +334,18 @@ pub fn read_stdin_totp_blocking(
         let mut byte = [0u8; 1];
         match read_one_byte(fd, &mut byte)? {
             0 => break parser.finish_eof(),
-            _ => match parser.feed(byte[0]) {
-                Ok(Some(secret)) => break Ok(secret),
-                Ok(None) => {}
-                Err(error) => break Err(error),
-            },
+            _ => {
+                let input = if stdin_is_terminal && byte[0] == b'\r' {
+                    b'\n'
+                } else {
+                    byte[0]
+                };
+                match parser.feed(input) {
+                    Ok(Some(secret)) => break Ok(secret),
+                    Ok(None) => {}
+                    Err(error) => break Err(error),
+                }
+            }
         }
     };
     drop(terminal_guard);
@@ -375,11 +387,14 @@ pub fn prompt_totp_code_tty_blocking(
         let mut byte = [0u8; 1];
         match tty.read(&mut byte) {
             Ok(0) => break parser.finish_eof(),
-            Ok(_) => match parser.feed(byte[0]) {
-                Ok(Some(secret)) => break Ok(secret),
-                Ok(None) => {}
-                Err(error) => break Err(error),
-            },
+            Ok(_) => {
+                let input = if byte[0] == b'\r' { b'\n' } else { byte[0] };
+                match parser.feed(input) {
+                    Ok(Some(secret)) => break Ok(secret),
+                    Ok(None) => {}
+                    Err(error) => break Err(error),
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break Err(TotpInputError::Io),
         }

@@ -777,6 +777,7 @@ pub fn run_in_pty(
 pub struct PtyResult {
     pub status: Option<i32>,
     pub echo_enabled_after: bool,
+    pub termios_after: Option<nix::sys::termios::Termios>,
     pub output: String,
 }
 
@@ -786,11 +787,12 @@ pub struct PtySession {
     slave_probe: Option<std::fs::File>,
     output: Arc<std::sync::Mutex<Vec<u8>>>,
     reader: Option<std::thread::JoinHandle<()>>,
+    initial_termios: nix::sys::termios::Termios,
 }
 
 impl PtySession {
     pub fn spawn(env: &TestEnv, args: &[&str], extra_env: &[(&str, &str)]) -> Self {
-        Self::spawn_inner(env, args, extra_env, None)
+        Self::spawn_inner(env, args, extra_env, None, false)
     }
 
     pub fn spawn_with_size(
@@ -810,7 +812,12 @@ impl PtySession {
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             }),
+            false,
         )
+    }
+
+    pub fn spawn_without_icrnl(env: &TestEnv, args: &[&str], extra_env: &[(&str, &str)]) -> Self {
+        Self::spawn_inner(env, args, extra_env, None, true)
     }
 
     fn spawn_inner(
@@ -818,7 +825,9 @@ impl PtySession {
         args: &[&str],
         extra_env: &[(&str, &str)],
         winsize: Option<nix::pty::Winsize>,
+        disable_icrnl: bool,
     ) -> Self {
+        use std::os::fd::AsFd;
         use std::os::unix::process::CommandExt;
         use std::process::Stdio;
 
@@ -833,6 +842,22 @@ impl PtySession {
         let slave_out = slave_file.try_clone().expect("clone pty slave out");
         let slave_err = slave_file.try_clone().expect("clone pty slave err");
         drop(slave_file);
+        let mut initial_termios =
+            nix::sys::termios::tcgetattr(slave_probe.as_fd()).expect("tcgetattr pty slave");
+        if disable_icrnl {
+            initial_termios
+                .input_flags
+                .remove(nix::sys::termios::InputFlags::ICRNL);
+            initial_termios
+                .input_flags
+                .insert(nix::sys::termios::InputFlags::IGNCR);
+            nix::sys::termios::tcsetattr(
+                slave_probe.as_fd(),
+                nix::sys::termios::SetArg::TCSANOW,
+                &initial_termios,
+            )
+            .expect("configure pty slave termios");
+        }
 
         let mut command = Command::new(mxcat_bin());
         env.configure_command(&mut command);
@@ -880,6 +905,7 @@ impl PtySession {
             slave_probe: Some(slave_probe),
             output,
             reader: Some(reader),
+            initial_termios,
         }
     }
 
@@ -893,11 +919,18 @@ impl PtySession {
         self.master.flush().expect("flush pty input");
     }
 
-    pub fn echo_enabled(&self) -> bool {
+    pub fn termios(&self) -> nix::sys::termios::Termios {
         use std::os::fd::AsFd;
         let probe = self.slave_probe.as_ref().expect("slave probe present");
-        let termios = nix::sys::termios::tcgetattr(probe.as_fd()).expect("tcgetattr pty slave");
-        termios
+        nix::sys::termios::tcgetattr(probe.as_fd()).expect("tcgetattr pty slave")
+    }
+
+    pub fn initial_termios(&self) -> nix::sys::termios::Termios {
+        self.initial_termios.clone()
+    }
+
+    pub fn echo_enabled(&self) -> bool {
+        self.termios()
             .local_flags
             .contains(nix::sys::termios::LocalFlags::ECHO)
     }
@@ -969,7 +1002,15 @@ impl PtySession {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        let echo_enabled_after = self.echo_enabled();
+        let termios_after = self.slave_probe.as_ref().map(|probe| {
+            use std::os::fd::AsFd;
+            nix::sys::termios::tcgetattr(probe.as_fd()).expect("tcgetattr pty slave")
+        });
+        let echo_enabled_after = termios_after.as_ref().is_some_and(|termios| {
+            termios
+                .local_flags
+                .contains(nix::sys::termios::LocalFlags::ECHO)
+        });
         drop(self.slave_probe.take());
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
@@ -978,6 +1019,7 @@ impl PtySession {
         PtyResult {
             status: status.and_then(|status| status.code()),
             echo_enabled_after,
+            termios_after,
             output,
         }
     }

@@ -531,6 +531,12 @@ impl CredentialLock {
         self.mutex.lock().await
     }
 
+    /// Non-blocking acquisition for cancellation/drop cleanup paths. Normal
+    /// async paths use `lock` so they register as observable waiters.
+    fn try_lock(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.mutex.try_lock().ok()
+    }
+
     fn waiters(&self) -> usize {
         self.waiters.load(Ordering::SeqCst)
     }
@@ -759,6 +765,13 @@ pub(crate) fn credential_snapshot_unchanged(
             Ok(current) => {
                 current.as_ref().map(auth_refresh::credential_fingerprint)
                     == snapshot.store_credentials
+            }
+            // A fresh passphrase login may unlock a store whose stale
+            // credentials carry a revocation marker; the login deliberately
+            // captured no restorable credentials snapshot. Keeping this
+            // unchanged lets failure/cancellation relock key material.
+            Err(crate::store::StoreError::CredentialsRevoked(_)) => {
+                snapshot.store_credentials.is_none()
             }
             Err(_) => false,
         },

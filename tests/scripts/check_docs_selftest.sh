@@ -201,4 +201,45 @@ expect_invalid_verb 'leading fd duplication' '2>&1 mxcat frobnicate'
 expect_invalid_verb 'leading multiple fd redirections' '2>/dev/null 3>&1 mxcat frobnicate'
 expect_invalid_verb 'console prompt' '$ mxcat frobnicate' console
 
+cat >"$valid_doc" <<'MD'
+<!--
+SPDX-FileCopyrightText: 2026 mxcat contributors
+SPDX-License-Identifier: MPL-2.0
+-->
+
+# Fence self-test
+
+````markdown
+```
+[inside-fence](missing-inside.md)
+mxcat frobnicate-inside
+```
+````
+
+[outside-fence](missing-outside.md)
+
+```bash
+mxcat frobnicate-outside
+```
+MD
+if MXCAT_DESIGN=/nonexistent bash "$checkout/scripts/check-docs.sh" \
+    >"$work/fence-invalid.out" 2>&1; then
+  printf 'check-docs selftest: long-fence content after literal triple backticks was skipped\n' >&2
+  exit 1
+fi
+for diagnostic in \
+    "broken link target 'missing-outside.md'" \
+    "unknown mxcat command verb 'frobnicate-outside'"; do
+  if ! grep -qF "$diagnostic" "$work/fence-invalid.out"; then
+    printf 'check-docs selftest: missing long-fence diagnostic %s:\n' "$diagnostic" >&2
+    cat "$work/fence-invalid.out" >&2
+    exit 1
+  fi
+done
+if grep -Eq 'missing-inside\.md|frobnicate-inside' "$work/fence-invalid.out"; then
+  printf 'check-docs selftest: content inside long fence was misparsed:\n' >&2
+  cat "$work/fence-invalid.out" >&2
+  exit 1
+fi
+
 printf 'check-docs selftest: PASS\n'
