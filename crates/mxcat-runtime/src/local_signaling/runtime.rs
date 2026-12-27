@@ -1381,6 +1381,30 @@ async fn close_signal_bounded(sig: &mut Option<Session>, grace: Duration) {
     let _ = tokio::time::timeout(grace, close_signal(sig)).await;
 }
 
+/// Bound a best-effort session close so a stalled TLS/signaling close cannot
+/// keep a connector job alive past the cleanup grace period.
+async fn close_with_grace<F>(close: F, grace: Duration)
+where
+    F: std::future::Future<Output = mxcat_local::LocalResult<()>>,
+{
+    let _ = tokio::time::timeout(grace, close).await;
+}
+
+/// Reject a session whose authenticated mDNS identity no longer matches while
+/// bounding the best-effort close of the already established connection.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+async fn reject_mdns_mismatch_session<F>(
+    error: EngineError,
+    close: F,
+    grace: Duration,
+) -> Result<(), EngineError>
+where
+    F: std::future::Future<Output = mxcat_local::LocalResult<()>>,
+{
+    close_with_grace(close, grace).await;
+    Err(error)
+}
+
 async fn send_peer_event(
     event: mxcat_rtc::SignalingEvent,
     sig: &mut Option<Session>,
@@ -2662,8 +2686,6 @@ async fn run_connector_session_inner(
                         }
                         EnvelopeKind::IceDone => {}
                         EnvelopeKind::Cancel | EnvelopeKind::Close => {
-                            let _ = peer.close().await;
-                            close_signal(&mut sig).await;
                             return Ok(());
                         }
                         _ => {}
@@ -2731,9 +2753,6 @@ async fn run_connector_session_inner(
                     }
                     EnvelopeKind::IceDone => {}
                     EnvelopeKind::Cancel | EnvelopeKind::Close => {
-                        let _ = control.close().await;
-                        let _ = peer.close().await;
-                        close_signal(&mut sig).await;
                         return Ok(());
                     }
                     _ => {}
@@ -3371,8 +3390,12 @@ async fn run_connector_job(
                     session.peer(),
                     &found.peer,
                 ) {
-                    let _ = session.close().await;
-                    return Err(error);
+                    return reject_mdns_mismatch_session(
+                        error,
+                        session.close(),
+                        LOCAL_SESSION_SHUTDOWN_GRACE,
+                    )
+                    .await;
                 }
                 session
             }
@@ -3390,7 +3413,7 @@ async fn run_connector_job(
         }
     };
     if cancel.is_cancelled() {
-        let _ = session.close().await;
+        close_with_grace(session.close(), LOCAL_SESSION_SHUTDOWN_GRACE).await;
         return Ok(());
     }
     let _instance = session.instance_id().clone();
@@ -4843,5 +4866,188 @@ mod tests {
             !authorizer.invalidate_session(&core_session),
             "cleanup must remove the issued session from the authorizer"
         );
+    }
+
+    struct HungCloseControlChannel {
+        close_started: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::engine::rtc::RtcChannel for HungCloseControlChannel {
+        fn label(&self) -> &str {
+            "mxcat.v1.control"
+        }
+
+        fn send<'a>(&'a self, _data: Vec<u8>) -> crate::engine::rtc::RtcFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn recv<'a>(&'a self) -> crate::engine::rtc::RtcFuture<'a, Option<Vec<u8>>> {
+            Box::pin(std::future::pending::<Result<Option<Vec<u8>>, EngineError>>())
+        }
+
+        fn close<'a>(&'a self) -> crate::engine::rtc::RtcFuture<'a, ()> {
+            self.close_started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { std::future::pending::<Result<(), EngineError>>().await })
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_ready_cancel_cleanup_bounds_hung_control_and_peer_close() {
+        let listener_name = LocalPeerName::new("listener.mxcat.test").expect("name");
+        let policy =
+            LocalListenerPolicy::new(ExpectedPeerNames::new([listener_name]).expect("expected"))
+                .expect("policy");
+        let mut authorizer = local_authorizer(&policy, LocalRole::Connector).expect("authorizer");
+        let listener = runtime_test_principal(LocalRole::Connector, "listener.mxcat.test", 0x15);
+        let context = runtime_test_context(0x35, listener);
+        let core_session = context.session_id().clone();
+        let generation = context.generation();
+        let core::Admission::Granted(capability) = authorizer.begin_local(context) else {
+            panic!("expected local authorization grant");
+        };
+        assert!(capability.is_live());
+
+        let hung_peer = Arc::new(HungClosePeer {
+            close_started: std::sync::atomic::AtomicBool::new(false),
+        });
+        let hung_control = Arc::new(HungCloseControlChannel {
+            close_started: std::sync::atomic::AtomicBool::new(false),
+        });
+        let peer: Arc<dyn RtcPeer> = hung_peer.clone();
+        let control: Arc<dyn RtcChannel> = hung_control.clone();
+        let cancel = CancellationToken::new();
+        let mut sig = None;
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            cleanup_connector_session(
+                Some(&peer),
+                Some(&control),
+                &mut sig,
+                Some(&mut authorizer),
+                Some(&capability),
+                None,
+                &cancel,
+                &core_session,
+                generation,
+                Duration::from_millis(40),
+            ),
+        )
+        .await
+        .expect("READY-phase Cancel cleanup must not hang on stuck closes");
+        assert!(
+            hung_peer
+                .close_started
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "cleanup must attempt to close the peer after READY Cancel"
+        );
+        assert!(
+            hung_control
+                .close_started
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "cleanup must attempt to close the control channel after READY Cancel"
+        );
+        assert!(!capability.is_live(), "capability must be invalidated");
+        assert!(
+            !authorizer.invalidate_session(&core_session),
+            "cleanup must remove the issued session from the authorizer"
+        );
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn connector_control_channel_cancel_close_is_bounded_task_exit() {
+        let listener_name = LocalPeerName::new("listener.mxcat.test").expect("name");
+        let policy =
+            LocalListenerPolicy::new(ExpectedPeerNames::new([listener_name]).expect("expected"))
+                .expect("policy");
+        let mut authorizer = local_authorizer(&policy, LocalRole::Connector).expect("authorizer");
+        let listener = runtime_test_principal(LocalRole::Connector, "listener.mxcat.test", 0x16);
+        let context = runtime_test_context(0x36, listener);
+        let core_session = context.session_id().clone();
+        let generation = context.generation();
+        let core::Admission::Granted(capability) = authorizer.begin_local(context) else {
+            panic!("expected local authorization grant");
+        };
+
+        let hung_peer = Arc::new(HungClosePeer {
+            close_started: std::sync::atomic::AtomicBool::new(false),
+        });
+        let peer: Arc<dyn RtcPeer> = hung_peer.clone();
+        let cancel = CancellationToken::new();
+        let started = tokio::time::Instant::now();
+        let task = tokio::spawn(async move {
+            let mut sig = None;
+            cleanup_connector_session(
+                Some(&peer),
+                None,
+                &mut sig,
+                Some(&mut authorizer),
+                Some(&capability),
+                None,
+                &cancel,
+                &core_session,
+                generation,
+                Duration::from_millis(40),
+            )
+            .await;
+            assert!(!capability.is_live(), "capability must be invalidated");
+            assert!(
+                !authorizer.invalidate_session(&core_session),
+                "cleanup must remove the issued session from the authorizer"
+            );
+        });
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("control-channel Cancel/Close cleanup task must exit bounded")
+            .expect("cleanup task join");
+        assert!(
+            hung_peer
+                .close_started
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "cleanup must attempt to close the peer after control-channel Cancel/Close"
+        );
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn mdns_mismatch_close_is_bounded_and_preserves_error() {
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            reject_mdns_mismatch_session(
+                EngineError::Negotiation(
+                    "mDNS listener certificate changed after discovery; retry discovery".into(),
+                ),
+                std::future::pending::<mxcat_local::LocalResult<()>>(),
+                Duration::from_millis(40),
+            ),
+        )
+        .await
+        .expect("mDNS mismatch close must not hang past cleanup grace");
+        let error = result.expect_err("mDNS mismatch must still be reported");
+        assert!(
+            error
+                .to_ipc_error()
+                .message
+                .contains("certificate changed after discovery")
+        );
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn cancelled_connector_session_close_is_bounded_by_cleanup_grace() {
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            close_with_grace(
+                std::future::pending::<mxcat_local::LocalResult<()>>(),
+                Duration::from_millis(40),
+            ),
+        )
+        .await
+        .expect("cancelled connector session close must not hang");
+        assert!(started.elapsed() < Duration::from_millis(400));
     }
 }

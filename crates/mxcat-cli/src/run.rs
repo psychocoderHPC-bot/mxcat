@@ -123,7 +123,7 @@ where
                 invocation.log.json,
                 crate::config::early_no_color(invocation.log.no_color),
             );
-            let event = ErrorEvent::new(error.code(), error.message());
+            let event = ErrorEvent::new(error.code(), render::escape_control(error.message()));
             return write_stderr_error(&output, &event);
         }
     };
@@ -750,6 +750,7 @@ async fn run_client_action(
             };
             run_foreground(
                 &mut client,
+                &paths,
                 request,
                 ForegroundKind::Listen { local_hint },
                 &output,
@@ -779,6 +780,7 @@ async fn run_client_action(
             };
             run_foreground(
                 &mut client,
+                &paths,
                 request,
                 ForegroundKind::Connect { totp_stdin },
                 &output,
@@ -2054,6 +2056,113 @@ async fn run_verify(
     }
 }
 
+const ACCEPTED_LISTENER_STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
+struct AcceptedJob {
+    job: String,
+    name: String,
+    role: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptedListenerCleanup {
+    Stopped,
+    AlreadyGone,
+    Unacknowledged,
+}
+
+impl AcceptedListenerCleanup {
+    const fn state(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::AlreadyGone => "not_found",
+            Self::Unacknowledged => "unacknowledged",
+        }
+    }
+}
+
+async fn stop_accepted_listener_bounded(
+    paths: &ProfilePaths,
+    job: &str,
+) -> AcceptedListenerCleanup {
+    let selector = StopSelectorWire::Job {
+        job: job.to_owned(),
+    };
+    let result = tokio::time::timeout(ACCEPTED_LISTENER_STOP_TIMEOUT, async {
+        let mut stop_client = IpcClient::connect(&paths.socket_path).await?;
+        stop_client.call(IpcRequest::Stop { selector }).await
+    })
+    .await;
+    match result {
+        Ok(Ok(IpcResult::Stopped { .. })) => AcceptedListenerCleanup::Stopped,
+        Ok(Err(error)) if error.code == "NOT_FOUND" => AcceptedListenerCleanup::AlreadyGone,
+        _ => AcceptedListenerCleanup::Unacknowledged,
+    }
+}
+
+async fn augment_listener_failure(
+    paths: &ProfilePaths,
+    accepted: &AcceptedJob,
+    is_listener: bool,
+    mut event: ErrorEvent,
+) -> ErrorEvent {
+    if !is_listener {
+        return event;
+    }
+    let cleanup = stop_accepted_listener_bounded(paths, &accepted.job).await;
+    let job = render::escape_control(&accepted.job);
+    let name = render::escape_control(&accepted.name);
+    let role = render::escape_control(&accepted.role);
+    event.message.push_str(&format!(
+        "; accepted listener job {job} name {name} role {role} cleanup state {}",
+        cleanup.state()
+    ));
+    let cleanup_recovery = match cleanup {
+        AcceptedListenerCleanup::Stopped => format!(
+            "Accepted listener job {job} was stopped during cleanup; inspect `mxcat status` before retrying."
+        ),
+        AcceptedListenerCleanup::AlreadyGone => format!(
+            "Accepted listener job {job} was no longer registered during cleanup; inspect `mxcat status` before retrying."
+        ),
+        AcceptedListenerCleanup::Unacknowledged => format!(
+            "Accepted listener job {job} may still be active because cleanup was not acknowledged; stop it with `mxcat stop --job {job}` and inspect `mxcat status`."
+        ),
+    };
+    if event.recovery.trim().is_empty() {
+        event.recovery = cleanup_recovery;
+    } else {
+        event.recovery = format!("{} {cleanup_recovery}", event.recovery);
+    }
+    event
+}
+
+async fn finish_foreground_output_error(
+    paths: &ProfilePaths,
+    accepted: &AcceptedJob,
+    is_listener: bool,
+    error: StdoutError,
+    output: &Output,
+) -> i32 {
+    match error {
+        StdoutError::BrokenPipe if !is_listener => EXIT_SUCCESS,
+        StdoutError::BrokenPipe => {
+            let mut event = augment_listener_failure(
+                paths,
+                accepted,
+                true,
+                ErrorEvent::new("OUTPUT_FAILURE", "failed to write output: broken pipe"),
+            )
+            .await;
+            event.exit_status = EXIT_SUCCESS;
+            write_stderr_error(output, &event)
+        }
+        StdoutError::Failure(event) => {
+            let event = augment_listener_failure(paths, accepted, is_listener, event).await;
+            write_stderr_error(output, &event)
+        }
+    }
+}
+
 enum ForegroundKind {
     Listen { local_hint: Option<String> },
     Connect { totp_stdin: bool },
@@ -2388,6 +2497,7 @@ async fn interrupt_foreground(
 #[allow(clippy::too_many_arguments)]
 async fn run_foreground(
     client: &mut IpcClient,
+    paths: &ProfilePaths,
     mut request: IpcRequest,
     kind: ForegroundKind,
     output: &Output,
@@ -2438,7 +2548,7 @@ async fn run_foreground(
             Err(event) => return write_stderr_error(output, &event),
         }
     };
-    let (job, _name, _role) = match accepted {
+    let (job, name, role) = match accepted {
         mxcat_runtime::IpcResult::JobAccepted { job, name, role } => (job, name, role),
         other => {
             return emit_outcome(
@@ -2447,6 +2557,12 @@ async fn run_foreground(
             );
         }
     };
+    let accepted = AcceptedJob {
+        job: job.clone(),
+        name,
+        role,
+    };
+    let is_listener = kind.is_listener() || accepted.role == "listener";
 
     let mut waiting_for_queued_terminal = false;
     let mut queued_terminal_deadline: Option<tokio::time::Instant> = None;
@@ -2463,6 +2579,7 @@ async fn run_foreground(
         }
         Some(Err(error)) => {
             let event = render::error_event_from_ipc(&error);
+            let event = augment_listener_failure(paths, &accepted, is_listener, event).await;
             return write_stderr_error(output, &event);
         }
         None => {
@@ -2511,10 +2628,19 @@ async fn run_foreground(
                         "INVALID_REQUEST",
                         "LAN-sharing warning does not belong to the active connector job",
                     );
+                    let event =
+                        augment_listener_failure(paths, &accepted, is_listener, event).await;
                     return write_stderr_error(output, &event);
                 }
                 if let Err(error) = emit_warning_text(&warning, output) {
-                    return error.into_status(output);
+                    return finish_foreground_output_error(
+                        paths,
+                        &accepted,
+                        is_listener,
+                        error,
+                        output,
+                    )
+                    .await;
                 }
                 lan_warning_seen = true;
                 match call_or_interrupt(
@@ -2533,6 +2659,8 @@ async fn run_foreground(
                     }
                     Err(error) => {
                         let event = render::error_event_from_ipc(&error);
+                        let event =
+                            augment_listener_failure(paths, &accepted, is_listener, event).await;
                         return write_stderr_error(output, &event);
                     }
                 }
@@ -2565,13 +2693,27 @@ async fn run_foreground(
                 }
                 let text = output.ready_text(&ready);
                 if let Err(error) = emit_stdout(output, &text) {
-                    return error.into_status(output);
+                    return finish_foreground_output_error(
+                        paths,
+                        &accepted,
+                        is_listener,
+                        error,
+                        output,
+                    )
+                    .await;
                 }
                 if matches!(kind, ForegroundKind::Connect { .. })
                     && !lan_warning_seen
                     && let Err(error) = emit_lan_warning(&local, output)
                 {
-                    return error.into_status(output);
+                    return finish_foreground_output_error(
+                        paths,
+                        &accepted,
+                        is_listener,
+                        error,
+                        output,
+                    )
+                    .await;
                 }
                 ready_seen = true;
             }
@@ -2592,7 +2734,14 @@ async fn run_foreground(
                     let event = ResultEvent::new("job_state", message);
                     let text = output.result_text(&event);
                     if let Err(error) = emit_stdout(output, &text) {
-                        return error.into_status(output);
+                        return finish_foreground_output_error(
+                            paths,
+                            &accepted,
+                            is_listener,
+                            error,
+                            output,
+                        )
+                        .await;
                     }
                 }
             }
@@ -2650,7 +2799,14 @@ async fn run_foreground(
                     );
                     let text = output.result_text(&event);
                     if let Err(error) = emit_stdout(output, &text) {
-                        return error.into_status(output);
+                        return finish_foreground_output_error(
+                            paths,
+                            &accepted,
+                            is_listener,
+                            error,
+                            output,
+                        )
+                        .await;
                     }
                 }
             }
@@ -2739,6 +2895,7 @@ async fn run_foreground(
             }
             Err(error) => {
                 let event = render::error_event_from_ipc(&error);
+                let event = augment_listener_failure(paths, &accepted, is_listener, event).await;
                 return write_stderr_error(output, &event);
             }
         }

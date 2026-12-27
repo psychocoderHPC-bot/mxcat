@@ -1554,6 +1554,29 @@ impl SessionMachine {
         std::mem::take(&mut self.pending_effects)
     }
 
+    fn enforce_pending_deadline(
+        &mut self,
+        now: Tick,
+        session_id: &SessionId,
+    ) -> Option<(CloseReason, Vec<Effect>)> {
+        let reason =
+            self.admissions
+                .get(session_id)
+                .and_then(|admission| match admission.state {
+                    AdmissionState::Reserved | AdmissionState::Negotiating => admission
+                        .handshake_deadline
+                        .filter(|deadline| now >= *deadline)
+                        .map(|_| CloseReason::HandshakeTimeout),
+                    AdmissionState::Authorizing => admission
+                        .authorizing_deadline
+                        .filter(|deadline| now >= *deadline)
+                        .map(|_| CloseReason::AuthorizationTimeout),
+                    _ => None,
+                })?;
+        let effects = self.close_admission(session_id, reason, CloseEmission::Normal);
+        Some((reason, effects))
+    }
+
     fn enforce_active_lease(
         &mut self,
         now: Tick,
@@ -1955,6 +1978,30 @@ impl SessionMachine {
                 if record.generation != completion.generation {
                     return Vec::new();
                 }
+                let active_authorization =
+                    self.admissions
+                        .get(&completion.session_id)
+                        .and_then(|admission| {
+                            (admission.generation == completion.generation
+                                && admission.state == AdmissionState::Active)
+                                .then_some(admission.is_authorized())
+                        });
+                if active_authorization == Some(false) {
+                    return self.close_admission(
+                        &completion.session_id,
+                        CloseReason::AuthorizationDenied,
+                        CloseEmission::Normal,
+                    );
+                }
+                if active_authorization == Some(true)
+                    && let Some(effects) = self.enforce_active_lease(
+                        now,
+                        &completion.session_id,
+                        completion.generation,
+                    )
+                {
+                    return effects;
+                }
                 if let Some(session) = self.sessions.get_mut(&completion.session_id) {
                     session.last_activity = now;
                 }
@@ -2019,22 +2066,10 @@ impl SessionMachine {
         let gate_state = self.control_plane.refresh(monotonic_now);
         let live_ids: Vec<SessionId> = self.admissions.keys().cloned().collect();
         for session_id in live_ids {
-            let pending_close = match self.admissions.get(&session_id) {
-                Some(admission) => match admission.state {
-                    AdmissionState::Reserved | AdmissionState::Negotiating => admission
-                        .handshake_deadline
-                        .filter(|deadline| now >= *deadline)
-                        .map(|_| CloseReason::HandshakeTimeout),
-                    AdmissionState::Authorizing => admission
-                        .authorizing_deadline
-                        .filter(|deadline| now >= *deadline)
-                        .map(|_| CloseReason::AuthorizationTimeout),
-                    _ => None,
-                },
-                None => None,
-            };
-            if let Some(reason) = pending_close {
-                effects.extend(self.close_admission(&session_id, reason, CloseEmission::Normal));
+            if let Some((reason, mut close_effects)) =
+                self.enforce_pending_deadline(now, &session_id)
+            {
+                effects.append(&mut close_effects);
                 if reason == CloseReason::AuthorizationTimeout {
                     effects.extend(error_effect_detail(
                         ErrorCode::AuthDenied,
@@ -2047,6 +2082,17 @@ impl SessionMachine {
                 effects.extend(self.close_admission(
                     &session_id,
                     CloseReason::ControlGraceExpired,
+                    CloseEmission::Normal,
+                ));
+                continue;
+            }
+            let unauthorized_active = self.admissions.get(&session_id).is_some_and(|admission| {
+                admission.state == AdmissionState::Active && !admission.is_authorized()
+            });
+            if unauthorized_active {
+                effects.extend(self.close_admission(
+                    &session_id,
+                    CloseReason::AuthorizationDenied,
                     CloseEmission::Normal,
                 ));
                 continue;
@@ -2150,9 +2196,9 @@ impl SessionMachine {
                 request_id,
                 generation,
                 peer,
-            } => self.handle_offer(service, request_id, generation, peer),
+            } => self.handle_offer(now, service, request_id, generation, peer),
             Event::ListServices { request_id, peer } => {
-                self.handle_list_services(request_id, &peer)
+                self.handle_list_services(now, request_id, &peer)
             }
             Event::DiscoveryOffer { offer } => self.handle_discovery_offer(now, offer),
             Event::ReserveRefused {
@@ -2261,12 +2307,15 @@ impl SessionMachine {
     }
 
     fn handle_offer(
-        &self,
+        &mut self,
+        now: Tick,
         service: ServiceName,
         request_id: RequestId,
         generation: Generation,
         peer: VerifiedPeer,
     ) -> Vec<Effect> {
+        self.control_plane
+            .refresh(MonotonicMs::from_millis(now.as_millis()));
         let Some(record) = self.services.get(&service) else {
             return error_effect_detail(
                 ErrorCode::InvalidSpec,
@@ -2282,7 +2331,8 @@ impl SessionMachine {
                 "offer requires a verified and explicitly approved peer",
             );
         }
-        let available = self.occupied_slots(&service, generation) < record.spec.mode.max_clients();
+        let available = self.control_plane.admissions_allowed()
+            && self.occupied_slots(&service, generation) < record.spec.mode.max_clients();
         vec![Effect::SendOffer {
             service: record.spec.name.clone(),
             request_id,
@@ -2294,7 +2344,14 @@ impl SessionMachine {
         }]
     }
 
-    fn handle_list_services(&self, request_id: RequestId, peer: &VerifiedPeer) -> Vec<Effect> {
+    fn handle_list_services(
+        &mut self,
+        now: Tick,
+        request_id: RequestId,
+        peer: &VerifiedPeer,
+    ) -> Vec<Effect> {
+        self.control_plane
+            .refresh(MonotonicMs::from_millis(now.as_millis()));
         if !peer.is_verified() || !peer.is_approved() {
             return error_effect_detail(
                 ErrorCode::AuthDenied,
@@ -2303,8 +2360,9 @@ impl SessionMachine {
         }
         let mut effects = Vec::new();
         for record in self.services.values() {
-            let available = self.occupied_slots(&record.spec.name, record.generation)
-                < record.spec.mode.max_clients();
+            let available = self.control_plane.admissions_allowed()
+                && self.occupied_slots(&record.spec.name, record.generation)
+                    < record.spec.mode.max_clients();
             effects.push(Effect::SendOffer {
                 service: record.spec.name.clone(),
                 request_id: request_id.clone(),
@@ -2615,8 +2673,9 @@ impl SessionMachine {
             });
             return effects;
         }
-        // Enforce expired active leases at this event's timestamp before
-        // duplicate and capacity decisions use stale admission state.
+        // Enforce expired active leases and pending handshake/authorization
+        // deadlines at this event's timestamp before duplicate and capacity
+        // decisions use stale admission state.
         let mut effects = Vec::new();
         let active_sessions: Vec<(SessionId, Generation, ServiceName, RequestId)> = self
             .admissions
@@ -2647,6 +2706,51 @@ impl SessionMachine {
                 effects.extend(expired_effects);
             }
         }
+        let pending_sessions: Vec<(SessionId, Generation, ServiceName, RequestId)> = self
+            .admissions
+            .values()
+            .filter(|admission| {
+                matches!(
+                    admission.state,
+                    AdmissionState::Reserved
+                        | AdmissionState::Negotiating
+                        | AdmissionState::Authorizing
+                )
+            })
+            .map(|admission| {
+                (
+                    admission.session_id.clone(),
+                    admission.generation,
+                    admission.service.clone(),
+                    admission.request_id.clone(),
+                )
+            })
+            .collect();
+        for (session_id, admission_generation, admission_service, admission_request) in
+            pending_sessions
+        {
+            if let Some((reason, expired_effects)) = self.enforce_pending_deadline(now, &session_id)
+            {
+                let duplicate = admission_service == service
+                    && admission_generation == generation
+                    && admission_request == request_id;
+                if duplicate {
+                    expired_duplicate = true;
+                }
+                effects.extend(expired_effects);
+                if reason == CloseReason::AuthorizationTimeout {
+                    effects.extend(error_effect_detail(
+                        ErrorCode::AuthDenied,
+                        "pending authorization decision deadline elapsed",
+                    ));
+                } else if duplicate {
+                    effects.extend(error_effect_detail(
+                        ErrorCode::NegotiationFailed,
+                        "handshake deadline elapsed before validated HELLO",
+                    ));
+                }
+            }
+        }
         if expired_duplicate {
             return effects;
         }
@@ -2667,23 +2771,10 @@ impl SessionMachine {
                 ));
                 return effects;
             }
-            let expired = match admission.state {
-                AdmissionState::Reserved | AdmissionState::Negotiating => admission
-                    .handshake_deadline
-                    .filter(|deadline| now >= *deadline)
-                    .map(|_| CloseReason::HandshakeTimeout),
-                AdmissionState::Authorizing => admission
-                    .authorizing_deadline
-                    .filter(|deadline| now >= *deadline)
-                    .map(|_| CloseReason::AuthorizationTimeout),
-                _ => None,
-            };
-            if let Some(reason) = expired {
-                effects.extend(self.close_admission(
-                    &admission.session_id,
-                    reason,
-                    CloseEmission::Normal,
-                ));
+            if let Some((reason, expired_effects)) =
+                self.enforce_pending_deadline(now, &admission.session_id)
+            {
+                effects.extend(expired_effects);
                 if reason == CloseReason::AuthorizationTimeout {
                     effects.extend(error_effect_detail(
                         ErrorCode::AuthDenied,

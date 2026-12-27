@@ -295,6 +295,48 @@ impl Drop for SessionCleanup {
     }
 }
 
+struct ReservationCleanup {
+    registry: Arc<SessionRegistry>,
+    session_id: SessionId,
+    attempt: AttemptId,
+    armed: bool,
+}
+
+impl ReservationCleanup {
+    fn new(registry: Arc<SessionRegistry>, session_id: SessionId, attempt: AttemptId) -> Self {
+        Self {
+            registry,
+            session_id,
+            attempt,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReservationCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.remove_if(&self.session_id, &self.attempt);
+        }
+    }
+}
+
+struct ConnectionTasks {
+    shutdown_started: bool,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct AcceptPause {
+    reached: Arc<std::sync::Barrier>,
+    release: Arc<std::sync::Barrier>,
+}
+
 struct SharedState {
     instance: InstanceId,
     service: ServiceConfig,
@@ -306,12 +348,16 @@ struct SharedState {
     reservation_lock: StdMutex<()>,
     revoked: StdMutex<HashSet<Fingerprint>>,
     revocation_tx: broadcast::Sender<Fingerprint>,
-    connection_tasks: StdMutex<Vec<JoinHandle<()>>>,
+    connection_tasks: StdMutex<ConnectionTasks>,
     pending_rejections: AtomicU64,
     pending_handshakes: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
     session_tx: mpsc::Sender<Session>,
     timers: TimerConfig,
+    #[cfg(test)]
+    accept_pause: StdMutex<Option<AcceptPause>>,
+    #[cfg(test)]
+    accept_loop_exited: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -343,16 +389,59 @@ impl SharedState {
         self.registry.cancel_fingerprint(fingerprint);
     }
 
+    fn lock_connection_tasks(&self) -> std::sync::MutexGuard<'_, ConnectionTasks> {
+        self.connection_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.lock_connection_tasks().shutdown_started
+    }
+
     fn begin_shutdown(&self) {
+        // Serialize the shutdown transition with session reservation and
+        // connection task registration so nothing can be added after teardown.
+        let _reservation = self
+            .reservation_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut tasks = self.lock_connection_tasks();
+        tasks.shutdown_started = true;
         let _ = self.shutdown_tx.send(true);
     }
 
     fn take_connection_tasks(&self) -> Vec<JoinHandle<()>> {
-        let mut tasks = self
-            .connection_tasks
+        let mut tasks = self.lock_connection_tasks();
+        std::mem::take(&mut tasks.tasks)
+    }
+
+    #[cfg(test)]
+    fn set_accept_pause(&self, pause: Option<AcceptPause>) {
+        *self.accept_pause.lock().unwrap_or_else(|e| e.into_inner()) = pause;
+    }
+
+    #[cfg(test)]
+    fn pause_after_accept(&self) {
+        let pause = self
+            .accept_pause
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *tasks)
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.reached.wait();
+            pause.release.wait();
+        }
+    }
+
+    #[cfg(test)]
+    fn mark_accept_loop_exited(&self) {
+        self.accept_loop_exited.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn accept_loop_exited(&self) -> bool {
+        self.accept_loop_exited.load(Ordering::Acquire)
     }
 
     fn abort_connection_tasks(&self) {
@@ -455,12 +544,19 @@ impl DirectListener {
             reservation_lock: StdMutex::new(()),
             revoked: StdMutex::new(HashSet::new()),
             revocation_tx,
-            connection_tasks: StdMutex::new(Vec::new()),
+            connection_tasks: StdMutex::new(ConnectionTasks {
+                shutdown_started: false,
+                tasks: Vec::new(),
+            }),
             pending_rejections: AtomicU64::new(0),
             pending_handshakes: AtomicU64::new(0),
             shutdown_tx,
             session_tx,
             timers,
+            #[cfg(test)]
+            accept_pause: StdMutex::new(None),
+            #[cfg(test)]
+            accept_loop_exited: std::sync::atomic::AtomicBool::new(false),
         });
         let loop_shared = shared.clone();
         let loop_shutdown = shutdown_rx.clone();
@@ -621,6 +717,8 @@ async fn accept_loop(
                 continue;
             }
         };
+        #[cfg(test)]
+        shared.pause_after_accept();
         let Ok(connection_permit) = shared.connections.clone().try_acquire_owned() else {
             shared.pending_rejections.fetch_add(1, Ordering::Relaxed);
             drop(tcp);
@@ -632,14 +730,18 @@ async fn accept_loop(
             drop(tcp);
             continue;
         };
+        let mut tasks = shared.lock_connection_tasks();
+        if tasks.shutdown_started {
+            // Shutdown raced with accept: drop the socket and permits without
+            // creating an untracked handshake task.
+            break;
+        }
         let handle = spawn_connection(&shared, tcp, connection_permit, permit);
-        let mut tasks = shared
-            .connection_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        tasks.retain(|task| !task.is_finished());
-        tasks.push(handle);
+        tasks.tasks.retain(|task| !task.is_finished());
+        tasks.tasks.push(handle);
     }
+    #[cfg(test)]
+    shared.mark_accept_loop_exited();
 }
 
 fn spawn_connection(
@@ -687,6 +789,7 @@ const CHANNEL_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 enum ReserveOutcome {
     Reserved(SessionId, watch::Receiver<bool>),
     Revoked,
+    Shutdown,
     Duplicate,
     Busy,
     Failed,
@@ -796,12 +899,18 @@ async fn handle_connection(
     shared: Arc<SharedState>,
 ) {
     let _connection_permit = connection_permit;
+    let mut shutdown_rx = shared.shutdown_tx.subscribe();
+    if *shutdown_rx.borrow() {
+        return;
+    }
     let acceptor = shared.acceptor.clone();
     let names = shared.connector_names.clone();
-    let accepted = {
-        let _handshake_guard = handshake_guard;
-        accept_tls(&acceptor, tcp, &names).await
+    let accepted = tokio::select! {
+        biased;
+        _ = wait_true(&mut shutdown_rx) => Err(LocalError::Shutdown),
+        result = accept_tls(&acceptor, tcp, &names) => result,
     };
+    drop(handshake_guard);
     let Ok((stream, peer)) = accepted else {
         return;
     };
@@ -812,7 +921,6 @@ async fn handle_connection(
     let Ok(mut channel) = SignalChannel::new(stream, peer.clone()) else {
         return;
     };
-    let mut shutdown_rx = shared.shutdown_tx.subscribe();
     if *shutdown_rx.borrow() {
         close_pre_grant(&mut channel).await;
         return;
@@ -895,7 +1003,9 @@ async fn handle_connection(
                         .reservation_lock
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if shared.is_revoked(peer.fingerprint) {
+                    if shared.is_shutting_down() {
+                        ReserveOutcome::Shutdown
+                    } else if shared.is_revoked(peer.fingerprint) {
                         ReserveOutcome::Revoked
                     } else if shared.registry.contains_attempt(&attempt) {
                         ReserveOutcome::Duplicate
@@ -914,7 +1024,7 @@ async fn handle_connection(
                 };
                 let (session_id, cancel_rx) = match reservation {
                     ReserveOutcome::Reserved(session_id, cancel_rx) => (session_id, cancel_rx),
-                    ReserveOutcome::Revoked => {
+                    ReserveOutcome::Revoked | ReserveOutcome::Shutdown => {
                         close_pre_grant(&mut channel).await;
                         return;
                     }
@@ -946,7 +1056,15 @@ async fn handle_connection(
                         return;
                     }
                 };
-                if *cancel_rx.borrow() || shared.is_revoked(peer.fingerprint) {
+                let mut reservation_cleanup = ReservationCleanup::new(
+                    shared.registry.clone(),
+                    session_id.clone(),
+                    attempt.clone(),
+                );
+                if *cancel_rx.borrow()
+                    || shared.is_revoked(peer.fingerprint)
+                    || shared.is_shutting_down()
+                {
                     shared.registry.remove_if(&session_id, &attempt);
                     close_pre_grant(&mut channel).await;
                     return;
@@ -981,7 +1099,10 @@ async fn handle_connection(
                         .reservation_lock
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if *cancel_rx.borrow() || shared.is_revoked(peer.fingerprint) {
+                    if *cancel_rx.borrow()
+                        || shared.is_revoked(peer.fingerprint)
+                        || shared.is_shutting_down()
+                    {
                         false
                     } else if let Some(channel) = channel_opt.take() {
                         let session = Session::new_listener(
@@ -1005,6 +1126,8 @@ async fn handle_connection(
                     if let Some(mut channel) = channel_opt {
                         close_pre_grant(&mut channel).await;
                     }
+                } else {
+                    reservation_cleanup.disarm();
                 }
                 return;
             }
@@ -2949,5 +3072,93 @@ mod tests {
         assert!(stop);
         assert!(started.elapsed() < expected_delay);
         assert!(started.elapsed() >= Duration::from_millis(5));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn drop_after_accept_before_spawn_leaves_no_untracked_handshake_task() {
+        let mut entropy = [0u8; 8];
+        getrandom::fill(&mut entropy).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-direct-drop-race-{}-{}",
+            std::process::id(),
+            hex::encode(entropy)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (ca_pem, issuer) = test_ca();
+        let listener_san = "listener.mxcat.test";
+        let connector_san = "connector.mxcat.test";
+        let _listener_identity = write_test_identity(
+            &root.join("listener"),
+            &ca_pem,
+            &issuer,
+            listener_san,
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            connector_san,
+        );
+        let service = ServiceConfig::new(
+            ServiceName::new("foo").unwrap(),
+            Port::new(18080).unwrap(),
+            ServiceMode::Exclusive,
+        );
+        let config = ListenerConfig::new(
+            root.join("listener"),
+            "127.0.0.1:0".parse().unwrap(),
+            service,
+        );
+        let listener = DirectListener::bind(config).await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let addr = listener.local_addr();
+        let shared = listener.shared.clone();
+
+        let pause = AcceptPause {
+            reached: Arc::new(std::sync::Barrier::new(2)),
+            release: Arc::new(std::sync::Barrier::new(2)),
+        };
+        shared.set_accept_pause(Some(pause.clone()));
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        pause.reached.wait();
+
+        drop(listener);
+        pause.release.wait();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !shared.accept_loop_exited() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("accept loop must exit promptly after shutdown");
+
+        assert_eq!(shared.pending_handshakes.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.registry.count(), 0);
+        assert_eq!(
+            shared.connections.available_permits(),
+            DEFAULT_MAX_SESSIONS,
+            "connection permit must be returned by the aborted accept path"
+        );
+        assert_eq!(
+            shared.semaphore.available_permits(),
+            DEFAULT_MAX_PENDING_HANDSHAKES,
+            "handshake permit must be returned by the aborted accept path"
+        );
+        {
+            let tasks = shared.lock_connection_tasks();
+            assert!(
+                tasks.tasks.is_empty(),
+                "no handle_connection task may remain after listener drop"
+            );
+        }
+
+        let mut client = client;
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("client must observe listener teardown promptly");
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "accepted connection must be closed without a handshake"
+        );
     }
 }

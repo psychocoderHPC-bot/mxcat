@@ -2019,6 +2019,10 @@ pub trait StateStore: Send + Sync {
     }
     /// Unlock for a fresh login that will replace stale revoked credentials.
     /// Must validate the passphrase but must not restore revoked credentials.
+    /// Unlike `unlock`, a durable credential-revocation marker does not block
+    /// preparing the key store, because a successful fresh login atomically
+    /// replaces the credentials and clears that marker; a failed login leaves
+    /// the marker fail-closed.
     fn unlock_for_new_login(&self, passphrase: &str) -> Result<(), StoreError> {
         self.unlock(passphrase)
     }
@@ -2061,6 +2065,16 @@ pub struct ProfileStateStore {
     root: PathBuf,
     secrets: EncryptedFileStore<KeyBridge>,
     key_provider: Arc<dyn SecretKeyProvider>,
+    /// Serializes key-provider installation/removal with credential reads and
+    /// writes. `unlock` holds the write side across provider install and
+    /// credential verification so a concurrent unlock or lock cannot swap the
+    /// provider between those steps; credential operations take the read side
+    /// so they cannot derive keys while the provider is being replaced.
+    ///
+    /// Lock order: this is a leaf lock. Engine callers may hold
+    /// `credential_lock` (or `login_start_lock -> credential_lock`) before
+    /// entering store operations, and the store never acquires engine locks.
+    operation_lock: std::sync::RwLock<()>,
 }
 
 impl fmt::Debug for ProfileStateStore {
@@ -2088,6 +2102,7 @@ impl ProfileStateStore {
             root: paths.profile_state_dir.clone(),
             secrets,
             key_provider,
+            operation_lock: std::sync::RwLock::new(()),
         })
     }
 
@@ -2206,6 +2221,10 @@ impl StateStore for ProfileStateStore {
     }
 
     fn load_credentials(&self) -> Result<Option<StoredCredentials>, StoreError> {
+        let _operation = self
+            .operation_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(reason) = self.active_credentials_revoked_reason()? {
             return Err(StoreError::CredentialsRevoked(reason));
         }
@@ -2219,6 +2238,10 @@ impl StateStore for ProfileStateStore {
         credentials.validate()?;
         let credentials = credentials.normalized();
         let mut bytes = serde_json::to_vec(&credentials).map_err(|_| StoreError::Corrupt)?;
+        let _operation = self
+            .operation_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let result = self.secrets.save(CREDENTIALS_ENTRY, &bytes);
         bytes.fill(0);
         result?;
@@ -2227,6 +2250,10 @@ impl StateStore for ProfileStateStore {
     }
 
     fn unlock(&self, passphrase: &str) -> Result<(), StoreError> {
+        let _operation = self
+            .operation_lock
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(reason) = self.active_credentials_revoked_reason()? {
             return Err(StoreError::CredentialsRevoked(reason));
         }
@@ -2248,6 +2275,10 @@ impl StateStore for ProfileStateStore {
     }
 
     fn unlock_for_new_login(&self, passphrase: &str) -> Result<(), StoreError> {
+        let _operation = self
+            .operation_lock
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.key_provider.unlock(passphrase)?;
         match self.credentials_file_present() {
             Ok(true) => match self.read_credentials_raw() {
@@ -2266,26 +2297,46 @@ impl StateStore for ProfileStateStore {
     }
 
     fn lock(&self) {
+        let _operation = self
+            .operation_lock
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.key_provider.lock();
     }
 
     fn is_locked(&self) -> bool {
+        let _operation = self
+            .operation_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.credentials_locked().unwrap_or(true)
     }
 
     fn key_material_unlocked(&self) -> bool {
+        let _operation = self
+            .operation_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.key_provider.is_unlocked()
     }
 
     fn delete_credentials(&self) -> Result<(), StoreError> {
-        if self.is_locked() {
+        let _operation = self
+            .operation_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.credentials_locked().unwrap_or(true) {
             return Ok(());
         }
         self.unlink_credentials()
     }
 
     fn delete_credentials_if_unlocked(&self) -> Result<bool, StoreError> {
-        if self.is_locked() {
+        let _operation = self
+            .operation_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.credentials_locked().unwrap_or(true) {
             return Ok(false);
         }
         self.unlink_credentials()?;
@@ -2293,6 +2344,10 @@ impl StateStore for ProfileStateStore {
     }
 
     fn delete_credentials_while_locked(&self) -> Result<(), StoreError> {
+        let _operation = self
+            .operation_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.unlink_credentials()
     }
 
@@ -2774,5 +2829,280 @@ mod atomic_write_tests {
             "temporary files leaked: {leftovers:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod unlock_concurrency_tests {
+    use super::*;
+    use std::sync::{Condvar, Mutex, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct GateState {
+        armed_unlock_pause: bool,
+        unlock_paused: bool,
+        release_unlock: bool,
+        right_unlock_invoked: bool,
+        armed_lock_pause: bool,
+        lock_paused: bool,
+        release_lock: bool,
+    }
+
+    struct TestGate {
+        state: Mutex<GateState>,
+        changed: Condvar,
+    }
+
+    impl TestGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(GateState::default()),
+                changed: Condvar::new(),
+            })
+        }
+    }
+
+    struct GatedKeyProvider {
+        inner: UnlockablePassphraseKeyProvider,
+        gate: Arc<TestGate>,
+    }
+
+    impl SecretKeyProvider for GatedKeyProvider {
+        fn derive_keys(&self, salt: &[u8; 16], out: &mut [u8; 64]) -> Result<(), StoreError> {
+            self.inner.derive_keys(salt, out)
+        }
+
+        fn kdf_iterations(&self) -> Option<u32> {
+            self.inner.kdf_iterations()
+        }
+
+        fn derive_keys_with_iterations(
+            &self,
+            salt: &[u8; 16],
+            iterations: Option<u32>,
+            out: &mut [u8; 64],
+        ) -> Result<(), StoreError> {
+            self.inner
+                .derive_keys_with_iterations(salt, iterations, out)
+        }
+
+        fn unlock(&self, passphrase: &str) -> Result<(), StoreError> {
+            let result = self.inner.unlock(passphrase);
+            let mut state = self.gate.state.lock().unwrap();
+            if state.armed_unlock_pause {
+                if passphrase == "wrong-passphrase" {
+                    state.unlock_paused = true;
+                    self.gate.changed.notify_all();
+                    while !state.release_unlock {
+                        state = self.gate.changed.wait(state).unwrap();
+                    }
+                } else {
+                    state.right_unlock_invoked = true;
+                    self.gate.changed.notify_all();
+                }
+            }
+            drop(state);
+            result
+        }
+
+        fn lock(&self) {
+            let mut state = self.gate.state.lock().unwrap();
+            if state.armed_lock_pause {
+                state.lock_paused = true;
+                self.gate.changed.notify_all();
+                while !state.release_lock {
+                    state = self.gate.changed.wait(state).unwrap();
+                }
+            }
+            drop(state);
+            self.inner.lock();
+        }
+
+        fn is_unlocked(&self) -> bool {
+            self.inner.is_unlocked()
+        }
+    }
+
+    fn wait_until(gate: &Arc<TestGate>, predicate: impl Fn(&GateState) -> bool) {
+        let mut state = gate.state.lock().unwrap();
+        while !predicate(&state) {
+            state = gate.changed.wait(state).unwrap();
+        }
+    }
+
+    fn wait_until_timeout(
+        gate: &Arc<TestGate>,
+        predicate: impl Fn(&GateState) -> bool,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = gate.state.lock().unwrap();
+        loop {
+            if predicate(&state) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = gate.changed.wait_timeout(state, deadline - now).unwrap();
+            state = next;
+        }
+    }
+
+    fn private_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mxcat-store-unlock-{label}-{}-{}",
+            std::process::id(),
+            hex::encode(random_suffix())
+        ));
+        fs::create_dir(&dir).unwrap();
+        set_mode(&dir, 0o700).unwrap();
+        ensure_private_dir(&dir).unwrap();
+        dir
+    }
+
+    fn sample_credentials() -> StoredCredentials {
+        StoredCredentials {
+            schema_version: CREDENTIALS_SCHEMA_VERSION,
+            user_id: "@user:example.org".into(),
+            device_id: "TESTDEVICE".into(),
+            homeserver: "https://matrix.example.org".into(),
+            access_token: SecretText::new("ACCESS-TOKEN"),
+            refresh_token: None,
+            oauth_session_json: None,
+            access_token_expires_at_ms: None,
+            saved_at_ms: 1,
+        }
+    }
+
+    fn seed_locked_store(label: &str, gate: Arc<TestGate>) -> (Arc<ProfileStateStore>, PathBuf) {
+        let base = private_test_dir(label);
+        let state_root = base.join("state");
+        let profile_state_dir = state_root.join("default");
+        let runtime_base = base.join("runtime");
+        let runtime_root = runtime_base.join("mxcat");
+        let runtime_dir = runtime_root.join("default");
+        let socket_path = runtime_dir.join("daemon.sock");
+        let lock_path = runtime_dir.join("daemon.lock");
+        let paths = ProfilePaths {
+            profile: "default".into(),
+            config_path: base.join("config.toml"),
+            state_root,
+            profile_state_dir,
+            runtime_base,
+            runtime_root,
+            runtime_dir,
+            socket_path,
+            lock_path,
+        };
+        let provider = Arc::new(GatedKeyProvider {
+            inner: UnlockablePassphraseKeyProvider::with_iterations(1),
+            gate,
+        });
+        let store = Arc::new(ProfileStateStore::open(&paths, provider).unwrap());
+        store.unlock("correct-passphrase").unwrap();
+        store.save_credentials(&sample_credentials()).unwrap();
+        store.lock();
+        assert!(store.is_locked());
+        assert!(!store.key_material_unlocked());
+        (store, base)
+    }
+
+    #[test]
+    fn concurrent_unlock_serializes_provider_install_and_verification() {
+        let gate = TestGate::new();
+        let (store, dir) = seed_locked_store("install-verify", Arc::clone(&gate));
+        gate.state.lock().unwrap().armed_unlock_pause = true;
+
+        let wrong_store = Arc::clone(&store);
+        let wrong_handle = thread::spawn(move || wrong_store.unlock("wrong-passphrase"));
+        wait_until(&gate, |state| state.unlock_paused);
+
+        let right_store = Arc::clone(&store);
+        let (started_tx, started_rx) = mpsc::channel();
+        let right_handle = thread::spawn(move || {
+            let _ = started_tx.send(());
+            right_store.unlock("correct-passphrase")
+        });
+        started_rx.recv().unwrap();
+        let right_swapped_while_wrong_paused = wait_until_timeout(
+            &gate,
+            |state| state.right_unlock_invoked,
+            Duration::from_millis(500),
+        );
+        {
+            let mut state = gate.state.lock().unwrap();
+            state.release_unlock = true;
+            gate.changed.notify_all();
+        }
+
+        let wrong_result = wrong_handle.join().unwrap();
+        let right_result = right_handle.join().unwrap();
+        assert_eq!(wrong_result, Err(StoreError::UnlockFailed));
+        assert_eq!(right_result, Ok(()));
+        assert!(
+            !right_swapped_while_wrong_paused,
+            "concurrent correct unlock installed a provider while wrong unlock held the store"
+        );
+        assert!(store.key_material_unlocked());
+        let loaded = store
+            .load_credentials()
+            .unwrap()
+            .expect("credentials remain readable");
+        assert_eq!(loaded.access_token.expose(), "ACCESS-TOKEN");
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_wrong_unlock_lock_does_not_clear_concurrent_correct_provider() {
+        let gate = TestGate::new();
+        let (store, dir) = seed_locked_store("failed-lock", Arc::clone(&gate));
+        gate.state.lock().unwrap().armed_lock_pause = true;
+
+        let wrong_store = Arc::clone(&store);
+        let wrong_handle = thread::spawn(move || wrong_store.unlock("wrong-passphrase"));
+        wait_until(&gate, |state| state.lock_paused);
+
+        let right_store = Arc::clone(&store);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let right_handle = thread::spawn(move || {
+            let _ = started_tx.send(());
+            let result = right_store.unlock("correct-passphrase");
+            let _ = done_tx.send(result.is_ok());
+            result
+        });
+        started_rx.recv().unwrap();
+        let right_completed_while_wrong_lock_paused =
+            done_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+        {
+            let mut state = gate.state.lock().unwrap();
+            state.release_lock = true;
+            gate.changed.notify_all();
+        }
+
+        let wrong_result = wrong_handle.join().unwrap();
+        let right_result = right_handle.join().unwrap();
+        assert_eq!(wrong_result, Err(StoreError::UnlockFailed));
+        assert_eq!(right_result, Ok(()));
+        assert!(
+            !right_completed_while_wrong_lock_paused,
+            "concurrent correct unlock completed while wrong unlock held the store"
+        );
+        assert!(
+            store.key_material_unlocked(),
+            "failed wrong unlock lock() cleared the concurrent correct provider"
+        );
+        let loaded = store
+            .load_credentials()
+            .unwrap()
+            .expect("correct provider remains readable");
+        assert_eq!(loaded.access_token.expose(), "ACCESS-TOKEN");
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
     }
 }

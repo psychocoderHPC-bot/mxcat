@@ -1488,3 +1488,139 @@ fn has_overdue_timers_reports_expired_control_plane_grace() {
     assert!(machine.has_overdue_timers(Tick::from_millis(120_000)));
     assert!(machine.has_overdue_timers(Tick::from_millis(999_999)));
 }
+
+#[test]
+fn offers_and_list_services_reflect_control_plane_gate_and_refresh() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen_multi("svc", 2));
+    let asking = peer("ASKER");
+
+    let healthy = machine.step(
+        Tick::ZERO,
+        Input::Event(Event::Offer {
+            service: service.clone(),
+            request_id: request(1),
+            generation,
+            peer: asking.clone(),
+        }),
+    );
+    assert!(matches!(
+        healthy.as_slice(),
+        [Effect::SendOffer {
+            available: true,
+            ..
+        }]
+    ));
+
+    let failed = machine.step(Tick::ZERO, Input::Event(Event::SyncFailed));
+    assert!(failed.is_empty());
+    assert!(!machine.admissions_allowed());
+    let offer = machine.step(
+        Tick::from_millis(1_000),
+        Input::Event(Event::Offer {
+            service: service.clone(),
+            request_id: request(2),
+            generation,
+            peer: asking.clone(),
+        }),
+    );
+    assert!(matches!(
+        offer.as_slice(),
+        [Effect::SendOffer {
+            available: false,
+            ..
+        }]
+    ));
+    let listed = machine.step(
+        Tick::from_millis(1_000),
+        Input::Event(Event::ListServices {
+            request_id: request(3),
+            peer: asking.clone(),
+        }),
+    );
+    assert!(listed.iter().all(|effect| matches!(
+        effect,
+        Effect::SendOffer {
+            available: false,
+            ..
+        }
+    )));
+
+    let unrefreshed = machine.step(
+        Tick::from_millis(120_000),
+        Input::Event(Event::ListServices {
+            request_id: request(4),
+            peer: asking.clone(),
+        }),
+    );
+    assert!(unrefreshed.iter().all(|effect| matches!(
+        effect,
+        Effect::SendOffer {
+            available: false,
+            ..
+        }
+    )));
+    assert_eq!(
+        machine.control_plane_state(),
+        ControlPlaneState::GraceExpired
+    );
+
+    let restored = machine.step(
+        Tick::from_millis(120_001),
+        Input::Event(Event::SyncRestored),
+    );
+    assert!(restored.is_empty());
+    let still_blocked = machine.step(
+        Tick::from_millis(120_002),
+        Input::Event(Event::Offer {
+            service: service.clone(),
+            request_id: request(5),
+            generation,
+            peer: asking.clone(),
+        }),
+    );
+    assert!(matches!(
+        still_blocked.as_slice(),
+        [Effect::SendOffer {
+            available: false,
+            ..
+        }]
+    ));
+    let refreshed = machine.step(
+        Tick::from_millis(120_003),
+        Input::Event(Event::TrustRefreshed),
+    );
+    assert!(refreshed.is_empty());
+    assert!(machine.admissions_allowed());
+    let available_offer = machine.step(
+        Tick::from_millis(120_004),
+        Input::Event(Event::Offer {
+            service: service.clone(),
+            request_id: request(6),
+            generation,
+            peer: asking.clone(),
+        }),
+    );
+    assert!(matches!(
+        available_offer.as_slice(),
+        [Effect::SendOffer {
+            available: true,
+            ..
+        }]
+    ));
+    let available_list = machine.step(
+        Tick::from_millis(120_005),
+        Input::Event(Event::ListServices {
+            request_id: request(7),
+            peer: asking,
+        }),
+    );
+    assert!(available_list.iter().all(|effect| matches!(
+        effect,
+        Effect::SendOffer {
+            available: true,
+            ..
+        }
+    )));
+}

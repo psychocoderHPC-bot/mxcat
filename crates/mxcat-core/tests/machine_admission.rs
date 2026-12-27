@@ -2775,3 +2775,167 @@ fn stale_generation_grant_rejected_and_invalidated() {
         Some(AdmissionState::Authorizing)
     );
 }
+
+#[test]
+fn invalidated_active_capability_closes_on_tick_and_session_activity() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+
+    let (tick_session, _) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        tick(0),
+        &service,
+        generation,
+        request(1),
+        peer_a.clone(),
+    );
+    machine
+        .admission(&tick_session)
+        .expect("admission")
+        .authorized_session()
+        .expect("live capability")
+        .invalidate();
+    let closed = machine.step(tick(1), Input::Timer(TimerTick::Tick));
+    assert_eq!(count_release(&closed), 1);
+    assert!(closed.iter().any(|effect| matches!(
+        effect,
+        Effect::CloseSession {
+            session_id,
+            reason: CloseReason::AuthorizationDenied,
+            ..
+        } if *session_id == tick_session
+    )));
+    assert_eq!(
+        machine.closed_reason(&tick_session),
+        Some(CloseReason::AuthorizationDenied)
+    );
+    assert_eq!(machine.available_slots(&service), Some(1));
+    assert!(machine.session(&tick_session).is_none());
+
+    let (activity_session, _) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        tick(2),
+        &service,
+        generation,
+        request(2),
+        peer_a,
+    );
+    machine
+        .admission(&activity_session)
+        .expect("admission")
+        .authorized_session()
+        .expect("live capability")
+        .invalidate();
+    let closed_activity = machine.step(
+        tick(3),
+        Input::Completion(Completion::new(
+            activity_session.clone(),
+            generation,
+            CompletionPayload::SessionActivity,
+        )),
+    );
+    assert_eq!(count_release(&closed_activity), 1);
+    assert!(closed_activity.iter().any(|effect| matches!(
+        effect,
+        Effect::CloseSession {
+            session_id,
+            reason: CloseReason::AuthorizationDenied,
+            ..
+        } if *session_id == activity_session
+    )));
+    assert_eq!(
+        machine.closed_reason(&activity_session),
+        Some(CloseReason::AuthorizationDenied)
+    );
+    assert_eq!(machine.available_slots(&service), Some(1));
+    assert!(machine.session(&activity_session).is_none());
+}
+
+#[test]
+fn reserve_expires_elapsed_pending_admissions_before_capacity_scan() {
+    let mut reserved_machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut reserved_machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let (reserved, _) = reserve_session(
+        &mut reserved_machine,
+        tick(0),
+        &service,
+        generation,
+        request(1),
+        peer_a.clone(),
+    );
+    let replaced = reserved_machine.step(
+        tick(30_000),
+        Input::Event(Event::Reserve {
+            service: service.clone(),
+            request_id: request(2),
+            generation,
+            peer: peer_a.clone(),
+        }),
+    );
+    assert_eq!(count_release(&replaced), 1);
+    assert!(!replaced.iter().any(is_busy));
+    assert!(
+        replaced
+            .iter()
+            .any(|effect| matches!(effect, Effect::SendGrant { .. }))
+    );
+    assert_eq!(
+        reserved_machine.admission_state(&reserved),
+        Some(AdmissionState::Closed)
+    );
+    assert_eq!(
+        reserved_machine.closed_reason(&reserved),
+        Some(CloseReason::HandshakeTimeout)
+    );
+    assert_eq!(reserved_machine.available_slots(&service), Some(0));
+
+    let mut authorizing_machine = SessionMachine::new();
+    let generation = listen_service(&mut authorizing_machine, listen("svc"));
+    let (authorizing, _) = reserve_session(
+        &mut authorizing_machine,
+        tick(0),
+        &service,
+        generation,
+        request(1),
+        peer_a.clone(),
+    );
+    start_authorization(
+        &mut authorizing_machine,
+        tick(0),
+        &authorizing,
+        generation,
+        peer_a.clone(),
+    );
+    let replaced = authorizing_machine.step(
+        tick(30_000),
+        Input::Event(Event::Reserve {
+            service: service.clone(),
+            request_id: request(2),
+            generation,
+            peer: peer_a,
+        }),
+    );
+    assert_eq!(count_release(&replaced), 1);
+    assert!(!replaced.iter().any(is_busy));
+    assert!(
+        replaced
+            .iter()
+            .any(|effect| matches!(effect, Effect::SendGrant { .. }))
+    );
+    assert_eq!(
+        authorizing_machine.admission_state(&authorizing),
+        Some(AdmissionState::Closed)
+    );
+    assert_eq!(
+        authorizing_machine.closed_reason(&authorizing),
+        Some(CloseReason::AuthorizationTimeout)
+    );
+    assert_eq!(authorizing_machine.available_slots(&service), Some(0));
+}
