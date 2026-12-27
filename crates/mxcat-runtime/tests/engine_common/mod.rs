@@ -1097,6 +1097,8 @@ struct HubState {
     create_session_no_ice_path: BTreeMap<String, String>,
     candidate_gated_devices: BTreeSet<String>,
     local_candidate_devices: BTreeSet<String>,
+    remote_candidate_gates: BTreeMap<String, ListDevicesBlock>,
+    stalled_ice_gathering_devices: BTreeSet<String>,
     applied_remote_candidates: BTreeMap<String, usize>,
     applied_candidate_strings: BTreeMap<String, Vec<String>>,
     fail_approval_sync: BTreeSet<String>,
@@ -1147,6 +1149,8 @@ impl LoopbackHub {
                 create_session_no_ice_path: BTreeMap::new(),
                 candidate_gated_devices: BTreeSet::new(),
                 local_candidate_devices: BTreeSet::new(),
+                remote_candidate_gates: BTreeMap::new(),
+                stalled_ice_gathering_devices: BTreeSet::new(),
                 applied_remote_candidates: BTreeMap::new(),
                 applied_candidate_strings: BTreeMap::new(),
                 fail_approval_sync: BTreeSet::new(),
@@ -1353,6 +1357,39 @@ impl LoopbackHub {
             .unwrap()
             .local_candidate_devices
             .insert(device_id.to_owned());
+    }
+
+    /// Keep a loopback RTC peer's signaling-event pump pending so tests can
+    /// inject protocol ICE messages before its automatic `ice_done`.
+    pub fn stall_local_ice_gathering(&self, device_id: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .stalled_ice_gathering_devices
+            .insert(device_id.to_owned());
+    }
+
+    pub fn block_next_remote_candidate(&self, device_id: &str) -> ListDevicesBlock {
+        let block = ListDevicesBlock {
+            entered: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        self.inner.lock().unwrap().remote_candidate_gates.insert(
+            device_id.to_owned(),
+            ListDevicesBlock {
+                entered: Arc::clone(&block.entered),
+                release: Arc::clone(&block.release),
+            },
+        );
+        block
+    }
+
+    fn take_remote_candidate_gate(&self, device_id: &str) -> Option<ListDevicesBlock> {
+        self.inner
+            .lock()
+            .unwrap()
+            .remote_candidate_gates
+            .remove(device_id)
     }
 
     pub fn remote_candidates_applied(&self, device_id: &str) -> usize {
@@ -2934,6 +2971,10 @@ impl RtcPeer for LoopbackRtcPeer {
             if !loopback_candidate_allowed(&self.network_policy, &candidate.candidate.candidate) {
                 return Ok(CandidateOutcome::DroppedPolicy);
             }
+            if let Some(block) = self.hub.take_remote_candidate_gate(&self.local_device) {
+                block.entered.add_permits(1);
+                let _permit = block.release.acquire().await;
+            }
             self.hub
                 .record_remote_candidate(&self.local_device, candidate.candidate.candidate.clone());
             if self.require_remote_candidate {
@@ -2946,6 +2987,16 @@ impl RtcPeer for LoopbackRtcPeer {
 
     fn next_signaling_event<'a>(&'a self) -> RtcFuture<'a, SignalingEvent> {
         Box::pin(async move {
+            if self
+                .hub
+                .inner
+                .lock()
+                .unwrap()
+                .stalled_ice_gathering_devices
+                .contains(&self.local_device)
+            {
+                std::future::pending::<()>().await;
+            }
             if self.emit_local_candidate {
                 let index = self.local_candidate_index.fetch_add(1, Ordering::AcqRel);
                 let limit = if self.hub.multi_local_candidates(&self.local_device) {

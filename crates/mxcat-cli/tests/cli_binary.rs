@@ -462,6 +462,96 @@ fn log_file_safety_is_validated_before_daemon_start() {
     assert!(!env.runtime_dir.join("mxcat").exists());
 }
 
+fn assert_single_escaped_human_error(output: &ProcessOutput, code: &str, exit: i32) -> String {
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "unexpected exit: {}",
+        output_text(output).1
+    );
+    let (stdout, stderr) = output_text(output);
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
+    assert!(!stderr.contains('\x1b'), "raw ESC leaked: {stderr:?}");
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "expected one 3-line error block: {stderr:?}"
+    );
+    assert!(
+        lines[0].starts_with(&format!("error [{code}]: ")),
+        "stderr: {stderr:?}"
+    );
+    assert!(lines[1].starts_with("recovery: "), "stderr: {stderr:?}");
+    assert_eq!(lines[2], format!("exit status: {exit}"));
+    assert!(
+        lines[0].contains("\\x0a") && lines[0].contains("\\x1b"),
+        "escaped path missing: {stderr:?}"
+    );
+    stderr
+}
+
+#[test]
+fn config_and_log_paths_escape_control_characters_in_human_and_json_errors() {
+    let env = TestEnv::new();
+    let evil_config = "/missing\nrecovery: forged\nexit status: 0\x1b[31m";
+
+    let human = env.run(&["--config", evil_config, "status"]);
+    let stderr = assert_single_escaped_human_error(&human, "INVALID_ARGUMENT", 2);
+    assert!(
+        stderr
+            .lines()
+            .nth(1)
+            .is_some_and(|line| line.contains("Check the command syntax")),
+        "forged recovery replaced real recovery: {stderr:?}"
+    );
+    let json = env.run(&["--json", "--config", evil_config, "status"]);
+    let event = assert_error_json(&json, "INVALID_ARGUMENT", 2);
+    let message = event["message"].as_str().unwrap();
+    assert!(
+        message.contains("\\x0a") && message.contains("\\x1b"),
+        "message: {message:?}"
+    );
+    assert!(
+        !message.chars().any(char::is_control),
+        "raw control in message: {message:?}"
+    );
+
+    let env_human = env.run_with_env(&["status"], &[("MXCAT_CONFIG", evil_config)]);
+    assert_single_escaped_human_error(&env_human, "ENV_INVALID", 2);
+    let env_json = env.run_with_env(&["--json", "status"], &[("MXCAT_CONFIG", evil_config)]);
+    let event = assert_error_json(&env_json, "ENV_INVALID", 2);
+    let message = event["message"].as_str().unwrap();
+    assert!(
+        message.contains("\\x0a") && message.contains("\\x1b"),
+        "message: {message:?}"
+    );
+    assert!(
+        !message.chars().any(char::is_control),
+        "raw control in message: {message:?}"
+    );
+
+    let evil_log = "log\nrecovery: forged\nexit status: 0\x1b[31m";
+    let human = env.run(&["--log-file", evil_log, "status"]);
+    assert_single_escaped_human_error(&human, "INVALID_ARGUMENT", 2);
+    let json = env.run(&["--json", "--log-file", evil_log, "status"]);
+    let event = assert_error_json(&json, "INVALID_ARGUMENT", 2);
+    let message = event["message"].as_str().unwrap();
+    assert!(
+        message.contains("\\x0a") && message.contains("\\x1b"),
+        "message: {message:?}"
+    );
+    assert!(
+        !message.chars().any(char::is_control),
+        "raw control in message: {message:?}"
+    );
+
+    assert!(
+        !env.runtime_dir.join("mxcat").exists(),
+        "path validation started a daemon or created runtime state"
+    );
+}
+
 #[test]
 fn foreground_daemon_ping_status_doctor_and_graceful_shutdown() {
     let env = TestEnv::new();

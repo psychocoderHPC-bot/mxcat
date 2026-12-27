@@ -829,6 +829,141 @@ async fn minimum_valid_config_forwards_stream_without_budget_stall() {
     listener.shutdown().await;
 }
 
+fn constrained_admission_config(multiplier: usize) -> SessionConfig {
+    let window = 16 * 1024;
+    let max_data_payload = 16 * 1024;
+    SessionConfig {
+        stream: StreamConfig {
+            initial_receive_window: window as u32,
+            max_data_payload,
+            stream_queue_limit: max_data_payload,
+            session_queue_limit: multiplier * window,
+            daemon_queue_limit: multiplier * window,
+            control_reserve: 0,
+            ..StreamConfig::default()
+        },
+        ..fast_config()
+    }
+}
+
+#[tokio::test]
+async fn constrained_admission_refuses_stream_that_would_consume_outbound_headroom() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let target_task = tokio::spawn(echo_target(target_listener));
+
+    let config = constrained_admission_config(2);
+    config.validate().expect("32 KiB admission config");
+    let Stack {
+        connector,
+        listener,
+        ..
+    } = start_stack(target_addr, config).await;
+
+    let mut first = connect_local(connector.local_addr()).await;
+    first.set_nodelay(true).ok();
+    first.write_all(b"first-stream").await.expect("first write");
+    let mut first_reply = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(2), first.read_exact(&mut first_reply))
+        .await
+        .expect("first read timeout")
+        .expect("first read");
+    assert_eq!(&first_reply, b"first-stream");
+
+    let mut refused = connect_local(connector.local_addr()).await;
+    let _ = refused.write_all(b"second-stream").await;
+    let mut probe = [0u8; 1];
+    let refused_read = tokio::time::timeout(Duration::from_secs(2), refused.read(&mut probe))
+        .await
+        .expect("refused stream close timeout");
+    assert!(
+        matches!(refused_read, Ok(0) | Err(_)),
+        "second admission must be refused instead of consuming outbound headroom"
+    );
+    wait_for("only one admitted stream", Duration::from_secs(2), || {
+        connector.active_streams() == 1
+    })
+    .await;
+
+    first
+        .write_all(b"still-alive!")
+        .await
+        .expect("first still writes");
+    let mut alive_reply = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(2), first.read_exact(&mut alive_reply))
+        .await
+        .expect("alive read timeout")
+        .expect("alive read");
+    assert_eq!(&alive_reply, b"still-alive!");
+
+    drop((first, refused));
+    tokio::time::timeout(Duration::from_secs(3), connector.wait_idle())
+        .await
+        .expect("connector idle timeout");
+    tokio::time::timeout(Duration::from_secs(3), listener.wait_idle())
+        .await
+        .expect("listener idle timeout");
+    assert_eq!(connector.session_reserved_bytes(), 0);
+    assert_eq!(listener.session_reserved_bytes(), 0);
+    connector.shutdown().await;
+    listener.shutdown().await;
+    target_task.abort();
+    let _ = target_task.await;
+}
+
+#[tokio::test]
+async fn two_admitted_streams_progress_with_preserved_outbound_headroom() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let target_task = tokio::spawn(echo_target(target_listener));
+
+    let config = constrained_admission_config(3);
+    config.validate().expect("48 KiB admission config");
+    let Stack {
+        connector,
+        listener,
+        ..
+    } = start_stack(target_addr, config).await;
+
+    let mut first = connect_local(connector.local_addr()).await;
+    let mut second = connect_local(connector.local_addr()).await;
+    first.set_nodelay(true).ok();
+    second.set_nodelay(true).ok();
+    let first_payload = vec![0x31u8; 128];
+    let second_payload = vec![0x32u8; 128];
+    first.write_all(&first_payload).await.expect("first write");
+    second
+        .write_all(&second_payload)
+        .await
+        .expect("second write");
+    let mut first_reply = vec![0u8; first_payload.len()];
+    let mut second_reply = vec![0u8; second_payload.len()];
+    tokio::time::timeout(Duration::from_secs(2), first.read_exact(&mut first_reply))
+        .await
+        .expect("first read timeout")
+        .expect("first read");
+    tokio::time::timeout(Duration::from_secs(2), second.read_exact(&mut second_reply))
+        .await
+        .expect("second read timeout")
+        .expect("second read");
+    assert_eq!(first_reply, first_payload);
+    assert_eq!(second_reply, second_payload);
+
+    drop((first, second));
+    tokio::time::timeout(Duration::from_secs(3), connector.wait_idle())
+        .await
+        .expect("connector idle timeout");
+    tokio::time::timeout(Duration::from_secs(3), listener.wait_idle())
+        .await
+        .expect("listener idle timeout");
+    assert_eq!(connector.session_reserved_bytes(), 0);
+    assert_eq!(listener.session_reserved_bytes(), 0);
+    connector.shutdown().await;
+    listener.shutdown().await;
+    target_task.abort();
+    let _ = target_task.await;
+}
+
 #[tokio::test]
 async fn shared_daemon_budget_limits_streams_across_sessions_and_releases() {
     let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
@@ -839,7 +974,7 @@ async fn shared_daemon_budget_limits_streams_across_sessions_and_releases() {
     let stream_config = StreamConfig {
         control_reserve: 0,
         session_queue_limit: 4 * width,
-        daemon_queue_limit: 3 * width,
+        daemon_queue_limit: 4 * width,
         ..StreamConfig::default()
     };
     let daemon = DaemonQueueBudget::new(&stream_config).expect("shared daemon budget");

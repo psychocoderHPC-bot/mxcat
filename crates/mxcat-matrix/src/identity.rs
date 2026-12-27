@@ -1092,12 +1092,29 @@ fn validate_credentials(credentials: &Credentials) -> Result<(), CredentialError
     if credentials.access_token.is_empty() {
         return Err(CredentialError::MalformedCredentials);
     }
-    if credentials
-        .oauth_session_json
-        .as_ref()
-        .is_some_and(|session| session.is_empty() || session.len() > 1_048_576)
-    {
-        return Err(CredentialError::MalformedCredentials);
+    if let Some(session) = credentials.oauth_session_json.as_deref() {
+        if session.is_empty() || session.len() > 1_048_576 {
+            return Err(CredentialError::MalformedCredentials);
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(session).map_err(|_| CredentialError::MalformedCredentials)?;
+        if let Some(object) = value.as_object() {
+            let session_user = object.get("user_id");
+            let session_device = object.get("device_id");
+            if session_user.is_some() || session_device.is_some() {
+                let session_user = session_user
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or(CredentialError::MalformedCredentials)?;
+                let session_device = session_device
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or(CredentialError::MalformedCredentials)?;
+                if session_user != credentials.user_id.as_str()
+                    || session_device != credentials.device_id.as_str()
+                {
+                    return Err(IdentityError::AccountMismatch.into());
+                }
+            }
+        }
     }
     normalize_homeserver_base_url(&credentials.homeserver).map_err(CredentialError::Identity)?;
     Ok(())
@@ -2865,6 +2882,53 @@ mod tests {
         let loaded = CredentialManager::new(store).load().unwrap().unwrap();
         assert_eq!(loaded.user_id, UserId::parse("@alice:example.org").unwrap());
         assert_eq!(loaded.access_token, "secret-token");
+    }
+
+    #[test]
+    fn load_rejects_oauth_session_metadata_identity_mismatch() {
+        let creds = sample_credentials("https://matrix.example.org", "secret-token");
+        let mut mismatched = creds.clone();
+        mismatched.oauth_session_json = Some(
+            serde_json::json!({
+                "client_id": "client",
+                "user_id": "@alice:example.org",
+                "device_id": "OTHER-DEVICE",
+                "access_token": "secret-token"
+            })
+            .to_string(),
+        );
+        let store = mem_store();
+        store
+            .save("credentials", &serde_json::to_vec(&mismatched).unwrap())
+            .unwrap();
+        let manager = CredentialManager::new(store);
+        assert!(matches!(
+            manager.load(),
+            Err(CredentialError::Identity(IdentityError::AccountMismatch))
+        ));
+
+        let mut mismatched_user = creds.clone();
+        mismatched_user.oauth_session_json = Some(
+            serde_json::json!({
+                "client_id": "client",
+                "user_id": "@bob:example.org",
+                "device_id": "DEVICE1",
+                "access_token": "secret-token"
+            })
+            .to_string(),
+        );
+        let store = mem_store();
+        store
+            .save(
+                "credentials",
+                &serde_json::to_vec(&mismatched_user).unwrap(),
+            )
+            .unwrap();
+        let manager = CredentialManager::new(store);
+        assert!(matches!(
+            manager.load(),
+            Err(CredentialError::Identity(IdentityError::AccountMismatch))
+        ));
     }
 
     #[derive(Clone)]

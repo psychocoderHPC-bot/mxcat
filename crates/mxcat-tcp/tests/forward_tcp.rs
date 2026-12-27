@@ -1340,8 +1340,12 @@ async fn two_forwarders_with_constrained_session_budget_transfer_byte_exact_with
     };
     let daemon = DaemonQueueBudget::new(&config).expect("daemon budget");
     let session_budget = SessionQueueBudget::new(&config, daemon).expect("session budget");
-    let _admission_a = session_budget.reserve(16).expect("admission A");
-    let _admission_b = session_budget.reserve(16).expect("admission B");
+    let _admission_a = session_budget
+        .reserve_admission(16, 16)
+        .expect("admission A");
+    let _admission_b = session_budget
+        .reserve_admission(16, 16)
+        .expect("admission B");
 
     let (mut client_a, forwarder_a_io) = tokio::io::duplex(1024);
     let (mut client_b, forwarder_b_io) = tokio::io::duplex(1024);
@@ -1459,6 +1463,221 @@ async fn two_forwarders_with_constrained_session_budget_transfer_byte_exact_with
         .expect("forwarder B panicked");
     assert!(result_b.is_ok(), "forwarder B failed: {result_b:?}");
 }
+
+async fn run_queued_outbound_reservation_retention(reset: bool) {
+    let config = StreamConfig {
+        initial_receive_window: 16,
+        max_data_payload: 16,
+        control_reserve: 0,
+        stream_queue_limit: 32,
+        session_queue_limit: 48,
+        daemon_queue_limit: 48,
+        ..StreamConfig::default()
+    };
+    let daemon = DaemonQueueBudget::new(&config).expect("daemon budget");
+    let session_budget = SessionQueueBudget::new(&config, daemon).expect("session budget");
+    let admission = session_budget
+        .reserve_admission(16, 16)
+        .expect("admission reservation");
+    assert_eq!(session_budget.session_used(), 16);
+
+    let (mut client, forwarder_io) = tokio::io::duplex(1024);
+    let (read_half, write_half) = tokio::io::split(forwarder_io);
+    let (transport_in_tx, transport_in) = mpsc::channel::<Frame>(8);
+    let (transport_out, mut peer_rx) = mpsc::channel::<Frame>(4);
+    let cancel = CancellationToken::new();
+    let forwarder = tokio::spawn(forward_tcp_stream_with_send_window_and_expiry_and_budget(
+        read_half,
+        write_half,
+        transport_in,
+        transport_out,
+        config,
+        32,
+        cancel.clone(),
+        None,
+        Arc::clone(&session_budget),
+    ));
+
+    client
+        .write_all(&[0x42; 32])
+        .await
+        .expect("write local payload");
+    wait_session_used(&session_budget, 48, "two queued frames reserved").await;
+    wait_queued_frames(&peer_rx, 2, "both DATA chunks queued").await;
+    assert_eq!(peer_rx.len(), 2, "both DATA chunks must be queued");
+    assert_eq!(session_budget.session_used(), 48);
+
+    if reset {
+        transport_in_tx
+            .send(Frame::Reset(CloseCode::LocalIo))
+            .await
+            .expect("send peer RESET");
+    } else {
+        cancel.cancel();
+    }
+    let result = tokio::time::timeout(Duration::from_secs(2), forwarder)
+        .await
+        .expect("stopped forwarder timed out")
+        .expect("forwarder task panicked");
+    if reset {
+        assert!(matches!(
+            result,
+            Err(ForwardError::Reset(CloseCode::LocalIo))
+        ));
+    } else {
+        assert!(matches!(result, Err(ForwardError::Cancelled)));
+    }
+    assert_eq!(
+        peer_rx.len(),
+        2,
+        "queued frames remain in the transport channel after pump exit"
+    );
+
+    drop(admission);
+    assert_eq!(
+        session_budget.session_used(),
+        32,
+        "cancellation or error must not release budget for queued frames"
+    );
+    assert_eq!(session_budget.daemon_used(), 32);
+
+    assert_eq!(
+        peer_rx.try_recv().expect("first queued frame").opcode(),
+        FrameOpcode::Data
+    );
+    wait_session_used(
+        &session_budget,
+        16,
+        "dequeue releases exactly one frame reservation",
+    )
+    .await;
+    assert_eq!(peer_rx.len(), 1);
+    assert_eq!(session_budget.daemon_used(), 16);
+
+    drop(peer_rx);
+    wait_session_used(
+        &session_budget,
+        0,
+        "dropping the receiver releases remaining frame reservations",
+    )
+    .await;
+    assert_eq!(session_budget.daemon_used(), 0);
+    drop(transport_in_tx);
+}
+
+#[tokio::test]
+async fn cancelled_forwarder_keeps_queued_outbound_reservations_until_drained() {
+    run_queued_outbound_reservation_retention(false).await;
+}
+
+#[tokio::test]
+async fn errored_forwarder_keeps_queued_outbound_reservations_until_dropped() {
+    run_queued_outbound_reservation_retention(true).await;
+}
+
+async fn run_teardown_flush_timeout_reservation_retention(drop_receiver: bool) {
+    let config = StreamConfig {
+        initial_receive_window: 16,
+        max_data_payload: 16,
+        control_reserve: 0,
+        stream_queue_limit: 16,
+        session_queue_limit: 32,
+        daemon_queue_limit: 32,
+        ..StreamConfig::default()
+    };
+    let daemon = DaemonQueueBudget::new(&config).expect("daemon budget");
+    let session_budget = SessionQueueBudget::new(&config, daemon).expect("session budget");
+    let admission = session_budget
+        .reserve_admission(16, 16)
+        .expect("admission reservation");
+    assert_eq!(session_budget.session_used(), 16);
+
+    let (mut client, forwarder_io) = tokio::io::duplex(1024);
+    let (read_half, write_half) = tokio::io::split(forwarder_io);
+    let (transport_in_tx, transport_in) = mpsc::channel::<Frame>(8);
+    let (transport_out, mut peer_rx) = mpsc::channel::<Frame>(1);
+    let cancel = CancellationToken::new();
+    let forwarder = tokio::spawn(forward_tcp_stream_with_send_window_and_expiry_and_budget(
+        read_half,
+        write_half,
+        transport_in,
+        transport_out,
+        config,
+        16,
+        cancel.clone(),
+        None,
+        Arc::clone(&session_budget),
+    ));
+
+    client
+        .write_all(&[0x55; 16])
+        .await
+        .expect("write local payload");
+    wait_session_used(&session_budget, 32, "queued DATA reservation").await;
+    wait_queued_frames(&peer_rx, 1, "queued DATA frame").await;
+    assert_eq!(session_budget.session_used(), 32);
+
+    transport_in_tx
+        .send(Frame::Open { receive_credit: 16 })
+        .await
+        .expect("send unexpected OPEN");
+    // Hold the receiver past the bounded teardown flush timeout while the
+    // forwarder tries to reserve a slot for the protocol RESET.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        peer_rx.len(),
+        1,
+        "receiver held the queued DATA frame beyond the teardown timeout"
+    );
+
+    let result = tokio::time::timeout(Duration::from_secs(2), forwarder)
+        .await
+        .expect("stopped forwarder timed out")
+        .expect("forwarder task panicked");
+    assert!(result.is_err(), "unexpected forwarder result: {result:?}");
+    assert_eq!(
+        peer_rx.len(),
+        1,
+        "queued frame must remain in the transport channel after teardown timeout"
+    );
+    assert_eq!(
+        session_budget.session_used(),
+        32,
+        "teardown timeout must keep the queued DATA reservation charged"
+    );
+
+    drop(admission);
+    assert_eq!(session_budget.session_used(), 16);
+    assert_eq!(session_budget.daemon_used(), 16);
+
+    if drop_receiver {
+        drop(peer_rx);
+    } else {
+        assert_eq!(
+            peer_rx.try_recv().expect("queued DATA frame").opcode(),
+            FrameOpcode::Data
+        );
+    }
+    wait_session_used(
+        &session_budget,
+        0,
+        "receiver dequeue or drop releases the timeout-held reservation",
+    )
+    .await;
+    assert_eq!(session_budget.daemon_used(), 0);
+    drop(transport_in_tx);
+}
+
+#[tokio::test]
+async fn teardown_flush_timeout_keeps_queued_reservation_until_dequeue() {
+    run_teardown_flush_timeout_reservation_retention(false).await;
+}
+
+#[tokio::test]
+async fn teardown_flush_timeout_keeps_queued_reservation_until_drop() {
+    run_teardown_flush_timeout_reservation_retention(true).await;
+}
+
 #[tokio::test]
 async fn high_water_drains_bounded_inbound_queue_and_replenishes_after_tcp_writes() {
     let config = StreamConfig::default();

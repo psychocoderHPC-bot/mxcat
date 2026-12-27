@@ -2310,11 +2310,11 @@ mod production {
         }
     }
 
-    struct ActiveProductionVerification {
+    struct ActiveProductionVerification<T = SdkVerification> {
         device: String,
         key_fingerprint: Option<String>,
         generation: super::SessionGeneration,
-        handle: Arc<Mutex<SdkVerification>>,
+        handle: Arc<Mutex<T>>,
     }
 
     #[cfg(test)]
@@ -2362,6 +2362,24 @@ mod production {
             &mut self,
         ) -> impl std::future::Future<Output = Result<(), SdkError>> + Send {
             self.cancel()
+        }
+    }
+
+    trait VerificationMismatchTarget: VerificationCancelTarget {
+        fn mismatch_verification(
+            &mut self,
+        ) -> impl std::future::Future<
+            Output = Result<mxcat_matrix::verification::VerificationSnapshot, SdkError>,
+        > + Send;
+    }
+
+    impl VerificationMismatchTarget for SdkVerification {
+        fn mismatch_verification(
+            &mut self,
+        ) -> impl std::future::Future<
+            Output = Result<mxcat_matrix::verification::VerificationSnapshot, SdkError>,
+        > + Send {
+            self.mismatch()
         }
     }
 
@@ -2614,14 +2632,89 @@ mod production {
 
     /// Removes a verification flow from the production map even when the
     /// caller returns early or is cancelled while awaiting the SDK.
-    struct VerificationFlowGuard<'a> {
-        inner: &'a ProductionInner,
+    ///
+    /// If the guard drops while the flow is still registered (the caller was
+    /// cancelled or timed out), it removes the entry and spawns cancellation
+    /// for the cloned handle instead of dropping the SDK flow uncancelled.
+    struct VerificationFlowGuard<'a, T: VerificationCancelTarget> {
+        verifications: &'a StdMutex<BTreeMap<String, ActiveProductionVerification<T>>>,
         verification_id: &'a str,
+        handle: Arc<Mutex<T>>,
+        armed: bool,
     }
 
-    impl Drop for VerificationFlowGuard<'_> {
+    impl<'a, T: VerificationCancelTarget> VerificationFlowGuard<'a, T> {
+        fn new(
+            verifications: &'a StdMutex<BTreeMap<String, ActiveProductionVerification<T>>>,
+            verification_id: &'a str,
+            handle: Arc<Mutex<T>>,
+        ) -> Self {
+            Self {
+                verifications,
+                verification_id,
+                handle,
+                armed: true,
+            }
+        }
+
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl<T: VerificationCancelTarget> Drop for VerificationFlowGuard<'_, T> {
         fn drop(&mut self) {
-            self.inner.remove_verification(self.verification_id);
+            if !self.armed {
+                return;
+            }
+            // Without a runtime we cannot issue the async cancellation; retain
+            // the map entry so a later cancel attempt can still find it.
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            self.verifications
+                .lock()
+                .expect("verifications mutex poisoned")
+                .remove(self.verification_id);
+            runtime.spawn(cancel_verification_entry(
+                self.verification_id.to_owned(),
+                self.handle.clone(),
+            ));
+        }
+    }
+
+    async fn mismatch_verification_flow<T>(
+        verifications: &StdMutex<BTreeMap<String, ActiveProductionVerification<T>>>,
+        verification_id: String,
+        device: &str,
+        handle: Arc<Mutex<T>>,
+    ) -> Result<VerificationSnapshot, EngineError>
+    where
+        T: VerificationMismatchTarget,
+    {
+        let mut guard = VerificationFlowGuard::new(verifications, &verification_id, handle.clone());
+        let result = {
+            let mut verification = handle.lock().await;
+            verification.mismatch_verification().await
+        };
+        match result {
+            Ok(matrix_snapshot) => {
+                verifications
+                    .lock()
+                    .expect("verifications mutex poisoned")
+                    .remove(&verification_id);
+                guard.disarm();
+                Ok(map_matrix_verification(device, matrix_snapshot))
+            }
+            Err(error) => {
+                verifications
+                    .lock()
+                    .expect("verifications mutex poisoned")
+                    .remove(&verification_id);
+                cancel_verification_entry(verification_id.clone(), handle).await;
+                guard.disarm();
+                Err(map_verification_error(error))
+            }
         }
     }
 
@@ -4630,27 +4723,13 @@ mod production {
                         .await;
                     return Err(error);
                 }
-                let _guard = VerificationFlowGuard {
-                    inner: self,
-                    verification_id: &verification_id,
-                };
-                let result = {
-                    let mut verification = entry.handle.lock().await;
-                    verification.mismatch().await
-                };
-                match result {
-                    Ok(matrix_snapshot) => {
-                        let snapshot = map_matrix_verification(&entry.device, matrix_snapshot);
-                        self.remove_verification(&verification_id);
-                        Ok(snapshot)
-                    }
-                    Err(error) => {
-                        self.remove_verification(&verification_id);
-                        cancel_verification_entry(verification_id.clone(), entry.handle.clone())
-                            .await;
-                        Err(map_verification_error(error))
-                    }
-                }
+                mismatch_verification_flow(
+                    &self.verifications,
+                    verification_id,
+                    &entry.device,
+                    entry.handle,
+                )
+                .await
             })
         }
 
@@ -7198,6 +7277,83 @@ mod production {
                 self.attempts.fetch_add(1, Ordering::SeqCst);
                 std::future::pending()
             }
+        }
+
+        struct BlockingMismatchVerification {
+            entered: Arc<tokio::sync::Notify>,
+            cancelled: Arc<AtomicBool>,
+        }
+
+        impl VerificationCancelTarget for BlockingMismatchVerification {
+            fn cancel_verification(
+                &mut self,
+            ) -> impl std::future::Future<Output = Result<(), SdkError>> + Send {
+                self.cancelled.store(true, Ordering::SeqCst);
+                std::future::ready(Ok(()))
+            }
+        }
+
+        impl VerificationMismatchTarget for BlockingMismatchVerification {
+            fn mismatch_verification(
+                &mut self,
+            ) -> impl std::future::Future<
+                Output = Result<mxcat_matrix::verification::VerificationSnapshot, SdkError>,
+            > + Send {
+                self.entered.notify_one();
+                std::future::pending()
+            }
+        }
+
+        #[tokio::test]
+        async fn cancelled_blocked_mismatch_drop_cancels_handle_and_clears_flow() {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let handle = Arc::new(Mutex::new(BlockingMismatchVerification {
+                entered: entered.clone(),
+                cancelled: cancelled.clone(),
+            }));
+            let verifications = StdMutex::new(BTreeMap::from([(
+                "FLOW".to_owned(),
+                ActiveProductionVerification {
+                    device: "ELEMENT1".to_owned(),
+                    key_fingerprint: None,
+                    generation: 1,
+                    handle: handle.clone(),
+                },
+            )]));
+            let cancel = CancellationToken::new();
+            let trigger = async {
+                entered.notified().await;
+                cancel.cancel();
+            };
+            let local_flow = async {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {}
+                    result = mismatch_verification_flow(
+                        &verifications,
+                        "FLOW".to_owned(),
+                        "ELEMENT1",
+                        handle.clone(),
+                    ) => panic!("blocked mismatch must not complete: {result:?}"),
+                }
+            };
+            tokio::join!(trigger, local_flow);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !cancelled.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("dropping cancelled mismatch future must cancel the SDK handle");
+            assert!(cancelled.load(Ordering::SeqCst));
+            assert!(
+                verifications
+                    .lock()
+                    .expect("verifications mutex poisoned")
+                    .is_empty(),
+                "cancelled mismatch drop must not leak the verification map entry"
+            );
         }
 
         #[tokio::test(start_paused = true)]

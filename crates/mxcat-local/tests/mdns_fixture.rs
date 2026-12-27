@@ -72,6 +72,60 @@ fn announcement_requires_txt_v1_port_suffix_and_private_ipv4() {
 }
 
 #[test]
+fn mixed_case_announcement_and_local_skip_are_case_insensitive() {
+    let mixed_case = announcement(
+        "Mxcat-Abc._MXCAT._TCP.LOCAL.",
+        "Mxcat-Host.LOCAL.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 77, 0, 1)],
+    );
+    let candidates = parse_candidates(&mixed_case).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].instance_label, "Mxcat-Abc");
+    assert_eq!(candidates[0].fullname, "Mxcat-Abc._MXCAT._TCP.LOCAL.");
+    assert_eq!(candidates[0].hostname, "Mxcat-Host.LOCAL.");
+
+    let mut collector = DiscoveryCollector::new(
+        Some("Mxcat-Local".to_owned()),
+        Some("Mxcat-Local-Host.LOCAL.".to_owned()),
+        4,
+    );
+    let local_instance = announcement(
+        "mxcat-local._mxcat._tcp.local.",
+        "remote-host.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 0, 0, 2)],
+    );
+    assert!(
+        collector
+            .push_announcement(&local_instance)
+            .unwrap()
+            .is_empty()
+    );
+    let local_host = announcement(
+        "mxcat-other._MXCAT._TCP.LOCAL.",
+        "mxcat-local-host.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 0, 0, 2)],
+    );
+    assert!(collector.push_announcement(&local_host).unwrap().is_empty());
+    let remote = announcement(
+        "Mxcat-Remote._MXCAT._TCP.LOCAL.",
+        "Mxcat-Remote-Host.LOCAL.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 0, 0, 3)],
+    );
+    let found = collector.push_announcement(&remote).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].instance_label, "Mxcat-Remote");
+    assert_eq!(found[0].hostname, "Mxcat-Remote-Host.LOCAL.");
+}
+
+#[test]
 fn collector_skips_local_dedupes_endpoints_and_caps_total() {
     let mut collector = DiscoveryCollector::new(
         Some("mxcat-local".to_owned()),

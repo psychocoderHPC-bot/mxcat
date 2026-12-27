@@ -1080,6 +1080,52 @@ async fn active_local_session_bound_cancel_transitions_cleanly_without_negotiati
         "bound cancel produced a spurious negotiation failure"
     );
 
+    // Exclusive capacity release: after the cancelled session cleanup, a
+    // fresh authenticated probe must observe Available and obtain a Grant.
+    let probe_identity =
+        mxcat_local::Identity::load(&lab.connector_dir).expect("probe connector identity");
+    let (probe_tls, probe_server_name, probe_expected) =
+        mxcat_local::tls::build_client_tls(&probe_identity).expect("probe client tls");
+    let probe_tcp = TcpStream::connect(listener_addr)
+        .await
+        .expect("capacity probe connect");
+    let (probe_stream, probe_peer) =
+        mxcat_local::tls::connect_tls(&probe_tls, &probe_server_name, &probe_expected, probe_tcp)
+            .await
+            .expect("capacity probe tls");
+    let mut probe =
+        mxcat_local::SignalChannel::new(probe_stream, probe_peer).expect("probe signal channel");
+    let probe_service = mxcat_protocol::ServiceName::new("foo").expect("probe service");
+    let probe_discover =
+        mxcat_local::Envelope::discover(probe_service.clone()).expect("probe discover");
+    probe
+        .send(&probe_discover)
+        .await
+        .expect("probe send discover");
+    let probe_offer = probe.recv().await.expect("probe recv offer");
+    assert_eq!(
+        probe_offer.availability,
+        Some(mxcat_protocol::Availability::Available),
+        "cancelled listener session must release exclusive capacity"
+    );
+    let mut probe_reserve =
+        mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::Reserve, probe_service)
+            .expect("probe reserve");
+    probe_reserve.request_id = Some(mxcat_protocol::RequestId::from(probe_offer.id.clone()));
+    probe_reserve.instance = probe_offer.instance.clone();
+    probe_reserve.attempt = Some(mxcat_local::fresh_attempt_id().expect("probe attempt"));
+    probe
+        .send(&probe_reserve)
+        .await
+        .expect("probe send reserve");
+    let probe_grant = probe.recv().await.expect("probe recv grant");
+    assert_eq!(
+        probe_grant.kind,
+        mxcat_local::EnvelopeKind::Grant,
+        "released capacity must admit a new exclusive session"
+    );
+    drop(probe);
+
     listener_daemon
         .call(IpcRequest::Stop {
             selector: StopSelectorWire::Name { name: "foo".into() },
@@ -2151,10 +2197,22 @@ async fn stop_cancels_full_listener_granted_session_tasks() {
     let closed = tokio::time::timeout(Duration::from_secs(2), channel.recv())
         .await
         .expect("granted session must close after Stop");
-    assert!(
-        closed.is_err(),
-        "stopped full listener session still alive: {closed:?}"
-    );
+    if let Ok(envelope) = closed {
+        assert!(
+            matches!(
+                envelope.kind,
+                mxcat_local::EnvelopeKind::Close | mxcat_local::EnvelopeKind::Cancel
+            ),
+            "expected close envelope after Stop, got {envelope:?}"
+        );
+        let after_close = tokio::time::timeout(Duration::from_secs(2), channel.recv())
+            .await
+            .expect("listener channel must close after close envelope");
+        assert!(
+            after_close.is_err(),
+            "stopped full listener session still alive after Close: {after_close:?}"
+        );
+    }
     let report = daemon.shutdown_report().await.expect("daemon report");
     assert_eq!(report.remaining_tasks, 0);
     assert!(!report.shutdown_timed_out);

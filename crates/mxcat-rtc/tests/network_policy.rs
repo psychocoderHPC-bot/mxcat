@@ -8,8 +8,8 @@ use std::time::Duration;
 use mxcat_rtc::{
     AdapterConfig, CallbackTurnProvider, CandidateKind, DEFAULT_STUN_URI, Generation, IceHost,
     IpFamily, IpSubnet, LOCAL_POLICY_UNSUPPORTED, LOCAL_POLICY_VIOLATION, LocalPolicyViolation,
-    LocalRtcPolicy, NetworkPolicy, PolicyError, RtcError, StunOption, StunServer,
-    TurnCredentialProvider, TurnCredentials, TurnMode, TurnProviderError,
+    LocalRtcPolicy, MAX_FINGERPRINT_VERIFY_TIMEOUT, NetworkPolicy, PolicyError, RtcError,
+    StunOption, StunServer, TurnCredentialProvider, TurnCredentials, TurnMode, TurnProviderError,
 };
 
 struct CountingProvider {
@@ -2161,4 +2161,41 @@ fn adapter_config_bind_errors_are_classified_as_invalid_config() {
         matches!(&error, RtcError::InvalidConfig(message) if message.contains("invalid UDP bind address")),
         "{error}"
     );
+}
+
+#[test]
+fn adapter_config_rejects_invalid_fingerprint_verify_timeout() {
+    let generation = Generation::new(1);
+    let policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, IpFamily::Any).unwrap();
+    AdapterConfig::new(generation, policy.clone())
+        .validate()
+        .expect("default fingerprint timeout valid");
+    AdapterConfig::new(generation, policy.clone())
+        .with_fingerprint_verify_timeout(MAX_FINGERPRINT_VERIFY_TIMEOUT)
+        .validate()
+        .expect("maximum fingerprint timeout valid");
+
+    let zero = AdapterConfig::new(generation, policy.clone())
+        .with_fingerprint_verify_timeout(Duration::ZERO)
+        .validate()
+        .expect_err("zero fingerprint timeout must be rejected");
+    assert!(
+        matches!(&zero, RtcError::InvalidConfig(message) if message.contains("fingerprint verification timeout")),
+        "{zero}"
+    );
+
+    for duration in [
+        Duration::MAX,
+        MAX_FINGERPRINT_VERIFY_TIMEOUT + Duration::from_nanos(1),
+    ] {
+        let error = AdapterConfig::new(generation, policy.clone())
+            .with_fingerprint_verify_timeout(duration)
+            .validate()
+            .expect_err("oversized fingerprint timeout must be rejected");
+        assert!(
+            matches!(&error, RtcError::InvalidConfig(message) if message.contains("fingerprint verification timeout")),
+            "{duration:?}: {error}"
+        );
+    }
 }

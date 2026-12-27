@@ -23,8 +23,9 @@ pub const PRODUCTION_WEBRTC: bool = cfg!(feature = "webrtc-backend");
 pub use adapter::RtcSession;
 pub use adapter::{
     AdapterConfig, CandidateInit, CandidateOutcome, DtlsFingerprint, FingerprintState, Generation,
-    LocalCandidateEvent, LocalDescriptionSignal, RemoteCandidate, RemoteDescription,
-    RtcConnectionState, RtcError, SIGNAL_VERSION, SdpType, SessionRole, SignalingEvent,
+    LocalCandidateEvent, LocalDescriptionSignal, MAX_FINGERPRINT_VERIFY_TIMEOUT, RemoteCandidate,
+    RemoteDescription, RtcConnectionState, RtcError, SIGNAL_VERSION, SdpType, SessionRole,
+    SignalingEvent,
 };
 #[cfg(feature = "webrtc-backend")]
 pub use channels::Channel;

@@ -190,11 +190,25 @@ pub struct MdnsCandidate {
 const MAX_DNS_LABEL_BYTES: usize = 63;
 const MAX_DNS_NAME_BYTES: usize = 255;
 
+/// Strip an ASCII suffix case-insensitively while preserving the prefix's
+/// original text.
+fn strip_suffix_ascii_case<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
+    let split = value.len().checked_sub(suffix.len())?;
+    if !value.is_char_boundary(split) {
+        return None;
+    }
+    value[split..]
+        .eq_ignore_ascii_case(suffix)
+        .then_some(&value[..split])
+}
+
 /// Extract the single unescaped instance label from a fullname for
-/// [`SERVICE_TYPE`]. Names with no instance label, a missing label separator
-/// or additional labels before the service type are rejected.
+/// [`SERVICE_TYPE`]. The service type suffix is compared case-insensitively
+/// per DNS rules; the returned label keeps its reported case. Names with no
+/// instance label, a missing label separator or additional labels before the
+/// service type are rejected.
 fn parse_instance_fullname(fullname: &str) -> Option<String> {
-    let label = fullname.strip_suffix(SERVICE_TYPE)?.strip_suffix('.')?;
+    let label = strip_suffix_ascii_case(fullname, SERVICE_TYPE)?.strip_suffix('.')?;
     if label.is_empty() || label.contains('.') {
         return None;
     }
@@ -217,7 +231,7 @@ fn valid_host_label(label: &str) -> bool {
 
 /// Validate a DNS-SD host name: escaped-dot-aware label splitting, nonempty
 /// LDH labels of at most 63 bytes, total wire length of at most 255 bytes and
-/// a real (unescaped) `local.` suffix.
+/// a real (unescaped) `local.` suffix compared case-insensitively.
 fn validate_hostname(hostname: &str) -> bool {
     if hostname.is_empty() || hostname.len() > MAX_DNS_NAME_BYTES {
         return false;
@@ -265,7 +279,10 @@ fn validate_hostname(hostname: &str) -> bool {
         return false;
     }
     labels.push(current);
-    labels.len() >= 2 && labels.last().is_some_and(|label| label == "local")
+    labels.len() >= 2
+        && labels
+            .last()
+            .is_some_and(|label| label.eq_ignore_ascii_case("local"))
 }
 
 /// Parse a DNS-SD announcement into bounded untrusted endpoint candidates.
@@ -393,7 +410,7 @@ impl DiscoveryCollector {
         if self
             .local_instance
             .as_deref()
-            .is_some_and(|local| local == instance_label)
+            .is_some_and(|local| local.eq_ignore_ascii_case(&instance_label))
         {
             return Ok(Vec::new());
         }
@@ -1727,6 +1744,56 @@ mod tests {
                 Err(MdnsError::InvalidMetadata),
                 "{hostname}"
             );
+        }
+    }
+
+    #[test]
+    fn parse_candidates_accepts_mixed_case_dns_sd_names_and_preserves_labels() {
+        let mut announcement = fixture_announcement("Mxcat-A._MXCAT._TCP.LOCAL.");
+        announcement.hostname = "Host.LOCAL.".to_owned();
+        let candidates = parse_candidates(&announcement).expect("mixed-case announcement");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].instance_label, "Mxcat-A");
+        assert_eq!(candidates[0].fullname, "Mxcat-A._MXCAT._TCP.LOCAL.");
+        assert_eq!(candidates[0].hostname, "Host.LOCAL.");
+
+        let mut collector = DiscoveryCollector::new(
+            Some("Mxcat-Local".to_owned()),
+            Some("Mxcat-Host.LOCAL.".to_owned()),
+            4,
+        );
+        let local_instance = announcement_with(
+            "mxcat-local._mxcat._tcp.local.",
+            "remote-host.local.",
+            Ipv4Addr::new(10, 0, 0, 2),
+        );
+        assert!(
+            collector
+                .push_announcement(&local_instance)
+                .unwrap()
+                .is_empty()
+        );
+        let local_host = announcement_with(
+            "mxcat-other._mxcat._tcp.local.",
+            "mxcat-host.local.",
+            Ipv4Addr::new(10, 0, 0, 2),
+        );
+        assert!(collector.push_announcement(&local_host).unwrap().is_empty());
+        let remote = announcement_with(
+            "mxcat-remote._MXCAT._TCP.LOCAL.",
+            "Remote-Host.LOCAL.",
+            Ipv4Addr::new(10, 0, 0, 3),
+        );
+        assert_eq!(collector.push_announcement(&remote).unwrap().len(), 1);
+    }
+
+    fn announcement_with(fullname: &str, hostname: &str, address: Ipv4Addr) -> MdnsAnnouncement {
+        MdnsAnnouncement {
+            fullname: fullname.to_owned(),
+            hostname: hostname.to_owned(),
+            port: 19000,
+            txt_version: Some(TXT_VERSION_VALUE.to_owned()),
+            addresses: vec![address],
         }
     }
 

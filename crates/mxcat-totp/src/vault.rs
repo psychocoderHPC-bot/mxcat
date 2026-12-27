@@ -67,7 +67,7 @@ pub const ARGON2_SALT_LEN: usize = 16;
 pub const XNONCE_LEN: usize = 24;
 /// Length of a Poly1305 authentication tag in bytes.
 pub const AEAD_TAG_LEN: usize = 16;
-/// Maximum accepted artifact size for loading.
+/// Maximum accepted artifact size for loading and storing.
 pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 
 const KEY_DERIVATION_SALT: &[u8] = b"mxcat.crypto.v1.hkdf.salt";
@@ -1697,6 +1697,9 @@ impl VaultStore {
     {
         envelope.validate_metadata()?;
         let bytes = envelope.to_bytes()?;
+        if bytes.len() > MAX_ARTIFACT_BYTES {
+            return Err(VaultError::InvalidEnvelope);
+        }
         let namespace = envelope.namespace;
         self.commit_atomic_with(
             namespace.artifact(),
@@ -1839,6 +1842,9 @@ impl VaultStore {
         wrapped: &WrappedVaultKey,
     ) -> Result<StoreMarker, VaultError> {
         let bytes = wrapped.to_bytes()?;
+        if bytes.len() > MAX_ARTIFACT_BYTES {
+            return Err(VaultError::InvalidEnvelope);
+        }
         self.commit_atomic(
             KEY_ARTIFACT,
             &bytes,
@@ -2282,6 +2288,70 @@ mod tests {
             }
         }
         assert!(parsed_wrapped, "current wrapped key must be present");
+        assert_no_temp_files(&dir.path);
+        assert_clean_vault_root(&dir.path);
+    }
+
+    #[test]
+    fn oversized_data_and_wrapped_key_envelopes_are_rejected_without_changing_store() {
+        let dir = TestDir::new("oversized");
+        let store = VaultStore::open(&dir.path).expect("open");
+        let vault = PassphraseVault::create(&test_passphrase()).expect("vault");
+        let envelope1 = vault
+            .seal_data(KeyNamespace::Totp, 1, b"one")
+            .expect("seal1");
+        let wrapped1 = vault.wrapped().clone();
+        let mut sync = VaultStore::sync_dir;
+        store
+            .store_data_atomic_with(&envelope1, &mut sync)
+            .expect("store gen1");
+        store
+            .store_wrapped_key_atomic(&wrapped1)
+            .expect("store key1");
+
+        let oversized_envelope = DataEnvelope {
+            schema_version: VAULT_SCHEMA_VERSION,
+            namespace: KeyNamespace::Totp,
+            generation: 2,
+            aead: AeadAlgorithm::XChaCha20Poly1305,
+            nonce: envelope1.nonce.clone(),
+            ciphertext: "A".repeat(MAX_ARTIFACT_BYTES),
+        };
+        assert!(
+            oversized_envelope.to_bytes().expect("bytes").len() > MAX_ARTIFACT_BYTES,
+            "test envelope must exceed artifact limit"
+        );
+        assert!(matches!(
+            store.store_data_atomic(&oversized_envelope),
+            Err(VaultError::InvalidEnvelope)
+        ));
+
+        let oversized_wrapped = WrappedVaultKey {
+            generation: 2,
+            ciphertext: "A".repeat(MAX_ARTIFACT_BYTES),
+            ..wrapped1.clone()
+        };
+        assert!(
+            oversized_wrapped.to_bytes().expect("bytes").len() > MAX_ARTIFACT_BYTES,
+            "test wrapped key must exceed artifact limit"
+        );
+        assert!(matches!(
+            store.store_wrapped_key_atomic(&oversized_wrapped),
+            Err(VaultError::InvalidEnvelope)
+        ));
+
+        loaded_check(&store, &envelope1, 1);
+        assert_eq!(
+            fs::read(store.current_path("totp")).expect("current"),
+            envelope1.to_bytes().expect("bytes")
+        );
+        assert!(!store.backup_path("totp").exists());
+        let loaded_key = store
+            .load_wrapped_key()
+            .expect("load wrapped")
+            .expect("present");
+        assert_eq!(loaded_key.wrapped, wrapped1);
+        assert_eq!(loaded_key.marker.generation, 1);
         assert_no_temp_files(&dir.path);
         assert_clean_vault_root(&dir.path);
     }

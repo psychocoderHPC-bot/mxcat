@@ -49,6 +49,54 @@ fn t19_serde_roundtrips_for_every_service_message_kind() {
 }
 
 #[test]
+fn r16_present_optional_fields_reject_explicit_null() {
+    let reserve_msg = reserve();
+    let mut value = serde_json::to_value(&reserve_msg).expect("value");
+    value["attempt"] = serde_json::Value::Null;
+    assert!(matches!(
+        Message::from_json_str(&value.to_string()),
+        Err(ProtocolError::MalformedJson(_))
+    ));
+    let json = reserve_msg.to_json_string().expect("json");
+    assert!(!json.contains("\"attempt\""));
+    assert_eq!(
+        Message::from_json_str(&json).expect("roundtrip"),
+        reserve_msg
+    );
+
+    let discover_msg = discover_list();
+    let mut value = serde_json::to_value(&discover_msg).expect("value");
+    value["port"] = serde_json::Value::Null;
+    assert!(matches!(
+        Message::from_json_str(&value.to_string()),
+        Err(ProtocolError::MalformedJson(_))
+    ));
+    let json = discover_msg.to_json_string().expect("json");
+    assert!(!json.contains("\"port\""));
+    assert!(!json.contains("null"));
+    assert_eq!(
+        Message::from_json_str(&json).expect("roundtrip"),
+        discover_msg
+    );
+
+    let mut approver_add = enrollment(EnrollmentKind::ApproverAdd);
+    approver_add.approver = Some(device("ADMIN_ID"));
+    approver_add.validate().expect("valid approver_add");
+    let mut value = serde_json::to_value(&approver_add).expect("value");
+    value["single_use"] = serde_json::Value::Null;
+    assert!(matches!(
+        EnrollmentMessage::from_json_str(&value.to_string()),
+        Err(ProtocolError::MalformedJson(_))
+    ));
+    let json = approver_add.to_json_string().expect("json");
+    assert!(!json.contains("\"single_use\""));
+    assert_eq!(
+        EnrollmentMessage::from_json_str(&json).expect("roundtrip"),
+        approver_add
+    );
+}
+
+#[test]
 fn t19_list_discovery_omits_service_and_targeted_discovery_includes_it() {
     let list = discover_list();
     assert_eq!(list.to.as_str(), "WORK_ID");

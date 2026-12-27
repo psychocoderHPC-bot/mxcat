@@ -134,8 +134,9 @@ impl SessionConfig {
             )));
         }
         // Session and daemon budgets are shared across stream admission and
-        // outbound reservations, so they need the initial receive window plus
-        // one maximum outbound DATA chunk.
+        // outbound reservations. Admission preserves one maximum outbound DATA
+        // chunk as headroom, so the smallest valid budget is the initial
+        // receive window plus that chunk.
         let required_data_limit =
             initial_window
                 .checked_add(outbound_headroom)
@@ -310,6 +311,7 @@ struct StreamStateInner {
 pub(crate) struct SessionStreamState {
     inner: Mutex<StreamStateInner>,
     session_budget: Arc<SessionQueueBudget>,
+    admission_headroom: usize,
     idle: Notify,
 }
 
@@ -336,6 +338,7 @@ impl SessionStreamState {
                 max_streams: config.max_streams_per_session,
             }),
             session_budget,
+            admission_headroom: config.max_data_payload,
             idle: Notify::new(),
         }))
     }
@@ -351,7 +354,7 @@ impl SessionStreamState {
     ) -> Result<SessionBudgetGuard, AdmitError> {
         let guard = self
             .session_budget
-            .reserve(amount)
+            .reserve_admission(amount, self.admission_headroom)
             .map_err(|_| AdmitError::QueueLimit)?;
         inner.active += 1;
         Ok(guard)
