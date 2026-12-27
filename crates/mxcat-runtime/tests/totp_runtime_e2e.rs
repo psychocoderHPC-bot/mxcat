@@ -1527,6 +1527,131 @@ async fn concurrent_bind_and_listen_are_serialized_without_downgrade() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_unbind_and_listen_are_serialized_without_stale_totp_listener() {
+    let pair = Pair::new("unbind-listen-race").await;
+    let paths = pair.env.paths("listener");
+    let mut unbinder = ready_client(&paths).await;
+    let mut starter = ready_client(&paths).await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let request = ListenRequest {
+        name: "foo".into(),
+        target: format!("127.0.0.1:{target_port}"),
+        mode: ListenerModeWire::Multi,
+        max_clients: Some(4),
+        heartbeat_ms: 100,
+        timeout_ms: 500,
+        handshake_timeout_ms: 2_000,
+        ice: Pair::ice(),
+    };
+    // Pause unbind while it holds the lifecycle lock inside the policy save.
+    pair.listener_store.arm_block_next_service_policy_save();
+    let mut unbind = Box::pin(unbinder.call(IpcRequest::TotpUnbind {
+        service: "foo".into(),
+        reauth: Some(SecretText::new(PASSPHRASE)),
+        confirmed: true,
+    }));
+    let early = tokio::time::timeout(Duration::from_millis(400), &mut unbind).await;
+    assert!(early.is_err(), "unbind should pause in policy save");
+    let store = pair.listener_store.clone();
+    let blocked = tokio::task::spawn_blocking(move || {
+        store.wait_for_blocked_service_policy_save(Duration::from_secs(5))
+    })
+    .await
+    .expect("wait task");
+    assert!(blocked, "unbind did not reach policy save");
+    let listen_result = starter
+        .call(IpcRequest::Listen { job: request })
+        .await
+        .expect("listen request admitted");
+    match &listen_result {
+        IpcResult::JobAccepted { .. } => {}
+        other => panic!("unexpected listen response: {other:?}"),
+    }
+    let status = starter
+        .call(IpcRequest::Status { job: None })
+        .await
+        .expect("status");
+    if let IpcResult::Status { jobs } = status {
+        assert!(
+            jobs.iter().all(|job| job.state != "listening"),
+            "listener became active before the unbind transaction completed"
+        );
+    }
+    pair.listener_store.release_blocked_service_policy_save();
+    let unbound = unbind.await.expect("unbind succeeds");
+    assert!(matches!(unbound, IpcResult::TotpUnbound { .. }));
+    let listening_job = wait_for_job_state(&mut starter, "listening").await;
+    assert!(!listening_job.is_empty());
+    let policies = pair.listener_store.load_service_policies().unwrap();
+    assert!(
+        policies
+            .policies
+            .iter()
+            .any(|record| record.service == "foo" && !record.is_totp()),
+        "serialized listener start must observe the device-v1 policy after unbind"
+    );
+    let _ = starter
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await;
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preexisting_device_v1_listener_refuses_bind_without_downgrade() {
+    let mut pair = Pair::new("preexisting-device-listener").await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let request = ListenRequest {
+        name: "bar".into(),
+        target: format!("127.0.0.1:{target_port}"),
+        mode: ListenerModeWire::Multi,
+        max_clients: Some(4),
+        heartbeat_ms: 100,
+        timeout_ms: 500,
+        handshake_timeout_ms: 2_000,
+        ice: Pair::ice(),
+    };
+    let accepted = pair
+        .listener
+        .call(IpcRequest::Listen { job: request })
+        .await
+        .expect("listen admitted");
+    match accepted {
+        IpcResult::JobAccepted { .. } => {}
+        other => panic!("unexpected listen response: {other:?}"),
+    }
+    let _ = wait_for_job_state(&mut pair.listener, "listening").await;
+    let error = pair
+        .listener
+        .call(IpcRequest::TotpBind {
+            service: "bar".into(),
+            factor: "work".into(),
+            reauth: Some(SecretText::new(PASSPHRASE)),
+        })
+        .await
+        .expect_err("active device-v1 listener must refuse bind");
+    assert_eq!(error.code, "INVALID_REQUEST");
+    let policies = pair.listener_store.load_service_policies().unwrap();
+    assert!(
+        policies
+            .policies
+            .iter()
+            .all(|record| record.service != "bar" || !record.is_totp()),
+        "failed bind must not install a TOTP policy for an active listener"
+    );
+    let _ = pair
+        .listener
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "bar".into() },
+        })
+        .await;
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn totp_recheck_rejects_changed_approval_fingerprint_between_begin_and_respond() {
     let mut pair = Pair::new("recheck-fingerprint").await;
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();

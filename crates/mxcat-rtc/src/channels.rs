@@ -484,15 +484,18 @@ mod backend {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, Weak};
+    use std::time::Duration;
 
     use bytes::{Bytes, BytesMut};
     use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-    use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+    use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
     use tokio::task::JoinHandle;
     use tokio_util::sync::CancellationToken;
     use webrtc::data_channel::{DataChannel, DataChannelEvent};
 
     use super::{ChannelConfig, ChannelError, ChannelKind};
+
+    const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
     #[derive(Clone)]
     enum BackendChannel {
@@ -528,10 +531,18 @@ mod backend {
     }
 
     #[cfg(test)]
+    struct FakeSendGate {
+        entered: Semaphore,
+        release: Semaphore,
+    }
+
+    #[cfg(test)]
     struct FakeDataChannel {
         events: Mutex<VecDeque<DataChannelEvent>>,
         pending_when_empty: bool,
         close_count: std::sync::atomic::AtomicUsize,
+        send_gate: Mutex<Option<Arc<FakeSendGate>>>,
+        sent: Mutex<Vec<Vec<u8>>>,
     }
 
     #[cfg(test)]
@@ -541,6 +552,8 @@ mod backend {
                 events: Mutex::new(events.into()),
                 pending_when_empty: false,
                 close_count: std::sync::atomic::AtomicUsize::new(0),
+                send_gate: Mutex::new(None),
+                sent: Mutex::new(Vec::new()),
             }
         }
 
@@ -551,8 +564,41 @@ mod backend {
             }
         }
 
-        async fn send(&self, _data: BytesMut) -> Result<(), String> {
+        fn with_send_gate(self, gate: Arc<FakeSendGate>) -> Self {
+            *self
+                .send_gate
+                .lock()
+                .expect("fake data channel mutex poisoned") = Some(gate);
+            self
+        }
+
+        async fn send(&self, data: BytesMut) -> Result<(), String> {
+            let gate = self
+                .send_gate
+                .lock()
+                .expect("fake data channel mutex poisoned")
+                .clone();
+            if let Some(gate) = gate {
+                gate.entered.add_permits(1);
+                let permit = gate
+                    .release
+                    .acquire()
+                    .await
+                    .map_err(|_| "fake send gate closed".to_owned())?;
+                permit.forget();
+            }
+            self.sent
+                .lock()
+                .expect("fake data channel mutex poisoned")
+                .push(data.to_vec());
             Ok(())
+        }
+
+        fn sent_frames(&self) -> Vec<Vec<u8>> {
+            self.sent
+                .lock()
+                .expect("fake data channel mutex poisoned")
+                .clone()
         }
 
         async fn poll(&self) -> Option<DataChannelEvent> {
@@ -581,6 +627,11 @@ mod backend {
         data: Bytes,
         _byte_permit: OwnedSemaphorePermit,
         _frame_permit: OwnedSemaphorePermit,
+    }
+
+    enum OutboundItem {
+        Frame(OutboundFrame),
+        Flush(oneshot::Sender<Result<(), ChannelError>>),
     }
 
     struct InboundState {
@@ -705,6 +756,8 @@ mod backend {
         cancel: CancellationToken,
         closed: AtomicBool,
         open: AtomicBool,
+        ever_open: AtomicBool,
+        writer_done: CancellationToken,
         terminal_error: Mutex<Option<ChannelError>>,
         #[cfg(test)]
         terminal_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -713,7 +766,7 @@ mod backend {
         open_notify: Notify,
         outbound_bytes: Arc<Semaphore>,
         outbound_frames: Arc<Semaphore>,
-        outbound_tx: UnboundedSender<OutboundFrame>,
+        outbound_tx: Mutex<Option<UnboundedSender<OutboundItem>>>,
         inbound: Arc<InboundQueue>,
         buffered_high_hints: AtomicU64,
         buffered_low_hints: AtomicU64,
@@ -756,46 +809,88 @@ mod backend {
             }
         }
 
+        async fn wait_open_for_writer(&self) -> Result<(), ChannelError> {
+            loop {
+                let notified = self.open_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.ever_open.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(self.closed_error());
+                }
+                tokio::select! {
+                    _ = self.cancel.cancelled() => return Err(self.closed_error()),
+                    _ = &mut notified => {}
+                }
+            }
+        }
+
+        fn reject_pending_flushes(&self, rx: &mut UnboundedReceiver<OutboundItem>) {
+            let error = self.closed_error();
+            while let Ok(item) = rx.try_recv() {
+                if let OutboundItem::Flush(ack) = item {
+                    let _ = ack.send(Err(error.clone()));
+                }
+            }
+        }
+
         async fn writer_loop(
             self: Arc<Self>,
-            mut rx: UnboundedReceiver<OutboundFrame>,
+            mut rx: UnboundedReceiver<OutboundItem>,
             dc: BackendChannel,
         ) {
-            if self.wait_open_internal().await.is_err() {
+            if self.wait_open_for_writer().await.is_err() {
+                self.reject_pending_flushes(&mut rx);
                 return;
             }
             loop {
-                let frame = tokio::select! {
+                let item = tokio::select! {
                     biased;
-                    _ = self.cancel.cancelled() => break,
+                    _ = self.cancel.cancelled() => {
+                        self.reject_pending_flushes(&mut rx);
+                        break;
+                    }
                     maybe = rx.recv() => match maybe {
-                        Some(frame) => frame,
+                        Some(item) => item,
                         None => break,
                     },
                 };
-                if self.closed.load(Ordering::Acquire) {
-                    drop(frame);
-                    break;
-                }
-                let OutboundFrame {
-                    data,
-                    _byte_permit,
-                    _frame_permit,
-                } = frame;
-                let payload = BytesMut::from(data.as_ref());
-                let result = tokio::select! {
-                    biased;
-                    _ = self.cancel.cancelled() => Err(ChannelError::Closed),
-                    result = dc.send(payload) => result.map_err(ChannelError::Backend),
-                };
-                drop(_byte_permit);
-                drop(_frame_permit);
-                match result {
-                    Ok(()) => {}
-                    Err(ChannelError::Closed) => break,
-                    Err(err) => {
-                        self.fail(err);
-                        break;
+                match item {
+                    OutboundItem::Flush(ack) => {
+                        let _ = ack.send(Ok(()));
+                    }
+                    OutboundItem::Frame(frame) => {
+                        if self.cancel.is_cancelled() {
+                            self.reject_pending_flushes(&mut rx);
+                            break;
+                        }
+                        let OutboundFrame {
+                            data,
+                            _byte_permit,
+                            _frame_permit,
+                        } = frame;
+                        let payload = BytesMut::from(data.as_ref());
+                        let result = tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => Err(ChannelError::Closed),
+                            result = dc.send(payload) => result.map_err(ChannelError::Backend),
+                        };
+                        drop(_byte_permit);
+                        drop(_frame_permit);
+                        match result {
+                            Ok(()) => {}
+                            Err(ChannelError::Closed) => {
+                                self.reject_pending_flushes(&mut rx);
+                                break;
+                            }
+                            Err(err) => {
+                                self.fail(err);
+                                self.reject_pending_flushes(&mut rx);
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -815,6 +910,7 @@ mod backend {
                 match event {
                     DataChannelEvent::OnOpen => {
                         if !self.closed.load(Ordering::Acquire) {
+                            self.ever_open.store(true, Ordering::Release);
                             self.open.store(true, Ordering::Release);
                             self.open_notify.notify_waiters();
                         }
@@ -863,9 +959,11 @@ mod backend {
                     _ => {}
                 }
             }
-            // Terminal pump exit must drain/close the backend data channel and
-            // release the retained inner clone so an unread failed stream cannot
-            // keep its receiver registered and stall the shared SCTP association.
+            // Terminal pump exit must wait for the writer to finish draining
+            // accepted outbound frames before closing the backend data channel.
+            // Closing earlier would discard a terminal OPEN_ERR/RESET frame
+            // that the writer already handed to `dc.send`.
+            self.writer_done.cancelled().await;
             let _ = dc.close().await;
             self.close_backend().await;
         }
@@ -949,6 +1047,14 @@ mod backend {
             // close the queue without publishing that error.
             self.publish_terminal(error, false, true);
             self.cancel.cancel();
+            self.open_notify.notify_waiters();
+        }
+
+        fn begin_close(&self) {
+            // Stop new sends and wake blocked waiters without cancelling the
+            // writer, so frames accepted before close are still drained to the
+            // backend before `Channel::close` cancels and tears down the tasks.
+            self.publish_terminal(None, false, true);
             self.open_notify.notify_waiters();
         }
     }
@@ -1087,6 +1193,8 @@ mod backend {
                 cancel: CancellationToken::new(),
                 closed: AtomicBool::new(false),
                 open: AtomicBool::new(false),
+                ever_open: AtomicBool::new(false),
+                writer_done: CancellationToken::new(),
                 terminal_error: Mutex::new(None),
                 #[cfg(test)]
                 terminal_hook: Mutex::new(None),
@@ -1095,7 +1203,7 @@ mod backend {
                 open_notify: Notify::new(),
                 outbound_bytes,
                 outbound_frames,
-                outbound_tx: tx,
+                outbound_tx: Mutex::new(Some(tx)),
                 inbound,
                 config,
                 buffered_high_hints: AtomicU64::new(0),
@@ -1103,7 +1211,10 @@ mod backend {
             });
             let writer = {
                 let inner = Arc::clone(&inner);
-                tokio::spawn(async move { inner.writer_loop(rx, writer_dc).await })
+                tokio::spawn(async move {
+                    Arc::clone(&inner).writer_loop(rx, writer_dc).await;
+                    inner.writer_done.cancel();
+                })
             };
             let pump = {
                 let inner = Arc::clone(&inner);
@@ -1195,11 +1306,53 @@ mod backend {
                 _byte_permit: byte_permit,
                 _frame_permit: frame_permit,
             };
-            inner
+            let sender = inner
                 .outbound_tx
-                .send(frame)
+                .lock()
+                .expect("outbound sender mutex poisoned");
+            let under = sender.as_ref().ok_or_else(|| inner.closed_error())?;
+            if inner.closed.load(Ordering::Acquire) {
+                return Err(inner.closed_error());
+            }
+            under
+                .send(OutboundItem::Frame(frame))
                 .map_err(|_| inner.closed_error())?;
             Ok(())
+        }
+
+        /// Wait until every frame accepted by [`send`](Self::send) before this
+        /// call has been handed to the underlying WebRTC data channel.
+        ///
+        /// The acknowledgement is ordered behind those frames and resolves
+        /// only after the writer task observed `dc.send` return `Ok`. It fails
+        /// with the terminal channel error if the writer aborts or the channel
+        /// closes before the barrier is reached.
+        pub async fn flush(&self) -> Result<(), ChannelError> {
+            let inner = &self.handle.inner;
+            let (ack_tx, ack_rx) = oneshot::channel();
+            {
+                let sender = inner
+                    .outbound_tx
+                    .lock()
+                    .expect("outbound sender mutex poisoned");
+                let Some(sender) = sender.as_ref() else {
+                    return Err(inner.closed_error());
+                };
+                if inner.closed.load(Ordering::Acquire) {
+                    return Err(inner.closed_error());
+                }
+                sender
+                    .send(OutboundItem::Flush(ack_tx))
+                    .map_err(|_| inner.closed_error())?;
+            }
+            tokio::select! {
+                biased;
+                _ = inner.cancel.cancelled() => Err(inner.closed_error()),
+                result = ack_rx => match result {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(inner.closed_error()),
+                },
+            }
         }
 
         /// Receive the next raw frame, or `Ok(None)` on orderly close.
@@ -1207,14 +1360,33 @@ mod backend {
             self.handle.inner.inbound.pop().await
         }
 
-        /// Close the channel, cancel blocked waiters and release reservations.
+        /// Close the channel after draining frames accepted before close,
+        /// then cancel blocked waiters and release reservations.
         pub async fn close(&self) -> Result<(), ChannelError> {
-            self.handle.inner.begin_shutdown(None);
+            self.handle.inner.begin_close();
+            let sender = self
+                .handle
+                .inner
+                .outbound_tx
+                .lock()
+                .expect("outbound sender mutex poisoned")
+                .take();
+            drop(sender);
             self.handle
                 .lease
                 .lock()
                 .expect("channel lease mutex poisoned")
                 .take();
+            let _ = tokio::time::timeout(
+                CLOSE_DRAIN_TIMEOUT,
+                self.handle.inner.writer_done.cancelled(),
+            )
+            .await;
+            // A peer that stops reading can leave the backend send blocked
+            // forever. Cancel the writer after the bounded drain deadline so
+            // close/shutdown always completes and releases the peer connection.
+            self.handle.inner.cancel.cancel();
+            self.handle.inner.open_notify.notify_waiters();
             self.handle.inner.close_backend().await;
             self.handle.tasks.abort_and_await().await;
             Ok(())
@@ -1261,7 +1433,7 @@ mod backend {
 
         use super::{
             Channel, ChannelConfig, ChannelError, ChannelHandle, ChannelInner, ChannelKind,
-            FakeDataChannel, InboundQueue, OutboundFrame, TaskSet,
+            FakeDataChannel, FakeSendGate, InboundQueue, OutboundItem, TaskSet,
         };
 
         fn binary_message(data: &[u8]) -> DataChannelEvent {
@@ -1288,7 +1460,7 @@ mod backend {
 
         fn test_inner(
             config: ChannelConfig,
-        ) -> (Arc<ChannelInner>, UnboundedReceiver<OutboundFrame>) {
+        ) -> (Arc<ChannelInner>, UnboundedReceiver<OutboundItem>) {
             let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
             let inbound = Arc::new(InboundQueue::new(
                 config.receive_queue_frames,
@@ -1302,13 +1474,15 @@ mod backend {
                 cancel: CancellationToken::new(),
                 closed: AtomicBool::new(false),
                 open: AtomicBool::new(false),
+                ever_open: AtomicBool::new(false),
+                writer_done: CancellationToken::new(),
                 terminal_error: Mutex::new(None),
                 terminal_hook: Mutex::new(None),
                 terminal_lock_waiters: std::sync::atomic::AtomicUsize::new(0),
                 open_notify: tokio::sync::Notify::new(),
                 outbound_bytes: Arc::new(Semaphore::new(config.outbound_queue_bytes)),
                 outbound_frames: Arc::new(Semaphore::new(config.outbound_queue_frames)),
-                outbound_tx,
+                outbound_tx: Mutex::new(Some(outbound_tx)),
                 inbound,
                 config,
                 buffered_high_hints: AtomicU64::new(0),
@@ -1602,6 +1776,144 @@ mod backend {
             })
             .await
             .expect("dropping channel did not close backend");
+        }
+
+        async fn wait_open(channel: &Channel) {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !channel.is_open() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("channel did not open");
+        }
+
+        #[tokio::test]
+        async fn flush_resolves_after_writer_hands_frame_to_backend() {
+            let gate = Arc::new(FakeSendGate {
+                entered: Semaphore::new(0),
+                release: Semaphore::new(0),
+            });
+            let fake = Arc::new(
+                FakeDataChannel::new_open(vec![DataChannelEvent::OnOpen])
+                    .with_send_gate(Arc::clone(&gate)),
+            );
+            let channel = Channel::from_fake(
+                ChannelKind::Stream { id: 5 },
+                Arc::clone(&fake),
+                ChannelConfig::default(),
+            )
+            .unwrap();
+            wait_open(&channel).await;
+
+            channel.send(b"terminal").await.expect("queue frame");
+            let mut flush_task = tokio::spawn({
+                let channel = channel.clone();
+                async move { channel.flush().await }
+            });
+            let _entered = tokio::time::timeout(Duration::from_secs(1), gate.entered.acquire())
+                .await
+                .expect("writer did not enter backend send")
+                .expect("send gate closed");
+            tokio::select! {
+                result = &mut flush_task => {
+                    panic!("flush resolved before backend send completed: {result:?}")
+                }
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            assert!(fake.sent_frames().is_empty());
+
+            gate.release.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(1), flush_task)
+                .await
+                .expect("flush timeout")
+                .expect("flush task panicked")
+                .expect("flush failed");
+            assert_eq!(fake.sent_frames(), vec![b"terminal".to_vec()]);
+            channel.close().await.expect("close");
+        }
+
+        #[tokio::test]
+        async fn close_bounds_stalled_backend_send_and_releases_resources() {
+            let gate = Arc::new(FakeSendGate {
+                entered: Semaphore::new(0),
+                release: Semaphore::new(0),
+            });
+            let fake = Arc::new(
+                FakeDataChannel::new_open(vec![DataChannelEvent::OnOpen])
+                    .with_send_gate(Arc::clone(&gate)),
+            );
+            let channel = Channel::from_fake(
+                ChannelKind::Stream { id: 7 },
+                Arc::clone(&fake),
+                ChannelConfig::default(),
+            )
+            .unwrap();
+            wait_open(&channel).await;
+
+            channel.send(b"terminal").await.expect("queue frame");
+            let close_task = tokio::spawn({
+                let channel = channel.clone();
+                async move { channel.close().await }
+            });
+            let _entered = tokio::time::timeout(Duration::from_secs(1), gate.entered.acquire())
+                .await
+                .expect("writer did not enter backend send")
+                .expect("send gate closed");
+
+            tokio::time::timeout(Duration::from_secs(3), close_task)
+                .await
+                .expect("close hung on stalled backend send")
+                .expect("close task panicked")
+                .expect("close failed");
+            assert!(channel.is_closed());
+            assert!(fake.sent_frames().is_empty());
+            assert!(fake.close_count() > 0, "backend was not closed");
+            assert!(channel.send(b"after").await.is_err());
+        }
+
+        #[tokio::test]
+        async fn close_drains_accepted_frame_behind_gated_backend_send() {
+            let gate = Arc::new(FakeSendGate {
+                entered: Semaphore::new(0),
+                release: Semaphore::new(0),
+            });
+            let fake = Arc::new(
+                FakeDataChannel::new_open(vec![DataChannelEvent::OnOpen])
+                    .with_send_gate(Arc::clone(&gate)),
+            );
+            let channel = Channel::from_fake(
+                ChannelKind::Stream { id: 6 },
+                Arc::clone(&fake),
+                ChannelConfig::default(),
+            )
+            .unwrap();
+            wait_open(&channel).await;
+
+            channel.send(b"terminal").await.expect("queue frame");
+            let mut close_task = tokio::spawn({
+                let channel = channel.clone();
+                async move { channel.close().await }
+            });
+            let _entered = tokio::time::timeout(Duration::from_secs(1), gate.entered.acquire())
+                .await
+                .expect("writer did not enter backend send")
+                .expect("send gate closed");
+            tokio::select! {
+                result = &mut close_task => {
+                    panic!("close returned before backend send completed: {result:?}")
+                }
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            assert!(fake.sent_frames().is_empty());
+
+            gate.release.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(1), close_task)
+                .await
+                .expect("close timeout")
+                .expect("close task panicked")
+                .expect("close failed");
+            assert_eq!(fake.sent_frames(), vec![b"terminal".to_vec()]);
         }
     }
 }

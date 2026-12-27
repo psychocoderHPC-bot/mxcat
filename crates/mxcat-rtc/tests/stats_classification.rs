@@ -284,6 +284,62 @@ fn transport_selected_pair_completes_missing_stats_candidate_only_on_exact_pair(
 }
 
 #[test]
+fn complete_relayed_snapshot_with_different_direct_selected_pair_is_unknown() {
+    let snap = snapshot(
+        Some("P"),
+        candidate("L", CandidateKind::Relay, Some(RelayProtocol::Tls)),
+        candidate("R", CandidateKind::Host, None),
+        pair("P", "L", "R", PairState::Succeeded),
+    );
+    let stale = PathStats::from_snapshot(&snap);
+    assert!(stale.verified);
+    assert_eq!(stale.path, PathKind::Relayed);
+    assert_eq!(stale.enforce_relay_only(), Ok(()));
+
+    let current_direct = SelectedPairSnapshot {
+        local_candidate_id: "Q-L".to_owned(),
+        remote_candidate_id: "Q-R".to_owned(),
+        local_candidate_type: CandidateKind::Host,
+        remote_candidate_type: CandidateKind::Host,
+        relay_protocol: None,
+        local_address: None,
+        local_port: None,
+        local_protocol: None,
+        remote_address: None,
+        remote_port: None,
+        remote_protocol: None,
+        local_interface: None,
+        local_interface_address: None,
+    };
+    let stats = PathStats::from_snapshot_with_selected(&snap, Some(&current_direct));
+    assert!(!stats.verified);
+    assert_eq!(stats.path, PathKind::Unknown);
+    assert_eq!(
+        stats.enforce_relay_only(),
+        Err(RelayOnlyViolation::Unverified)
+    );
+}
+
+#[test]
+fn from_snapshot_with_selected_requires_a_current_selected_pair() {
+    let snap = snapshot(
+        Some("P"),
+        candidate("L", CandidateKind::Relay, Some(RelayProtocol::Tls)),
+        candidate("R", CandidateKind::Host, None),
+        pair("P", "L", "R", PairState::Succeeded),
+    );
+    assert_eq!(PathStats::from_snapshot(&snap).path, PathKind::Relayed);
+
+    let stats = PathStats::from_snapshot_with_selected(&snap, None);
+    assert!(!stats.verified);
+    assert_eq!(stats.path, PathKind::Unknown);
+    assert_eq!(
+        stats.enforce_relay_only(),
+        Err(RelayOnlyViolation::Unverified)
+    );
+}
+
+#[test]
 fn relay_only_requires_verified_relayed_selected_pair() {
     let unknown = PathStats::unknown();
     assert_eq!(

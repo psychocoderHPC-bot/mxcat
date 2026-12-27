@@ -295,13 +295,28 @@ impl PathStats {
 
     /// Classify a snapshot using only verified selected-pair statistics.
     pub fn from_snapshot(snapshot: &PathSnapshot) -> Self {
-        Self::from_snapshot_with_selected(snapshot, None)
+        Self::classify_snapshot(snapshot, None)
     }
 
     /// Classify a snapshot, completing missing candidate types from the exact
     /// transport-selected pair when the statistics report omitted a candidate
     /// (for example a peer-reflexive candidate discovered during checks).
+    ///
+    /// The supplied selected pair is an assertion about the current transport
+    /// selection: when it is absent or identifies different candidate IDs than
+    /// the snapshot's selected pair, classification fails closed to
+    /// [`Self::unknown`].
     pub fn from_snapshot_with_selected(
+        snapshot: &PathSnapshot,
+        selected_pair: Option<&SelectedPairSnapshot>,
+    ) -> Self {
+        let Some(selected_pair) = selected_pair else {
+            return Self::unknown();
+        };
+        Self::classify_snapshot(snapshot, Some(selected_pair))
+    }
+
+    fn classify_snapshot(
         snapshot: &PathSnapshot,
         selected_pair: Option<&SelectedPairSnapshot>,
     ) -> Self {
@@ -319,6 +334,12 @@ impl PathStats {
         if pair.state != PairState::Succeeded {
             return Self::unknown();
         }
+        if let Some(info) = selected_pair
+            && (info.local_candidate_id != pair.local_candidate_id
+                || info.remote_candidate_id != pair.remote_candidate_id)
+        {
+            return Self::unknown();
+        }
 
         let local = snapshot
             .local_candidates
@@ -329,10 +350,7 @@ impl PathStats {
             .iter()
             .find(|candidate| candidate.id == pair.remote_candidate_id);
 
-        let fallback = selected_pair.filter(|info| {
-            info.local_candidate_id == pair.local_candidate_id
-                && info.remote_candidate_id == pair.remote_candidate_id
-        });
+        let fallback = selected_pair;
 
         let mut local_type = local.map(|candidate| candidate.candidate_type);
         let mut remote_type = remote.map(|candidate| candidate.candidate_type);
@@ -658,6 +676,9 @@ pub fn path_stats_from_report(report: &webrtc::peer_connection::RTCStatsReport) 
 
 /// Extract and classify selected-path statistics, using the exact
 /// transport-selected pair only to complete missing candidate types.
+///
+/// A missing selected pair or a selected pair whose candidate IDs differ from
+/// the report's selected pair fails closed to [`PathStats::unknown`].
 #[cfg(feature = "webrtc-backend")]
 pub fn path_stats_from_report_with_selected(
     report: &webrtc::peer_connection::RTCStatsReport,

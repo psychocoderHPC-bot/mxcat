@@ -33,6 +33,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
@@ -415,6 +416,7 @@ pub trait SecureStore: Send + Sync {
 pub struct EncryptedFileStore<K: KeyProvider> {
     root: PathBuf,
     key_provider: K,
+    mutation_lock: Mutex<()>,
 }
 
 impl<K: KeyProvider> EncryptedFileStore<K> {
@@ -422,7 +424,11 @@ impl<K: KeyProvider> EncryptedFileStore<K> {
     pub fn open(root: impl AsRef<Path>, key_provider: K) -> Result<Self, StoreError> {
         let root = normalize_private_path(root.as_ref())?;
         prepare_private_dir(&root)?;
-        Ok(Self { root, key_provider })
+        Ok(Self {
+            root,
+            key_provider,
+            mutation_lock: Mutex::new(()),
+        })
     }
 
     /// Returns the store directory.
@@ -525,6 +531,10 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
     }
 
     fn save(&self, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        let _mutation = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = self.entry_path(name)?;
         if let Ok(meta) = fs::symlink_metadata(&path)
             && meta.file_type().is_symlink()
@@ -536,6 +546,10 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
     }
 
     fn delete(&self, name: &str) -> Result<(), StoreError> {
+        let _mutation = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = self.entry_path(name)?;
         #[cfg(unix)]
         {
@@ -1093,6 +1107,8 @@ pub(crate) fn atomic_replace_private_file_with_policy(
         }
         return Err(error.into());
     }
+    #[cfg(test)]
+    test_hooks::after_rename();
     let sync_result = sync_dir(&parent).or_else(|first| sync_dir(&parent).map_err(|_| first));
     if sync_result.is_ok() {
         if let Some(backup) = backup_path {
@@ -1146,6 +1162,19 @@ pub(crate) mod test_hooks {
         static BEFORE_DELETE_SWAP: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static FAIL_ROLLBACKS: Cell<usize> = const { Cell::new(0) };
         static UID_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+        static AFTER_RENAME_HOOK: RefCell<Option<Box<dyn FnOnce() + Send>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set_after_rename_hook(hook: Box<dyn FnOnce() + Send>) {
+        AFTER_RENAME_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+
+    pub(crate) fn after_rename() {
+        let hook = AFTER_RENAME_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub(crate) fn swap_entry_before_delete_unlink(replacement: PathBuf) {
@@ -1766,6 +1795,81 @@ mod tests {
             "temporary files leaked: {leftovers:?}"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_save_and_delete_wait_for_paused_rollback() {
+        for delete_b in [false, true] {
+            let base = std::env::temp_dir().join(format!(
+                "mxcat-store-paused-rollback-{}-{}-{}",
+                std::process::id(),
+                delete_b,
+                hex::encode(random_bytes::<4>().unwrap())
+            ));
+            ensure_private_directory(&base).unwrap();
+            let provider = PassphraseKeyProvider::with_iterations("paused-pass", 1000).unwrap();
+            let store = std::sync::Arc::new(EncryptedFileStore::open(&base, provider).unwrap());
+            store.save("credentials", b"old-secret").unwrap();
+
+            let (renamed_tx, renamed_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let a_store = std::sync::Arc::clone(&store);
+            let a = std::thread::spawn(move || {
+                test_hooks::fail_next_dir_syncs(1_000);
+                test_hooks::set_after_rename_hook(Box::new(move || {
+                    let _ = renamed_tx.send(());
+                    let _ = release_rx.recv();
+                }));
+                let result = a_store.save("credentials", b"new-a");
+                test_hooks::fail_next_dir_syncs(0);
+                result
+            });
+            renamed_rx.recv().unwrap();
+            assert!(
+                store.mutation_lock.try_lock().is_err(),
+                "mutation lock must stay held across post-rename sync and rollback"
+            );
+
+            let (b_started_tx, b_started_rx) = std::sync::mpsc::channel();
+            let (b_done_tx, b_done_rx) = std::sync::mpsc::channel();
+            let b_store = std::sync::Arc::clone(&store);
+            let b = std::thread::spawn(move || {
+                let _ = b_started_tx.send(());
+                let result = if delete_b {
+                    b_store.delete("credentials")
+                } else {
+                    b_store.save("credentials", b"new-b")
+                };
+                let _ = b_done_tx.send(result);
+            });
+            b_started_rx.recv().unwrap();
+            assert!(
+                b_done_rx.try_recv().is_err(),
+                "concurrent mutation must not finish while rollback is paused"
+            );
+            release_tx.send(()).unwrap();
+            let a_result = a.join().unwrap();
+            assert!(
+                matches!(a_result, Err(StoreError::Io(_))),
+                "paused save must report its injected sync failure, got {a_result:?}"
+            );
+            b_done_rx.recv().unwrap().unwrap();
+            b.join().unwrap();
+            if delete_b {
+                assert_eq!(
+                    store.load("credentials").unwrap(),
+                    None,
+                    "concurrent delete must win after the paused rollback"
+                );
+            } else {
+                assert_eq!(
+                    store.load("credentials").unwrap().unwrap(),
+                    b"new-b",
+                    "concurrent save must survive the paused rollback"
+                );
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 
     #[test]

@@ -63,12 +63,17 @@ impl fmt::Display for ServerName {
 }
 
 /// Matrix user identifier. Only same-account devices are trusted.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+///
+/// The localpart preserves its original casing, while the server name is
+/// stored in canonical lowercase form because Matrix server names are
+/// case-insensitive.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct UserId(String);
 
 impl UserId {
-    /// Validates a Matrix user identifier of the form `@local:server`.
+    /// Validates a Matrix user identifier of the form `@local:server` and
+    /// canonicalizes the server-name casing.
     pub fn parse(value: &str) -> Result<Self, IdentityError> {
         let rest = value
             .strip_prefix('@')
@@ -78,17 +83,27 @@ impl UserId {
             || server.is_empty()
             || value.len() > 255
             || value.chars().any(|c| c.is_whitespace() || c.is_control())
-            || ServerName::parse(server).is_err()
         {
             return Err(IdentityError::InvalidUserId);
         }
-        Ok(Self(value.to_owned()))
+        let server = ServerName::parse(server).map_err(|_| IdentityError::InvalidUserId)?;
+        Ok(Self(format!("@{local}:{}", server.as_str())))
     }
 
     /// Returns the identifier text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for UserId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).map_err(serde::de::Error::custom)
     }
 }
 
@@ -2340,6 +2355,74 @@ mod tests {
             );
         }
         assert!(UserId::parse("@alice:example.org:8448").is_ok());
+    }
+
+    #[test]
+    fn user_id_canonicalizes_server_name_case_but_preserves_localpart_case() {
+        let canonical = UserId::parse("@alice:example.org").unwrap();
+        let mixed_server = UserId::parse("@alice:Example.ORG").unwrap();
+        assert_eq!(mixed_server, canonical);
+        assert_eq!(mixed_server.as_str(), "@alice:example.org");
+        assert_eq!(mixed_server.to_string(), "@alice:example.org");
+        assert_eq!(
+            UserId::parse("@alice:EXAMPLE.ORG:8448").unwrap().as_str(),
+            "@alice:example.org:8448"
+        );
+        assert_eq!(
+            serde_json::from_str::<UserId>("\"@alice:Example.ORG\"").unwrap(),
+            canonical
+        );
+
+        let upper_local = UserId::parse("@Alice:example.org").unwrap();
+        assert_ne!(upper_local, canonical);
+        assert_eq!(upper_local.as_str(), "@Alice:example.org");
+        assert_eq!(
+            UserId::parse("@Alice:Example.ORG").unwrap(),
+            upper_local,
+            "server casing must not affect the distinct localpart identity"
+        );
+    }
+
+    #[test]
+    fn mixed_case_server_user_id_confirms_and_persists_credentials() {
+        let store = mem_store();
+        let manager = CredentialManager::new(store);
+        let expected = UserId::parse("@alice:Example.ORG").unwrap();
+        let device = DeviceId::parse("DEVICE1").unwrap();
+        let whoami = WhoAmI {
+            user_id: UserId::parse("@alice:example.org").unwrap(),
+            device_id: Some(device.clone()),
+            is_guest: false,
+        };
+        let credentials = Credentials {
+            user_id: UserId::parse("@alice:EXAMPLE.ORG").unwrap(),
+            device_id: device.clone(),
+            homeserver: "https://matrix.example.org".into(),
+            access_token: "secret-token".into(),
+            refresh_token: None,
+            oauth_session_json: None,
+            saved_at_ms: 1,
+        };
+        manager
+            .confirm_and_persist(&expected, &device, &whoami, credentials)
+            .unwrap();
+        let (current, _) = manager.current().unwrap();
+        assert_eq!(current.user_id.as_str(), "@alice:example.org");
+
+        let wrong_local = UserId::parse("@Alice:example.org").unwrap();
+        let wrong_credentials = Credentials {
+            user_id: wrong_local.clone(),
+            device_id: device.clone(),
+            homeserver: "https://matrix.example.org".into(),
+            access_token: "secret-token".into(),
+            refresh_token: None,
+            oauth_session_json: None,
+            saved_at_ms: 2,
+        };
+        assert!(matches!(
+            manager.confirm_and_persist(&wrong_local, &device, &whoami, wrong_credentials),
+            Err(CredentialError::Identity(IdentityError::AccountMismatch))
+        ));
     }
 
     #[test]

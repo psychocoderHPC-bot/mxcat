@@ -5,7 +5,8 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -603,17 +604,73 @@ fn rate_clock_domain() -> String {
     "portable".to_owned()
 }
 
-fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>, TotpRuntimeError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(TotpRuntimeError::Storage),
+fn open_private_file(path: &Path) -> Result<Option<File>, TotpRuntimeError> {
+    #[cfg(unix)]
+    {
+        use nix::errno::Errno;
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::Mode;
+        let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
+        let fd = match open(path, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::ENOENT) => {
+                return match fs::symlink_metadata(path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    _ => Err(TotpRuntimeError::Storage),
+                };
+            }
+            Err(_) => return Err(TotpRuntimeError::Storage),
+        };
+        let file = File::from(fd);
+        let meta = file.metadata().map_err(|_| TotpRuntimeError::Storage)?;
+        validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
+        Ok(Some(file))
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(TotpRuntimeError::Storage),
+        };
+        validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
+        let file = File::open(path).map_err(|_| TotpRuntimeError::Storage)?;
+        let opened_meta = file.metadata().map_err(|_| TotpRuntimeError::Storage)?;
+        validate_private_file(&opened_meta).map_err(|_| TotpRuntimeError::Storage)?;
+        Ok(Some(file))
+    }
+}
+
+fn read_private_file_limited_with<F>(
+    path: &Path,
+    max_bytes: u64,
+    after_validate: F,
+) -> Result<Option<Vec<u8>>, TotpRuntimeError>
+where
+    F: FnOnce(),
+{
+    let Some(file) = open_private_file(path)? else {
+        return Ok(None);
     };
-    validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
-    if meta.len() > MAX_STATE_BYTES {
+    let meta = file.metadata().map_err(|_| TotpRuntimeError::Storage)?;
+    if meta.len() > max_bytes {
         return Err(TotpRuntimeError::Storage);
     }
-    Ok(Some(fs::read(path).map_err(|_| TotpRuntimeError::Storage)?))
+    after_validate();
+    let mut bytes = Vec::new();
+    // Bound the read even if the file grows after the metadata check.
+    let mut limited = (&file).take(max_bytes + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|_| TotpRuntimeError::Storage)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(TotpRuntimeError::Storage);
+    }
+    Ok(Some(bytes))
+}
+
+fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>, TotpRuntimeError> {
+    read_private_file_limited_with(path, MAX_STATE_BYTES, || {})
 }
 
 fn validate_anchor_fields(anchor: &Anchor) -> Result<(), TotpRuntimeError> {
@@ -869,19 +926,38 @@ fn persisted_backend_label(
     }
 }
 
+fn open_lock_file(path: &Path) -> Result<File, TotpRuntimeError> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::Mode;
+        let flags = OFlag::O_RDWR
+            | OFlag::O_CREAT
+            | OFlag::O_CLOEXEC
+            | OFlag::O_NOFOLLOW
+            | OFlag::O_NONBLOCK;
+        let fd = open(path, flags, Mode::from_bits_truncate(0o600))
+            .map_err(|_| TotpRuntimeError::Storage)?;
+        let file = File::from(fd);
+        let meta = file.metadata().map_err(|_| TotpRuntimeError::Storage)?;
+        validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        let file = options.open(path).map_err(|_| TotpRuntimeError::Storage)?;
+        let meta = file.metadata().map_err(|_| TotpRuntimeError::Storage)?;
+        validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
+        Ok(file)
+    }
+}
+
 fn acquire_lock(root: &Path) -> Result<Flock<File>, TotpRuntimeError> {
     let _ = VaultStore::open(root).map_err(map_vault)?;
     let path = lock_path(root);
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(&path).map_err(|_| TotpRuntimeError::Storage)?;
-    let meta = fs::symlink_metadata(&path).map_err(|_| TotpRuntimeError::Storage)?;
-    validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
+    let file = open_lock_file(&path)?;
     Flock::lock(file, FlockArg::LockExclusive).map_err(|_| TotpRuntimeError::Storage)
 }
 

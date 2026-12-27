@@ -1353,6 +1353,41 @@ mod tests {
     }
 
     #[test]
+    fn authenticates_mixed_case_server_user_id_but_not_localpart_case() {
+        let (_user, local, peer, _peer2) = ids();
+        let key = DeviceKey::parse("peer-curve-key").unwrap();
+        let directory = directory_with_peer(&peer, &key, true);
+        let service =
+            SignalingService::new(UserId::parse("@alice:Example.ORG").unwrap(), local.clone());
+        let payload = b"payload";
+        let matching_sender = UserId::parse("@alice:example.org").unwrap();
+        let event = encrypted_event(
+            EVENT_TYPE_SIGNAL,
+            &local,
+            &peer,
+            &key,
+            &matching_sender,
+            payload,
+        );
+        let authenticated = service.authenticate(&directory, event, 1_000).unwrap();
+        assert_eq!(authenticated.sender.user_id(), &matching_sender);
+
+        let different_local = UserId::parse("@Alice:example.org").unwrap();
+        let wrong_event = encrypted_event(
+            EVENT_TYPE_SIGNAL,
+            &local,
+            &peer,
+            &key,
+            &different_local,
+            payload,
+        );
+        assert_eq!(
+            service.authenticate(&directory, wrong_event, 1_000),
+            Err(RejectReason::UnknownSenderAccount)
+        );
+    }
+
+    #[test]
     fn rejects_cleartext_wrong_recipient_untrusted_malformed_and_replays() {
         let (user, local, peer, peer2) = ids();
         let key = DeviceKey::parse("peer-curve-key").unwrap();

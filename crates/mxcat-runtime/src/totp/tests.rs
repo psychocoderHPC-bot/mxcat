@@ -3962,3 +3962,87 @@ fn authorizer_for_early_error_invalidates_existing_capabilities() {
         "early authorizer setup errors must invalidate existing capabilities"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn private_read_and_lock_reject_descriptor_races() {
+    use std::os::unix::fs::symlink;
+
+    use nix::sys::stat::Mode;
+    use nix::unistd::mkfifo;
+
+    let env = TestEnv::new("descriptor-private-ops");
+    let dir = env.paths.profile_state_dir.clone();
+    let file = dir.join("probe");
+    let target = dir.join("target");
+    fs::write(&file, b"original").expect("write probe");
+    set_mode(&file, 0o600);
+    fs::write(&target, b"swapped").expect("write target");
+    set_mode(&target, 0o600);
+
+    let link = dir.join("link");
+    symlink(&file, &link).expect("symlink");
+    assert_eq!(
+        read_private_file(&link).unwrap_err(),
+        TotpRuntimeError::Storage
+    );
+    let fifo = dir.join("fifo");
+    mkfifo(&fifo, Mode::from_bits_truncate(0o600)).expect("fifo");
+    assert_eq!(
+        read_private_file(&fifo).unwrap_err(),
+        TotpRuntimeError::Storage
+    );
+
+    let swapped = read_private_file_limited_with(&file, 64, || {
+        fs::remove_file(&file).expect("remove original");
+        symlink(&target, &file).expect("swap symlink");
+    })
+    .expect("descriptor read stays valid")
+    .expect("present");
+    assert_eq!(swapped, b"original");
+    assert_eq!(
+        read_private_file(&file).unwrap_err(),
+        TotpRuntimeError::Storage
+    );
+    fs::remove_file(&file).expect("remove symlink");
+    fs::write(&file, b"original").expect("restore probe");
+    set_mode(&file, 0o600);
+
+    let fifo_swapped = read_private_file_limited_with(&file, 64, || {
+        fs::remove_file(&file).expect("remove original");
+        mkfifo(&file, Mode::from_bits_truncate(0o600)).expect("swap fifo");
+    })
+    .expect("descriptor read stays valid")
+    .expect("present");
+    assert_eq!(fifo_swapped, b"original");
+    assert_eq!(
+        read_private_file(&file).unwrap_err(),
+        TotpRuntimeError::Storage
+    );
+    fs::remove_file(&file).expect("remove fifo");
+    fs::write(&file, b"1234").expect("restore probe");
+    set_mode(&file, 0o600);
+
+    let growth = read_private_file_limited_with(&file, 4, || {
+        use std::io::Write;
+        let mut handle = fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .expect("append handle");
+        handle
+            .write_all(&vec![b'x'; 1024 * 1024])
+            .expect("grow file");
+    });
+    assert_eq!(growth.unwrap_err(), TotpRuntimeError::Storage);
+
+    let root = env.paths.profile_state_dir.join("totp");
+    fs::create_dir_all(&root).expect("root");
+    set_mode(&root, 0o700);
+    let victim = root.join("victim");
+    symlink(&victim, root.join(LOCK_FILE)).expect("dangling lock symlink");
+    assert_eq!(acquire_lock(&root).unwrap_err(), TotpRuntimeError::Storage);
+    assert!(
+        !victim.exists(),
+        "dangling lock symlink must not create target"
+    );
+}

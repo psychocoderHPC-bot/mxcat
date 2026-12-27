@@ -10,7 +10,8 @@
 //! persisted TOTP binding.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use nix::fcntl::{Flock, FlockArg};
@@ -143,20 +144,76 @@ fn backend_marker_path(anchor_path: &Path) -> PathBuf {
     anchor_path.with_extension("backend")
 }
 
+fn open_private_file(path: &Path) -> Result<Option<File>, TotpRuntimeError> {
+    #[cfg(unix)]
+    {
+        use nix::errno::Errno;
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::Mode;
+        let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
+        let fd = match open(path, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::ENOENT) => {
+                return match fs::symlink_metadata(path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    _ => Err(TotpRuntimeError::Storage),
+                };
+            }
+            Err(_) => return Err(TotpRuntimeError::Storage),
+        };
+        let file = File::from(fd);
+        let meta = file.metadata().map_err(|_| TotpRuntimeError::Storage)?;
+        validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
+        Ok(Some(file))
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(TotpRuntimeError::Storage),
+        };
+        validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
+        let file = File::open(path).map_err(|_| TotpRuntimeError::Storage)?;
+        let opened_meta = file.metadata().map_err(|_| TotpRuntimeError::Storage)?;
+        validate_private_file(&opened_meta).map_err(|_| TotpRuntimeError::Storage)?;
+        Ok(Some(file))
+    }
+}
+
+fn read_private_file_limited_with<F>(
+    path: &Path,
+    max_bytes: u64,
+    after_validate: F,
+) -> Result<Option<Vec<u8>>, TotpRuntimeError>
+where
+    F: FnOnce(),
+{
+    let Some(file) = open_private_file(path)? else {
+        return Ok(None);
+    };
+    let meta = file.metadata().map_err(|_| TotpRuntimeError::Storage)?;
+    if meta.len() > max_bytes {
+        return Err(TotpRuntimeError::Storage);
+    }
+    after_validate();
+    let mut bytes = Vec::new();
+    // Bound the read even if the file grows after the metadata check.
+    let mut limited = (&file).take(max_bytes + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|_| TotpRuntimeError::Storage)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(TotpRuntimeError::Storage);
+    }
+    Ok(Some(bytes))
+}
+
 fn read_private_file_limited(
     path: &Path,
     max_bytes: u64,
 ) -> Result<Option<Vec<u8>>, TotpRuntimeError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(TotpRuntimeError::Storage),
-    };
-    validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
-    if meta.len() > max_bytes {
-        return Err(TotpRuntimeError::Storage);
-    }
-    Ok(Some(fs::read(path).map_err(|_| TotpRuntimeError::Storage)?))
+    read_private_file_limited_with(path, max_bytes, || {})
 }
 
 fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>, TotpRuntimeError> {
@@ -508,19 +565,38 @@ fn acquire_guard_lock(root: &Path) -> Result<Option<Flock<File>>, TotpRuntimeErr
         Err(_) => return Err(TotpRuntimeError::Storage),
     }
     let path = root.join(VAULT_LOCK_FILE);
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(&path).map_err(|_| TotpRuntimeError::Storage)?;
-    let meta = fs::symlink_metadata(&path).map_err(|_| TotpRuntimeError::Storage)?;
-    validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
+    let file = open_guard_lock_file(&path)?;
     Flock::lock(file, FlockArg::LockExclusive)
         .map(Some)
         .map_err(|_| TotpRuntimeError::Storage)
+}
+
+fn open_guard_lock_file(path: &Path) -> Result<File, TotpRuntimeError> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::Mode;
+        let flags = OFlag::O_RDWR
+            | OFlag::O_CREAT
+            | OFlag::O_CLOEXEC
+            | OFlag::O_NOFOLLOW
+            | OFlag::O_NONBLOCK;
+        let fd = open(path, flags, Mode::from_bits_truncate(0o600))
+            .map_err(|_| TotpRuntimeError::Storage)?;
+        let file = File::from(fd);
+        let meta = file.metadata().map_err(|_| TotpRuntimeError::Storage)?;
+        validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        let file = options.open(path).map_err(|_| TotpRuntimeError::Storage)?;
+        let meta = file.metadata().map_err(|_| TotpRuntimeError::Storage)?;
+        validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
+        Ok(file)
+    }
 }
 
 fn validate_guard_metadata(
@@ -530,9 +606,12 @@ fn validate_guard_metadata(
     backend: Option<BackendMarker>,
     vault: VaultInspection,
 ) -> Result<ListenerMetadataGuard, TotpRuntimeError> {
+    // A passphrase vault crash after publishing the wrapped key but before
+    // writing the empty binding marker has no data or anchor to protect. The
+    // manager heals it on unlock, so the guard accepts the same empty state.
     let initialized_empty = marker
         .as_ref()
-        .is_some_and(|marker| marker.services.is_empty())
+        .is_none_or(|marker| marker.services.is_empty())
         && anchor.is_none()
         && backend.is_none()
         && vault.wrapped_key_generation.is_some()
@@ -583,9 +662,11 @@ fn validate_guard_metadata(
 ///
 /// A marker naming the service, unreadable or inconsistent metadata, vault
 /// artifacts without their marker/anchor, or a marker/anchor without vault
-/// data fails closed. Callers must run this before writing a `device-v1`
-/// policy record or accepting a local listener. All metadata is read from one
-/// snapshot under the exclusive profile lock when the vault root exists.
+/// data fails closed. The sole exception is the recoverable empty passphrase
+/// vault crash state with only a wrapped key and no binding marker. Callers
+/// must run this before writing a `device-v1` policy record or accepting a
+/// local listener. All metadata is read from one snapshot under the exclusive
+/// profile lock when the vault root exists.
 pub(crate) fn guard_listener_metadata(
     paths: &ProfilePaths,
     service: &str,
@@ -646,11 +727,11 @@ mod tests {
             .expect("fresh initialized passphrase vault");
         assert!(guard.initialized);
 
-        // Deleted marker or anchor metadata with a wrapped key fails closed.
-        assert!(matches!(
-            validate_guard_metadata("svc", None, None, None, fresh_vault()),
-            Err(TotpRuntimeError::Incompatible)
-        ));
+        // A missing binding marker is accepted only for the recoverable fresh
+        // passphrase vault crash state with a wrapped key and no data.
+        let guard = validate_guard_metadata("svc", None, None, None, fresh_vault())
+            .expect("recoverable fresh passphrase vault crash state");
+        assert!(guard.initialized);
         assert!(matches!(
             validate_guard_metadata("svc", Some(marker(&["svc"])), None, None, fresh_vault()),
             Err(TotpRuntimeError::Incompatible)
@@ -663,10 +744,19 @@ mod tests {
             any_artifact: true,
         };
         assert!(matches!(
+            validate_guard_metadata("svc", None, None, None, data_vault),
+            Err(TotpRuntimeError::Incompatible)
+        ));
+        let data_vault = VaultInspection {
+            wrapped_key_generation: Some(1),
+            data_generation: Some(1),
+            any_artifact: true,
+        };
+        assert!(matches!(
             validate_guard_metadata("svc", Some(marker(&[])), None, None, data_vault),
             Err(TotpRuntimeError::Incompatible)
         ));
-        let anchor = AnchorFileMetadata {
+        let anchor = || AnchorFileMetadata {
             schema_version: TOTP_VAULT_SCHEMA_VERSION,
             installation_id: "0123456789abcdef0123456789abcdef".to_owned(),
             data_generation: 1,
@@ -682,20 +772,136 @@ mod tests {
         };
         let empty_vault = VaultInspection::default();
         assert!(matches!(
-            validate_guard_metadata("svc", Some(marker(&[])), Some(anchor), None, empty_vault),
+            validate_guard_metadata("svc", Some(marker(&[])), Some(anchor()), None, empty_vault),
+            Err(TotpRuntimeError::Incompatible)
+        ));
+        // An anchor without its binding marker fails even with a fresh vault.
+        assert!(matches!(
+            validate_guard_metadata("svc", None, Some(anchor()), None, fresh_vault()),
             Err(TotpRuntimeError::Incompatible)
         ));
 
         // The initialized-empty marker cannot be combined with a keyring
-        // backend marker.
-        let backend = BackendMarker {
+        // backend marker, whether or not the binding marker is present.
+        let backend = || BackendMarker {
             schema_version: BACKEND_MARKER_SCHEMA_VERSION,
             backend: BACKEND_KEYRING.to_owned(),
         };
         assert!(matches!(
-            validate_guard_metadata("svc", Some(marker(&[])), None, Some(backend), fresh_vault()),
+            validate_guard_metadata(
+                "svc",
+                Some(marker(&[])),
+                None,
+                Some(backend()),
+                fresh_vault()
+            ),
             Err(TotpRuntimeError::Incompatible)
         ));
+        assert!(matches!(
+            validate_guard_metadata("svc", None, None, Some(backend()), fresh_vault()),
+            Err(TotpRuntimeError::Incompatible)
+        ));
+    }
+
+    #[test]
+    fn guard_accepts_fresh_passphrase_vault_crash_without_binding_marker() {
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use crate::store::ProfilePaths;
+
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+        let dir_id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-guard-fresh-crash-{}-{dir_id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let paths = ProfilePaths {
+            profile: "default".to_owned(),
+            config_path: base.join("config/mxcat/config.toml"),
+            state_root: base.join("state/mxcat"),
+            profile_state_dir: base.join("state/mxcat/default"),
+            runtime_base: base.join("runtime"),
+            runtime_root: base.join("runtime/mxcat"),
+            runtime_dir: base.join("runtime/mxcat/default"),
+            socket_path: base.join("runtime/mxcat/default/daemon.sock"),
+            lock_path: base.join("runtime/mxcat/default/daemon.lock"),
+        };
+        let root = paths.profile_state_dir.join(VAULT_DIR);
+        #[cfg(unix)]
+        fn set_mode(path: &Path, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+        #[cfg(not(unix))]
+        fn set_mode(_path: &Path, _mode: u32) {}
+        for dir in [
+            base.as_path(),
+            paths.state_root.as_path(),
+            paths.profile_state_dir.as_path(),
+            root.as_path(),
+        ] {
+            fs::create_dir_all(dir).expect("create dir");
+            set_mode(dir, 0o700);
+        }
+        let write_private = |path: &Path, bytes: &[u8]| {
+            fs::write(path, bytes).expect("write file");
+            set_mode(path, 0o600);
+        };
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+
+        write_private(&root.join(VAULT_LOCK_FILE), b"");
+        write_private(
+            &root.join("vault-key.vault.meta"),
+            &serde_json::to_vec(&serde_json::json!({
+                "schema_version": TOTP_VAULT_SCHEMA_VERSION,
+                "artifact": VAULT_KEY_ARTIFACT,
+                "generation": 1
+            }))
+            .expect("wrapped key marker JSON"),
+        );
+        let salt = data_encoding::BASE64.encode(&[0u8; ARGON2_SALT_LEN]);
+        let nonce = data_encoding::BASE64.encode(&[0u8; XNONCE_LEN]);
+        let ciphertext = data_encoding::BASE64.encode(&[0u8; VAULT_KEY_LEN + AEAD_TAG_LEN]);
+        write_private(
+            &root.join("vault-key.vault"),
+            &serde_json::to_vec(&serde_json::json!({
+                "schema_version": TOTP_VAULT_SCHEMA_VERSION,
+                "generation": 1,
+                "kdf": KDF_ALGORITHM,
+                "kdf_version": ARGON2_VERSION,
+                "kdf_params": {
+                    "m_cost_kib": ARGON2_MIN_M_COST_KIB,
+                    "t_cost": ARGON2_MIN_T_COST,
+                    "p_cost": ARGON2_MIN_P_COST
+                },
+                "salt": salt,
+                "aead": AEAD_ALGORITHM,
+                "nonce": nonce,
+                "ciphertext": ciphertext
+            }))
+            .expect("wrapped key JSON"),
+        );
+
+        let guard = guard_listener_metadata(&paths, "svc")
+            .expect("fresh passphrase vault crash state must be accepted");
+        assert!(guard.initialized);
+        let config_root = paths.config_path.parent().expect("config root");
+        assert!(
+            !config_root
+                .join(ANCHOR_DIR)
+                .join(format!("{}.bindings", paths.profile))
+                .exists(),
+            "guard must not create the binding marker"
+        );
     }
 
     #[test]
@@ -805,5 +1011,105 @@ mod tests {
         guard_listener_metadata(&paths, "svc").expect("baseline restored");
         let lock_meta = fs::symlink_metadata(root.join(VAULT_LOCK_FILE)).expect("lock metadata");
         validate_private_file(&lock_meta).expect("lock stays private");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guard_private_read_and_lock_reject_descriptor_races() {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::path::{Path, PathBuf};
+
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
+
+        let base =
+            std::env::temp_dir().join(format!("mxcat-guard-descriptor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create base");
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).expect("base mode");
+        let write_private = |path: &Path, bytes: &[u8]| {
+            fs::write(path, bytes).expect("write file");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("file mode");
+        };
+
+        let file = base.join("probe");
+        let target = base.join("target");
+        write_private(&file, b"original");
+        write_private(&target, b"swapped");
+
+        let link = base.join("link");
+        symlink(&file, &link).expect("symlink");
+        assert_eq!(
+            read_private_file(&link).unwrap_err(),
+            TotpRuntimeError::Storage
+        );
+        let fifo = base.join("fifo");
+        mkfifo(&fifo, Mode::from_bits_truncate(0o600)).expect("fifo");
+        assert_eq!(
+            read_private_file(&fifo).unwrap_err(),
+            TotpRuntimeError::Storage
+        );
+
+        let swapped = read_private_file_limited_with(&file, 64, || {
+            fs::remove_file(&file).expect("remove original");
+            symlink(&target, &file).expect("swap symlink");
+        })
+        .expect("descriptor read stays valid")
+        .expect("present");
+        assert_eq!(swapped, b"original");
+        assert_eq!(
+            read_private_file(&file).unwrap_err(),
+            TotpRuntimeError::Storage
+        );
+        fs::remove_file(&file).expect("remove symlink");
+        write_private(&file, b"original");
+
+        let fifo_swapped = read_private_file_limited_with(&file, 64, || {
+            fs::remove_file(&file).expect("remove original");
+            mkfifo(&file, Mode::from_bits_truncate(0o600)).expect("swap fifo");
+        })
+        .expect("descriptor read stays valid")
+        .expect("present");
+        assert_eq!(fifo_swapped, b"original");
+        assert_eq!(
+            read_private_file(&file).unwrap_err(),
+            TotpRuntimeError::Storage
+        );
+        fs::remove_file(&file).expect("remove fifo");
+        write_private(&file, b"1234");
+
+        let growth = read_private_file_limited_with(&file, 4, || {
+            use std::io::Write;
+            let mut handle = fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .expect("append handle");
+            handle
+                .write_all(&vec![b'x'; 1024 * 1024])
+                .expect("grow file");
+        });
+        assert_eq!(growth.unwrap_err(), TotpRuntimeError::Storage);
+
+        let root = base.join("vault-root");
+        fs::create_dir_all(&root).expect("root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("root mode");
+        let victim = root.join("victim");
+        symlink(&victim, root.join(VAULT_LOCK_FILE)).expect("dangling lock symlink");
+        assert_eq!(
+            acquire_guard_lock(&root).unwrap_err(),
+            TotpRuntimeError::Storage
+        );
+        assert!(
+            !victim.exists(),
+            "dangling lock symlink must not create target"
+        );
     }
 }

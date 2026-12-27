@@ -897,8 +897,9 @@ impl SdkMatrix {
             device.as_str() == meta.device_id.as_str()
                 && expected_device.is_none_or(|expected| expected.as_str() == device.as_str())
         });
-        let user_matches = whoami.user_id.as_str() == meta.user_id.as_str()
-            && expected_user.is_none_or(|expected| expected.as_str() == meta.user_id.as_str());
+        let meta_user = UserId::parse(meta.user_id.as_str()).map_err(SdkError::Identity)?;
+        let user_matches = whoami.user_id == meta_user
+            && expected_user.is_none_or(|expected| *expected == meta_user);
         if !device_matches || !user_matches || whoami.is_guest {
             let _ = self.client.logout().await;
             return Err(SdkError::AccountMismatch);
@@ -2004,11 +2005,12 @@ async fn complete_oauth_login(
     let result = async {
         let meta = client.session_meta().ok_or(SdkError::NotLoggedIn)?;
         let whoami = client.whoami().await.map_err(map_http_error)?;
-        let whoami_user = whoami.user_id.as_str();
+        let whoami_user = UserId::parse(whoami.user_id.as_str()).map_err(SdkError::Identity)?;
+        let meta_user = UserId::parse(meta.user_id.as_str()).map_err(SdkError::Identity)?;
         let whoami_device = whoami.device_id.as_ref().map(|d| d.as_str());
         let meta_device = meta.device_id.as_str();
-        let expected_ok = expected_user.is_none_or(|expected| expected.as_str() == whoami_user);
-        if whoami_user != meta.user_id.as_str()
+        let expected_ok = expected_user.is_none_or(|expected| *expected == whoami_user);
+        if whoami_user != meta_user
             || whoami_device != Some(meta_device)
             || expected_device.is_some_and(|expected| meta_device != expected)
             || !expected_ok
@@ -2023,7 +2025,7 @@ async fn complete_oauth_login(
         let session_json =
             serde_json::to_string(&session).map_err(|_| SdkError::MalformedSession)?;
         let whoami = WhoAmI {
-            user_id: UserId::parse(whoami_user).map_err(SdkError::Identity)?,
+            user_id: whoami_user,
             device_id: whoami_device
                 .map(DeviceId::parse)
                 .transpose()
