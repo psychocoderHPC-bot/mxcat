@@ -4595,10 +4595,14 @@ async fn totp_bind(
             }
         }
     };
+    drop(_lifecycle);
+    if approved {
+        // Reconcile listeners and close sessions as soon as the policy commit
+        // is durable, independent of audit persistence or request liveness.
+        notify_totp_policy_changed(actor_tx, vec![service_name.as_str().to_owned()]).await;
+    }
     audit_totp_action(inner, ctx, "bind", approved).await?;
     let (binding, policy_generation) = outcome?;
-    drop(_lifecycle);
-    notify_totp_policy_changed(actor_tx, vec![service_name.as_str().to_owned()]).await;
     Ok(IpcResult::TotpBound {
         service: service_name.as_str().to_owned(),
         factor: binding.factor().as_str().to_owned(),
@@ -4655,10 +4659,14 @@ async fn totp_unbind(
             }
         }
     };
+    drop(_lifecycle);
+    if approved {
+        // Reconcile listeners and close sessions as soon as the policy commit
+        // is durable, independent of audit persistence or request liveness.
+        notify_totp_policy_changed(actor_tx, vec![service_name.as_str().to_owned()]).await;
+    }
     audit_totp_action(inner, ctx, "unbind", approved).await?;
     outcome?;
-    drop(_lifecycle);
-    notify_totp_policy_changed(actor_tx, vec![service_name.as_str().to_owned()]).await;
     Ok(IpcResult::TotpUnbound {
         service: service_name.as_str().to_owned(),
     })

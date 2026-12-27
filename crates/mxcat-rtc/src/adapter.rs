@@ -1508,6 +1508,37 @@ mod backend {
             }
         }
 
+        async fn enforce_selected_path_stats(
+            self: &Arc<Self>,
+            stats: PathStats,
+        ) -> Result<PathStats, RtcError> {
+            if self.local_policy().is_some() {
+                if let Some(violation) = self.local_selected_violation().await? {
+                    self.record_local_violation(violation.clone());
+                    let _ = self.shutdown_with_state(RtcConnectionState::Failed).await;
+                    return Err(RtcError::LocalPolicy(violation));
+                }
+                if !stats.verified || stats.path != crate::stats::PathKind::Direct {
+                    let violation = LocalPolicyViolation::UnverifiedSelectedPair;
+                    self.record_local_violation(violation.clone());
+                    let _ = self.shutdown_with_state(RtcConnectionState::Failed).await;
+                    return Err(RtcError::LocalPolicy(violation));
+                }
+            }
+            if self.policy.relay_only()
+                && let Err(violation) = stats.enforce_relay_only()
+            {
+                let _ = self.shutdown_with_state(RtcConnectionState::Failed).await;
+                return Err(match violation {
+                    RelayOnlyViolation::Unverified => RtcError::NoIcePath(
+                        "relay-only requires a verified selected relayed candidate pair".to_owned(),
+                    ),
+                    RelayOnlyViolation::NotRelayed => RtcError::RelayPropertyLost,
+                });
+            }
+            Ok(stats)
+        }
+
         /// Validate that a newly opened listener stream channel may be admitted.
         ///
         /// Rejects terminal shutdown, recorded local-policy failure, missing
@@ -2118,6 +2149,50 @@ mod backend {
                 let _ = dc.close().await;
                 return;
             };
+            let ordered = match dc.ordered().await {
+                Ok(ordered) => ordered,
+                Err(err) => {
+                    tracing::warn!(
+                        %label,
+                        "rejecting incoming channel without readable ordering: {err}"
+                    );
+                    let _ = dc.close().await;
+                    return;
+                }
+            };
+            let max_retransmits = match dc.max_retransmits().await {
+                Ok(max_retransmits) => max_retransmits,
+                Err(err) => {
+                    tracing::warn!(
+                        %label,
+                        "rejecting incoming channel without readable retransmit limit: {err}"
+                    );
+                    let _ = dc.close().await;
+                    return;
+                }
+            };
+            let max_packet_life_time = match dc.max_packet_life_time().await {
+                Ok(max_packet_life_time) => max_packet_life_time,
+                Err(err) => {
+                    tracing::warn!(
+                        %label,
+                        "rejecting incoming channel without readable packet lifetime: {err}"
+                    );
+                    let _ = dc.close().await;
+                    return;
+                }
+            };
+            if !ordered || max_retransmits.is_some() || max_packet_life_time.is_some() {
+                tracing::warn!(
+                    %label,
+                    ordered,
+                    ?max_retransmits,
+                    ?max_packet_life_time,
+                    "rejecting incoming channel that is not ordered and reliable"
+                );
+                let _ = dc.close().await;
+                return;
+            }
             if self.role != SessionRole::Listener {
                 tracing::warn!("connector rejects remotely created data channels");
                 let _ = dc.close().await;
@@ -3469,40 +3544,7 @@ mod backend {
                 relay_protocol = ?stats.relay_protocol,
                 "selected RTC path"
             );
-            if self.inner.local_policy().is_some() {
-                if let Some(violation) = self.inner.local_selected_violation().await? {
-                    self.inner.record_local_violation(violation.clone());
-                    let _ = self
-                        .inner
-                        .shutdown_with_state(RtcConnectionState::Failed)
-                        .await;
-                    return Err(RtcError::LocalPolicy(violation));
-                }
-                if !stats.verified || stats.path != crate::stats::PathKind::Direct {
-                    let violation = LocalPolicyViolation::UnverifiedSelectedPair;
-                    self.inner.record_local_violation(violation.clone());
-                    let _ = self
-                        .inner
-                        .shutdown_with_state(RtcConnectionState::Failed)
-                        .await;
-                    return Err(RtcError::LocalPolicy(violation));
-                }
-            }
-            if self.inner.policy.relay_only()
-                && let Err(violation) = stats.enforce_relay_only()
-            {
-                let _ = self
-                    .inner
-                    .shutdown_with_state(RtcConnectionState::Failed)
-                    .await;
-                return Err(match violation {
-                    RelayOnlyViolation::Unverified => RtcError::NoIcePath(
-                        "relay-only requires a verified selected relayed candidate pair".to_owned(),
-                    ),
-                    RelayOnlyViolation::NotRelayed => RtcError::RelayPropertyLost,
-                });
-            }
-            Ok(stats)
+            self.inner.enforce_selected_path_stats(stats).await
         }
 
         /// Require a verified selected path, reporting `NO_ICE_PATH` otherwise.
@@ -3649,7 +3691,10 @@ mod backend {
         use crate::network::{
             IpSubnet, StunOption, TurnCredentialProvider, TurnCredentials, TurnProviderError,
         };
-        use crate::stats::RelayProtocol;
+        use crate::stats::{
+            CandidatePairSnapshot, CandidateSnapshot, PairState, PathKind, PathSnapshot,
+            RelayProtocol,
+        };
         use webrtc::peer_connection::{RTCIceCandidate, RTCIceProtocol};
 
         struct StaticTurnProvider;
@@ -4586,6 +4631,221 @@ mod backend {
             assert!(!listener.inner.closed.load(Ordering::Acquire));
             accepted.close().await.expect("close accepted");
             listener.close().await.expect("close listener");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn incoming_channels_require_ordered_reliable_properties() {
+            let listener = host_only_session(654, SessionRole::Listener).await;
+            fake_verified_admission(&listener);
+            let pc = listener.inner.pc().expect("listener pc");
+            let invalid_inits = [
+                (
+                    "unordered",
+                    RTCDataChannelInit {
+                        ordered: false,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "bounded-retransmits",
+                    RTCDataChannelInit {
+                        ordered: true,
+                        max_retransmits: Some(0),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "bounded-lifetime",
+                    RTCDataChannelInit {
+                        ordered: true,
+                        max_packet_life_time: Some(100),
+                        ..Default::default()
+                    },
+                ),
+            ];
+            for label in [CONTROL_LABEL.to_owned(), stream_label(2)] {
+                for (case, init) in &invalid_inits {
+                    let dc = pc
+                        .create_data_channel(&label, Some(init.clone()))
+                        .await
+                        .expect("invalid data channel");
+                    listener.inner.handle_incoming_data_channel(dc).await;
+                    assert!(
+                        !listener.inner.closed.load(Ordering::Acquire),
+                        "{case} {label} closed the listener session"
+                    );
+                    assert!(
+                        listener
+                            .inner
+                            .control
+                            .lock()
+                            .expect("control mutex poisoned")
+                            .is_none(),
+                        "{case} {label} registered a control channel"
+                    );
+                    assert_eq!(
+                        listener.active_stream_count(),
+                        0,
+                        "{case} {label} reserved stream budget"
+                    );
+                    assert_eq!(
+                        listener.inner.reserved_stream_bytes(),
+                        0,
+                        "{case} {label} reserved stream bytes"
+                    );
+                    let streams = listener
+                        .inner
+                        .streams
+                        .lock()
+                        .expect("stream bookkeeping mutex poisoned");
+                    assert!(
+                        streams.used_ids.is_empty(),
+                        "{case} {label} leaked a stream ID"
+                    );
+                    assert!(
+                        streams.channels.is_empty(),
+                        "{case} {label} tracked a stream channel"
+                    );
+                }
+            }
+            let queued =
+                tokio::time::timeout(Duration::from_millis(50), listener.next_stream_channel())
+                    .await;
+            assert!(
+                queued.is_err(),
+                "rejected channel was queued for acceptance"
+            );
+
+            let control_dc = pc
+                .create_data_channel(
+                    CONTROL_LABEL,
+                    Some(RTCDataChannelInit {
+                        ordered: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .expect("valid control channel");
+            listener
+                .inner
+                .handle_incoming_data_channel(control_dc)
+                .await;
+            assert!(
+                listener
+                    .inner
+                    .control
+                    .lock()
+                    .expect("control mutex poisoned")
+                    .is_some(),
+                "ordered reliable control channel must still be accepted"
+            );
+
+            let stream_dc = pc
+                .create_data_channel(
+                    &stream_label(3),
+                    Some(RTCDataChannelInit {
+                        ordered: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .expect("valid stream channel");
+            listener.inner.handle_incoming_data_channel(stream_dc).await;
+            let accepted =
+                tokio::time::timeout(Duration::from_secs(2), listener.next_stream_channel())
+                    .await
+                    .expect("accept timeout")
+                    .expect("ordered reliable stream channel must still be accepted");
+            assert_eq!(accepted.label(), stream_label(3));
+            assert_eq!(listener.active_stream_count(), 1);
+            accepted.close().await.expect("close accepted stream");
+            let control = listener
+                .inner
+                .control
+                .lock()
+                .expect("control mutex poisoned")
+                .take();
+            if let Some(control) = control {
+                control.close().await.expect("close control");
+            }
+            listener.close().await.expect("close listener");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn relay_only_rejects_stale_selected_pair_snapshot() {
+            let policy =
+                NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, true, IpFamily::Any)
+                    .unwrap();
+            let session = RtcSession::new_listener(
+                AdapterConfig::loopback_for_tests(Generation::new(655), policy)
+                    .with_network_consent(true)
+                    .with_turn_provider(Arc::new(StaticTurnProvider)),
+            )
+            .await
+            .expect("relay-only listener");
+            let snapshot = PathSnapshot {
+                selected_candidate_pair_id: Some("P".to_owned()),
+                pairs: vec![CandidatePairSnapshot {
+                    id: "P".to_owned(),
+                    transport_id: "T".to_owned(),
+                    local_candidate_id: "P-L".to_owned(),
+                    remote_candidate_id: "P-R".to_owned(),
+                    state: PairState::Succeeded,
+                    nominated: true,
+                    bytes_sent: 100,
+                    bytes_received: 200,
+                    packets_sent: 1,
+                    packets_received: 2,
+                    current_round_trip_time: Some(Duration::from_millis(10)),
+                    total_round_trip_time: Some(Duration::from_millis(20)),
+                    responses_received: 1,
+                }],
+                local_candidates: vec![CandidateSnapshot {
+                    id: "P-L".to_owned(),
+                    candidate_type: CandidateKind::Relay,
+                    protocol: "udp".to_owned(),
+                    relay_protocol: Some(RelayProtocol::Tls),
+                    address: Some("127.0.0.1".to_owned()),
+                    port: Some(3478),
+                    url: None,
+                }],
+                remote_candidates: vec![CandidateSnapshot {
+                    id: "P-R".to_owned(),
+                    candidate_type: CandidateKind::Host,
+                    protocol: "udp".to_owned(),
+                    relay_protocol: None,
+                    address: Some("127.0.0.1".to_owned()),
+                    port: Some(5000),
+                    url: None,
+                }],
+            };
+            let current_direct = SelectedPairSnapshot {
+                local_candidate_id: "Q-L".to_owned(),
+                remote_candidate_id: "Q-R".to_owned(),
+                local_candidate_type: CandidateKind::Host,
+                remote_candidate_type: CandidateKind::Host,
+                relay_protocol: None,
+                local_address: Some("127.0.0.1".to_owned()),
+                local_port: Some(5001),
+                local_protocol: Some("udp".to_owned()),
+                remote_address: Some("127.0.0.1".to_owned()),
+                remote_port: Some(5002),
+                remote_protocol: Some("udp".to_owned()),
+                local_interface: None,
+                local_interface_address: None,
+            };
+            let stats = PathStats::from_snapshot_with_selected(&snapshot, Some(&current_direct));
+            assert!(!stats.verified);
+            assert_eq!(stats.path, PathKind::Unknown);
+            let error = session
+                .inner
+                .enforce_selected_path_stats(stats)
+                .await
+                .expect_err("stale relayed snapshot must fail closed");
+            assert!(matches!(error, RtcError::NoIcePath(_)), "{error:?}");
+            assert_eq!(session.connection_state(), RtcConnectionState::Failed);
+            assert!(session.inner.closed.load(Ordering::Acquire));
+            let _ = session.close().await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

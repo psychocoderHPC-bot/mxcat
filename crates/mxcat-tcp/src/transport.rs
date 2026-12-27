@@ -81,6 +81,7 @@ pub struct StreamChannel {
     sender: mpsc::Sender<Frame>,
     receiver: mpsc::Receiver<Frame>,
     closed: CancellationToken,
+    drain_complete: Option<CancellationToken>,
 }
 
 impl StreamChannel {
@@ -98,7 +99,21 @@ impl StreamChannel {
             sender,
             receiver,
             closed,
+            drain_complete: None,
         }
+    }
+
+    /// Attach a provider drain-completion signal to this channel.
+    ///
+    /// The transport provider must cancel `drain_complete` after its writer
+    /// task has flushed every frame accepted by [`send`](Self::send) or
+    /// `try_send` and closed the underlying stream channel.
+    /// [`close`](Self::close) then waits for that signal before closing the
+    /// channel token, so terminal `OPEN_ERR` and `RESET` frames are delivered
+    /// before the provider writer is cancelled.
+    pub fn with_drain_complete(mut self, drain_complete: CancellationToken) -> Self {
+        self.drain_complete = Some(drain_complete);
+        self
     }
 
     /// Stream identifier bound into this channel.
@@ -138,12 +153,29 @@ impl StreamChannel {
 
     /// Receive the next peer frame, or `Ok(None)` after an orderly close.
     pub async fn recv(&mut self) -> Result<Option<Frame>, TransportError> {
+        // Frames already delivered by the provider must be observed before a
+        // closure token turns them into an abrupt error. This keeps terminal
+        // OPEN_ERR/RESET replies readable when the peer closes right after
+        // queueing them.
+        match self.receiver.try_recv() {
+            Ok(frame) => return Ok(Some(frame)),
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                if self.closed.is_cancelled() {
+                    return Err(TransportError::Closed);
+                }
+                return Ok(None);
+            }
+            Err(mpsc::error::TryRecvError::Empty) => {}
+        }
         if self.closed.is_cancelled() {
             return Err(TransportError::Closed);
         }
         tokio::select! {
             biased;
-            () = self.closed.cancelled() => Err(TransportError::Closed),
+            () = self.closed.cancelled() => match self.receiver.try_recv() {
+                Ok(frame) => Ok(Some(frame)),
+                Err(_) => Err(TransportError::Closed),
+            },
             result = self.receiver.recv() => Ok(result),
         }
     }
@@ -166,10 +198,36 @@ impl StreamChannel {
         (self.sender, self.receiver, self.closed)
     }
 
-    /// Close the channel and release its queue endpoints.
-    pub async fn close(mut self) {
-        self.receiver.close();
-        self.closed.cancel();
+    /// Close the channel after draining frames already queued for the peer.
+    ///
+    /// Dropping the outbound sender lets the provider writer observe end of
+    /// stream and flush every queued frame before closing. When the provider
+    /// supplied a drain-completion signal through
+    /// [`with_drain_complete`](Self::with_drain_complete), this waits for the
+    /// writer to finish flushing before cancelling the closure token.
+    pub async fn close(self) {
+        let Self {
+            sender,
+            mut receiver,
+            closed,
+            drain_complete,
+            ..
+        } = self;
+        receiver.close();
+        drop(sender);
+        match drain_complete {
+            Some(drain_complete) => {
+                drain_complete.cancelled().await;
+                closed.cancel();
+            }
+            None => {
+                // Let a provider writer task run once so queued frames can be
+                // dequeued before this future returns. Providers without a
+                // drain-completion signal observe end-of-stream from the
+                // dropped sender and close the underlying channel themselves.
+                tokio::task::yield_now().await;
+            }
+        }
     }
 }
 

@@ -3851,9 +3851,16 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
             if matches!(result, Err(FrameReadError::Io(_))) {
                 reader_disconnect.cancel();
             }
-            if frame_tx.send(result).await.is_err() {
-                reader_disconnect.cancel();
-                break;
+            match frame_tx.try_send(result) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    reader_disconnect.cancel();
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    reader_disconnect.cancel();
+                    break;
+                }
             }
             if stop {
                 break;
@@ -5046,6 +5053,59 @@ mod tests {
             .expect("serve connection task");
         assert!(disconnect.is_cancelled());
         assert!(disconnected.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn pipelined_frames_do_not_block_peer_disconnect_while_handler_pending() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let (event_tx, event_rx) = mpsc::channel(4);
+        let disconnect = CancellationToken::new();
+        let ctx = ConnectionContext {
+            connection_id: 1,
+            peer_uid: 0,
+            profile: "test".into(),
+            events: EventSink::new(event_tx),
+            disconnect: disconnect.clone(),
+        };
+        let started = Arc::new(tokio::sync::Notify::new());
+        let disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler = Arc::new(PendingHandler {
+            started: started.clone(),
+            disconnected: disconnected.clone(),
+        });
+        let serve = tokio::spawn(serve_connection(
+            server_stream,
+            ctx,
+            event_rx,
+            handler,
+            IpcConnectionConfig::default(),
+            CancellationToken::new(),
+        ));
+        let mut client = IpcClient::from_stream(client_stream);
+        let first = RequestFrame::new(RequestId::new("slow-handler").unwrap(), IpcRequest::Ping);
+        client.send_request(&first).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .expect("handler started");
+        // One request is held by the pending handler; the next four fill the
+        // bounded frame queue and the sixth must not block EOF detection.
+        for index in 2..=6 {
+            let frame = RequestFrame::new(
+                RequestId::new(&format!("pipelined-{index}")).unwrap(),
+                IpcRequest::Ping,
+            );
+            client.send_request(&frame).await.unwrap();
+        }
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), serve)
+            .await
+            .expect("serve exit timeout after peer disconnect")
+            .expect("serve connection task");
+        assert!(disconnect.is_cancelled());
+        assert!(
+            disconnected.load(Ordering::SeqCst),
+            "on_disconnect must run after peer closes"
+        );
     }
 
     #[test]

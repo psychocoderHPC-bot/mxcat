@@ -1916,16 +1916,59 @@ impl Actor {
         let _ = reply.send(Ok(()));
     }
 
+    fn listener_matches_totp_policy(&self, service: &core::ServiceName) -> bool {
+        let Some(listener) = self.listeners.get(service) else {
+            return true;
+        };
+        let required = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            auth.listener_required_method(service.as_str())
+        };
+        let Ok(required) = required else {
+            return false;
+        };
+        match listener.spec.authorization_method() {
+            core::AuthorizationMethod::DeviceV1 => required.as_deref() != Some(TOTP_AUTH_METHOD),
+            core::AuthorizationMethod::TotpV1 => required.as_deref() == Some(TOTP_AUTH_METHOD),
+            core::AuthorizationMethod::Unsupported(_) => false,
+        }
+    }
+
+    fn stop_listener_for_policy_change(&mut self, service: &core::ServiceName) {
+        let listener_job = self
+            .listeners
+            .remove(service)
+            .map(|listener| listener.daemon_job_id);
+        // Stop the core service so listener admissions and sessions close even
+        // though the daemon-side listener entry is already gone.
+        self.apply_input(
+            Input::Command(CoreMachineCommand::Stop(StopTarget::Name(service.clone()))),
+            None,
+        );
+        if let Some(job_id) = listener_job {
+            self.finish_job(
+                &job_id,
+                Err(
+                    EngineError::AuthDenied("TOTP policy changed; reconnect required".into())
+                        .to_ipc_error(),
+                ),
+            );
+        }
+    }
+
     fn handle_totp_policy_changed(&mut self, services: Vec<core::ServiceName>) {
         let mut affected = Vec::new();
         for service in &services {
             if let Some(mut authorizer) = self.totp_authorizers.remove(service) {
                 authorizer.invalidate_all();
             }
+            if !self.listener_matches_totp_policy(service) {
+                self.stop_listener_for_policy_change(service);
+            }
             let sessions: Vec<(CoreSessionId, CoreGeneration, SessionRoleKind)> = self
                 .sessions
                 .iter()
-                .filter(|(_, entry)| &entry.service == service && entry.totp_protected)
+                .filter(|(_, entry)| &entry.service == service)
                 .map(|(session_id, entry)| (session_id.clone(), entry.generation, entry.role))
                 .collect();
             for (session_id, generation, role) in sessions {
@@ -2547,6 +2590,13 @@ impl Actor {
     ) -> Result<ListenSpec, EngineError> {
         let spec = proto::listen_request_to_spec(request)?;
         let service_name = core::ServiceName::new(&request.name).map_err(EngineError::Core)?;
+        // Read and commit listener policy under the same synchronous gate used
+        // by TOTP bind/unbind, authorize/recheck and policy-change handling so
+        // startup cannot resolve against a stale policy snapshot.
+        let policy_lock = self.totp_policy_lock.clone();
+        let _policy_guard = policy_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let policies = ctx.store.load_service_policies().map_err(|error| {
             if matches!(error, crate::store::StoreError::UnsupportedPolicy) {
                 EngineError::AuthUnsupported(
@@ -2601,10 +2651,6 @@ impl Actor {
             .ok_or(EngineError::Totp(TotpRuntimeError::Storage))?;
         // Serialize binding/policy resolution with TOTP authorization grants
         // and administrative policy mutation. This is synchronous work only.
-        let policy_lock = self.totp_policy_lock.clone();
-        let _policy_guard = policy_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now_mono = self.monotonic_clock.now_millis();
         let previous_snapshot = if requested_factor.is_some() {
             totp.binding_snapshot(&service_name, now_mono)
@@ -10251,6 +10297,160 @@ mod tests {
             other => panic!("expected PolicyChanged denial, got {other:?}"),
         }
         assert_eq!(authorizer.live_session_count(), 0);
+    }
+
+    fn policy_change_test_spec(service: &core::ServiceName, totp: bool) -> ListenSpec {
+        let target = core::TargetEndpoint::parse("127.0.0.1:18080").expect("target");
+        let spec = ListenSpec::new(service.clone(), target).expect("listen spec");
+        if !totp {
+            return spec;
+        }
+        let binding = core::TotpBinding::new(
+            service.clone(),
+            core::TotpFactorName::new("work").expect("factor"),
+            core::TotpInstallationId::new("laptop-profile").expect("installation"),
+            core::FactorGeneration::new(1).expect("factor generation"),
+            core::PolicyGeneration::new(1).expect("policy generation"),
+        )
+        .expect("totp binding");
+        spec.with_totp_binding(binding).expect("totp spec")
+    }
+
+    fn install_policy_change_listener(
+        actor: &mut Actor,
+        spec: ListenSpec,
+    ) -> (CoreSessionId, mpsc::Receiver<SessionCmd>) {
+        let service = spec.name.clone();
+        let totp_protected = spec.authorization_method().is_totp_v1();
+        actor.apply_input(Input::Command(core::Command::Listen(spec.clone())), None);
+        let generation = actor
+            .machine
+            .service(&service)
+            .expect("registered test service")
+            .generation();
+        let pin = ListenerTargetPin::establish(
+            spec.target.clone(),
+            &OsTargetResolver,
+            generation,
+            &mxcat_tcp::TargetPinConfig::new(),
+        )
+        .expect("target pin");
+        let bind = prepare_bind(
+            &BindSpec::loopback(None),
+            &[],
+            Some(spec.target.port()),
+            &OsInterfaceLookup,
+        )
+        .expect("bind");
+        actor.listeners.insert(
+            service.clone(),
+            ListenerService {
+                daemon_job_id: "listener-job".into(),
+                generation,
+                spec,
+                pin,
+                bind,
+                network_consent: false,
+            },
+        );
+        let session_id = CoreSessionId::from_bytes([0x41; 16]);
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        actor.sessions.insert(
+            session_id.clone(),
+            SessionEntry {
+                generation,
+                service,
+                peer: core::DeviceId::new("PEER1").expect("peer"),
+                peer_fingerprint: "fp".into(),
+                daemon_job_id: "listener-job".into(),
+                role: SessionRoleKind::Listener,
+                totp_protected,
+                attempt_id: None,
+                cmd_tx: Some(cmd_tx),
+                bind: None,
+                pin: None,
+                handshake_timeout: Duration::from_secs(30),
+                connect_bind: None,
+                allowed_sources: Vec::new(),
+                offered_port: None,
+                path: None,
+                tcp_started: false,
+                stats: (0, 0, 0),
+                reassembler: None,
+                ice_batch: None,
+                pending_remote_candidates: Vec::new(),
+                turn_refresh_at_ms: None,
+                turn_expires_at_ms: None,
+                turn_refresh_pending: false,
+                lease_expiry: None,
+            },
+        );
+        (session_id, cmd_rx)
+    }
+
+    #[test]
+    fn totp_policy_changed_stops_device_v1_listener_after_bind_race() {
+        let auth = Arc::new(Mutex::new(AuthState::new()));
+        auth.lock()
+            .unwrap()
+            .install_policy_record(crate::store::ServicePolicyRecord {
+                schema_version: crate::store::STATE_SCHEMA_VERSION,
+                service: "opencode".into(),
+                required_method: TOTP_AUTH_METHOD.to_owned(),
+                require_verified_device: true,
+            });
+        let (tx, _rx) = mpsc::channel(8);
+        let mut actor = verification_test_actor(auth, tx);
+        let service = core::ServiceName::new("opencode").expect("service");
+        let spec = policy_change_test_spec(&service, false);
+        let (session_id, mut cmd_rx) = install_policy_change_listener(&mut actor, spec);
+        actor.handle_totp_policy_changed(vec![service.clone()]);
+        assert!(!actor.listeners.contains_key(&service));
+        assert!(actor.machine.service(&service).is_none());
+        assert!(!actor.sessions.contains_key(&session_id));
+        assert!(matches!(cmd_rx.try_recv(), Ok(SessionCmd::Close)));
+    }
+
+    #[test]
+    fn totp_policy_changed_stops_stale_totp_listener_after_unbind() {
+        let auth = Arc::new(Mutex::new(AuthState::new()));
+        auth.lock()
+            .unwrap()
+            .install_policy_record(AuthState::device_v1_policy("opencode"));
+        let (tx, _rx) = mpsc::channel(8);
+        let mut actor = verification_test_actor(auth, tx);
+        let service = core::ServiceName::new("opencode").expect("service");
+        let spec = policy_change_test_spec(&service, true);
+        let (session_id, mut cmd_rx) = install_policy_change_listener(&mut actor, spec);
+        actor.handle_totp_policy_changed(vec![service.clone()]);
+        assert!(!actor.listeners.contains_key(&service));
+        assert!(actor.machine.service(&service).is_none());
+        assert!(!actor.sessions.contains_key(&session_id));
+        assert!(matches!(cmd_rx.try_recv(), Ok(SessionCmd::Close)));
+    }
+
+    #[cfg(feature = "totp-v1")]
+    #[test]
+    fn totp_policy_changed_keeps_matching_totp_listener_on_rotation_and_closes_sessions() {
+        let auth = Arc::new(Mutex::new(AuthState::new()));
+        auth.lock()
+            .unwrap()
+            .install_policy_record(crate::store::ServicePolicyRecord {
+                schema_version: crate::store::STATE_SCHEMA_VERSION,
+                service: "opencode".into(),
+                required_method: TOTP_AUTH_METHOD.to_owned(),
+                require_verified_device: true,
+            });
+        let (tx, _rx) = mpsc::channel(8);
+        let mut actor = verification_test_actor(auth, tx);
+        let service = core::ServiceName::new("opencode").expect("service");
+        let spec = policy_change_test_spec(&service, true);
+        let (session_id, mut cmd_rx) = install_policy_change_listener(&mut actor, spec);
+        actor.handle_totp_policy_changed(vec![service.clone()]);
+        assert!(actor.listeners.contains_key(&service));
+        assert!(actor.machine.service(&service).is_some());
+        assert!(!actor.sessions.contains_key(&session_id));
+        assert!(matches!(cmd_rx.try_recv(), Ok(SessionCmd::Close)));
     }
 
     struct StubVerificationBackend;

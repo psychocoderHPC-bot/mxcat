@@ -13,6 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mxcat_protocol::codec::{Frame, NegotiatedLimits};
 use mxcat_rtc::TurnCredentialProvider;
@@ -34,6 +35,12 @@ use super::backend::TurnCredentialsLease;
 /// carries a one-byte opcode before the DATA payload, so the payload ceiling is
 /// 16383 bytes and an encoded DATA frame is at most 16384 bytes.
 pub const RTC_MAX_DATA_PAYLOAD_BYTES: usize = mxcat_rtc::DEFAULT_MAX_FRAME_BYTES - 1;
+
+/// Bound bridge terminal-frame flushing so a stalled provider send cannot
+/// block stream close when the transport-level cancellation is not involved.
+const BRIDGE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound bridge backend close as a final guard around provider cleanup.
+const BRIDGE_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn rtc_negotiated_limits() -> NegotiatedLimits {
     NegotiatedLimits::new(RTC_MAX_DATA_PAYLOAD_BYTES)
@@ -173,6 +180,12 @@ pub trait RtcChannel: Send + Sync {
 
     /// Send one bounded binary message.
     fn send<'a>(&'a self, data: Vec<u8>) -> RtcFuture<'a, ()>;
+
+    /// Wait until every frame accepted by [`send`](Self::send) before this
+    /// call has been handed to the underlying transport writer.
+    fn flush<'a>(&'a self) -> RtcFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// Receive one binary message, or `None` on orderly close.
     fn recv<'a>(&'a self) -> RtcFuture<'a, Option<Vec<u8>>>;
@@ -316,6 +329,7 @@ impl RtcStreamTransport {
         let (out_tx, mut out_rx) = mpsc::channel::<Frame>(DEFAULT_FRAME_QUEUE_CAPACITY);
         let (in_tx, in_rx) = mpsc::channel::<Frame>(DEFAULT_FRAME_QUEUE_CAPACITY);
         let closed = self.closed.child_token();
+        let drain_complete = CancellationToken::new();
         let limits = self.limits;
         let stats_out = Arc::clone(&self.stats);
         let stats_in = Arc::clone(&self.stats);
@@ -323,6 +337,7 @@ impl RtcStreamTransport {
         {
             let channel = Arc::clone(channel);
             let closed = closed.clone();
+            let drain_complete = drain_complete.clone();
             self.tasks.spawn(async move {
                 loop {
                     let frame = tokio::select! {
@@ -355,8 +370,19 @@ impl RtcStreamTransport {
                             .fetch_add(payload_len, Ordering::Relaxed);
                     }
                 }
+                // Drain accepted frames to the backend before closing and
+                // cancelling the bridge token, so a terminal OPEN_ERR/RESET
+                // frame is not dropped by a close racing the queued writer.
+                // Transport cancellation must still break a stalled provider
+                // flush; Channel::close then bounds its own drain deadline.
+                tokio::select! {
+                    biased;
+                    () = closed.cancelled() => {}
+                    _ = tokio::time::timeout(BRIDGE_FLUSH_TIMEOUT, channel.flush()) => {}
+                }
+                let _ = tokio::time::timeout(BRIDGE_CLOSE_TIMEOUT, channel.close()).await;
                 closed.cancel();
-                let _ = channel.close().await;
+                drain_complete.cancel();
             });
         }
 
@@ -395,12 +421,15 @@ impl RtcStreamTransport {
                     }
                 }
                 closed.cancel();
-                let _ = channel.close().await;
+                let _ = tokio::time::timeout(BRIDGE_CLOSE_TIMEOUT, channel.close()).await;
             });
         }
 
         drop(_tasks_guard);
-        Ok(StreamChannel::new(id, label, out_tx, in_rx, closed))
+        Ok(
+            StreamChannel::new(id, label, out_tx, in_rx, closed)
+                .with_drain_complete(drain_complete),
+        )
     }
 }
 
@@ -643,6 +672,15 @@ mod webrtc_impl {
             Box::pin(async move {
                 self.channel
                     .send(&data)
+                    .await
+                    .map_err(|err| EngineError::Negotiation(err.to_string()))
+            })
+        }
+
+        fn flush<'a>(&'a self) -> RtcFuture<'a, ()> {
+            Box::pin(async move {
+                self.channel
+                    .flush()
                     .await
                     .map_err(|err| EngineError::Negotiation(err.to_string()))
             })
@@ -1038,10 +1076,19 @@ mod tests {
         fn recv<'a>(&'a self) -> RtcFuture<'a, Option<Vec<u8>>> {
             Box::pin(async move {
                 let mut guard = self.recv_rx.lock().await;
+                if let Ok(message) = guard.try_recv() {
+                    return Ok(Some(message));
+                }
+                if self.state.closed.is_cancelled() {
+                    return Ok(None);
+                }
                 tokio::select! {
                     biased;
-                    () = self.state.closed.cancelled() => Ok(None),
-                    message = guard.recv() => Ok(message),
+                    () = self.state.closed.cancelled() => Ok(guard.try_recv().ok()),
+                    message = guard.recv() => match message {
+                        Some(message) => Ok(Some(message)),
+                        None => Ok(None),
+                    },
                 }
             })
         }
@@ -1236,6 +1283,310 @@ mod tests {
             payload_len,
             "peer must not count undelivered rejected frame"
         );
+    }
+
+    #[tokio::test]
+    async fn rtc_loopback_stream_refused_delivers_open_err_before_eof() {
+        let config = mxcat_rtc::ChannelConfig::default();
+        config.validate().expect("default channel config valid");
+        let (connector_peer, listener_peer, _state) = strict_rtc_pair(config.max_frame_bytes);
+        let connector =
+            RtcStreamTransport::new(connector_peer, Arc::new(StreamByteStats::default()));
+        let listener = RtcStreamTransport::new(listener_peer, Arc::new(StreamByteStats::default()));
+
+        let mut connector_channel =
+            tokio::time::timeout(Duration::from_secs(2), connector.open_stream(1))
+                .await
+                .expect("open timeout")
+                .expect("open stream");
+        let mut listener_channel =
+            tokio::time::timeout(Duration::from_secs(2), listener.accept_stream())
+                .await
+                .expect("accept timeout")
+                .expect("accept error")
+                .expect("accepted stream");
+
+        let open = Frame::Open {
+            receive_credit: 1024,
+        };
+        connector_channel
+            .send(open.clone())
+            .await
+            .expect("send OPEN");
+        let received = tokio::time::timeout(Duration::from_secs(2), listener_channel.recv())
+            .await
+            .expect("listener OPEN timeout")
+            .expect("listener OPEN error")
+            .expect("listener OPEN missing");
+        assert_eq!(received, open);
+
+        listener_channel
+            .send(Frame::OpenErr(mxcat_protocol::codec::CloseCode::Refused))
+            .await
+            .expect("send OPEN_ERR");
+        listener_channel.close().await;
+
+        let refusal = tokio::time::timeout(Duration::from_secs(2), connector_channel.recv())
+            .await
+            .expect("connector refusal timeout")
+            .expect("connector refusal error")
+            .expect("connector refusal missing");
+        assert_eq!(
+            refusal,
+            Frame::OpenErr(mxcat_protocol::codec::CloseCode::Refused)
+        );
+        let eof = tokio::time::timeout(Duration::from_secs(2), connector_channel.recv())
+            .await
+            .expect("connector EOF timeout");
+        assert!(
+            matches!(eof, Ok(None) | Err(TransportError::Closed)),
+            "{eof:?}"
+        );
+        connector.close().await;
+        listener.close().await;
+    }
+
+    enum GatedItem {
+        Frame(Vec<u8>),
+        Flush(tokio::sync::oneshot::Sender<()>),
+    }
+
+    struct GatedRtcChannel {
+        label: String,
+        tx: mpsc::UnboundedSender<GatedItem>,
+        closed: CancellationToken,
+    }
+
+    impl GatedRtcChannel {
+        fn spawn(
+            label: String,
+            started: Arc<tokio::sync::Semaphore>,
+            release: Arc<tokio::sync::Semaphore>,
+            sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        ) -> Arc<dyn RtcChannel> {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let closed = CancellationToken::new();
+            let writer_closed = closed.clone();
+            tokio::spawn(async move {
+                loop {
+                    let item = tokio::select! {
+                        biased;
+                        () = writer_closed.cancelled() => break,
+                        item = rx.recv() => match item {
+                            Some(item) => item,
+                            None => break,
+                        },
+                    };
+                    match item {
+                        GatedItem::Frame(data) => {
+                            started.add_permits(1);
+                            tokio::select! {
+                                biased;
+                                () = writer_closed.cancelled() => break,
+                                permit = release.acquire() => match permit {
+                                    Ok(permit) => permit.forget(),
+                                    Err(_) => break,
+                                },
+                            }
+                            sent.lock().expect("gated sent mutex").push(data);
+                        }
+                        GatedItem::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+            Arc::new(Self { label, tx, closed })
+        }
+    }
+
+    impl RtcChannel for GatedRtcChannel {
+        fn label(&self) -> &str {
+            &self.label
+        }
+
+        fn send<'a>(&'a self, data: Vec<u8>) -> RtcFuture<'a, ()> {
+            Box::pin(async move {
+                if self.closed.is_cancelled() {
+                    return Err(EngineError::Backend("gated channel closed".into()));
+                }
+                self.tx
+                    .send(GatedItem::Frame(data))
+                    .map_err(|_| EngineError::Backend("gated writer exited".into()))?;
+                Ok(())
+            })
+        }
+
+        fn flush<'a>(&'a self) -> RtcFuture<'a, ()> {
+            Box::pin(async move {
+                if self.closed.is_cancelled() {
+                    return Err(EngineError::Backend("gated channel closed".into()));
+                }
+                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                self.tx
+                    .send(GatedItem::Flush(ack_tx))
+                    .map_err(|_| EngineError::Backend("gated writer exited".into()))?;
+                ack_rx
+                    .await
+                    .map_err(|_| EngineError::Backend("gated writer exited".into()))
+            })
+        }
+
+        fn recv<'a>(&'a self) -> RtcFuture<'a, Option<Vec<u8>>> {
+            let closed = self.closed.clone();
+            Box::pin(async move {
+                closed.cancelled().await;
+                Ok(None)
+            })
+        }
+
+        fn close<'a>(&'a self) -> RtcFuture<'a, ()> {
+            Box::pin(async move {
+                self.closed.cancel();
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rtc_bridge_waits_for_gated_provider_flush_before_draining_terminal_frame() {
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let channel = GatedRtcChannel::spawn(
+            stream_label(3),
+            Arc::clone(&started),
+            Arc::clone(&release),
+            Arc::clone(&sent),
+        );
+        let peer = Arc::new(ScriptedListenerPeer::new([ScriptedResponse::Channel(
+            channel,
+        )]));
+        let transport = RtcStreamTransport::new(peer, Arc::new(StreamByteStats::default()));
+        let stream = tokio::time::timeout(Duration::from_secs(2), transport.accept_stream())
+            .await
+            .expect("accept timeout")
+            .expect("accept error")
+            .expect("accepted stream");
+        let terminal = Frame::Reset(mxcat_protocol::codec::CloseCode::Refused);
+        stream
+            .send(terminal.clone())
+            .await
+            .expect("queue terminal frame");
+        let mut close_task = tokio::spawn(async move { stream.close().await });
+        let _entered = tokio::time::timeout(Duration::from_secs(2), started.acquire())
+            .await
+            .expect("provider send did not enter gated writer")
+            .expect("gated semaphore closed");
+        tokio::select! {
+            result = &mut close_task => {
+                panic!("stream close completed before provider flush drained terminal frame: {result:?}")
+            }
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        assert!(sent.lock().expect("sent mutex").is_empty());
+
+        release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), close_task)
+            .await
+            .expect("close timeout")
+            .expect("close task panicked");
+        let frames = sent.lock().expect("sent mutex").clone();
+        assert_eq!(frames.len(), 1);
+        let decoded =
+            Frame::decode(&frames[0], &rtc_negotiated_limits()).expect("decode terminal frame");
+        assert_eq!(decoded, terminal);
+        transport.close().await;
+    }
+
+    #[tokio::test]
+    async fn rtc_transport_close_cancels_stalled_provider_flush() {
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let channel = GatedRtcChannel::spawn(
+            stream_label(4),
+            Arc::clone(&started),
+            Arc::clone(&release),
+            Arc::clone(&sent),
+        );
+        let peer = Arc::new(ScriptedListenerPeer::new([ScriptedResponse::Channel(
+            channel,
+        )]));
+        let transport = RtcStreamTransport::new(peer, Arc::new(StreamByteStats::default()));
+        let stream = tokio::time::timeout(Duration::from_secs(2), transport.accept_stream())
+            .await
+            .expect("accept timeout")
+            .expect("accept error")
+            .expect("accepted stream");
+        stream
+            .send(Frame::Reset(mxcat_protocol::codec::CloseCode::Refused))
+            .await
+            .expect("queue terminal frame");
+        let mut close_task = tokio::spawn(async move { stream.close().await });
+        let _entered = tokio::time::timeout(Duration::from_secs(2), started.acquire())
+            .await
+            .expect("provider send did not enter gated writer")
+            .expect("gated semaphore closed");
+        tokio::select! {
+            result = &mut close_task => {
+                panic!("stream close completed before stalled provider flush resolved: {result:?}")
+            }
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), transport.close())
+            .await
+            .expect("transport close hung on stalled provider flush");
+        tokio::time::timeout(Duration::from_secs(2), close_task)
+            .await
+            .expect("stream close timeout")
+            .expect("stream close task panicked");
+        assert!(sent.lock().expect("sent mutex").is_empty());
+    }
+
+    #[tokio::test]
+    async fn rtc_stream_close_bounds_stalled_provider_flush_without_transport_close() {
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let channel = GatedRtcChannel::spawn(
+            stream_label(5),
+            Arc::clone(&started),
+            Arc::clone(&release),
+            Arc::clone(&sent),
+        );
+        let peer = Arc::new(ScriptedListenerPeer::new([ScriptedResponse::Channel(
+            channel,
+        )]));
+        let transport = RtcStreamTransport::new(peer, Arc::new(StreamByteStats::default()));
+        let stream = tokio::time::timeout(Duration::from_secs(2), transport.accept_stream())
+            .await
+            .expect("accept timeout")
+            .expect("accept error")
+            .expect("accepted stream");
+        stream
+            .send(Frame::Reset(mxcat_protocol::codec::CloseCode::Refused))
+            .await
+            .expect("queue terminal frame");
+        let mut close_task = tokio::spawn(async move { stream.close().await });
+        let _entered = tokio::time::timeout(Duration::from_secs(2), started.acquire())
+            .await
+            .expect("provider send did not enter gated writer")
+            .expect("gated semaphore closed");
+        tokio::select! {
+            result = &mut close_task => {
+                panic!("stream close completed before stalled provider flush resolved: {result:?}")
+            }
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+
+        tokio::time::timeout(Duration::from_secs(6), &mut close_task)
+            .await
+            .expect("stream close hung on stalled provider flush without transport close")
+            .expect("stream close task panicked");
+        assert!(sent.lock().expect("sent mutex").is_empty());
+        transport.close().await;
     }
 
     struct ScriptedChannel {
