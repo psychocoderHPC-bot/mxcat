@@ -999,6 +999,8 @@ fn totp_rate_and_replay_state_saturation_fail_closed() {
     )
     .unwrap();
     let overflow_key = TotpFactorRateKey::from_binding(&overflow_binding);
+    let check_exceeded = counters.check(&overflow_key, &peer, 1_000).unwrap_err();
+    assert_eq!(check_exceeded.retry_after_ms(), policy.cooldown_ms());
     let exceeded = counters
         .record_failure(&overflow_key, &peer, 1_000)
         .unwrap_err();
@@ -1007,6 +1009,12 @@ fn totp_rate_and_replay_state_saturation_fail_closed() {
         counters.factor_entry_count() + counters.peer_factor_entry_count(),
         TOTP_MAX_RATE_ENTRIES
     );
+    let expired_at = 1_000 + policy.window_ms().max(policy.cooldown_ms());
+    counters
+        .check(&overflow_key, &peer, expired_at)
+        .expect("expired entries are pruned before capacity check");
+    assert_eq!(counters.factor_entry_count(), 0);
+    assert_eq!(counters.peer_factor_entry_count(), 0);
 
     let make_replay_key = |name: String, factor_generation: u64| {
         TotpReplayKey::from_binding(

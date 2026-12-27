@@ -2199,3 +2199,38 @@ fn adapter_config_rejects_invalid_fingerprint_verify_timeout() {
         );
     }
 }
+
+#[test]
+fn uri_redaction_keeps_authority_at_when_following_whitespace_token_has_no_at() {
+    let cases = [
+        (
+            "turn:alice:1234/s3cr3t@host:3478 extra",
+            "turn:<redacted>@host:3478 extra",
+            &["alice", "1234", "s3cr3t", "s3cr3t@host"][..],
+        ),
+        (
+            "turn:alice/s3cr3t@host extra",
+            "turn:<redacted>@host extra",
+            &["alice", "s3cr3t", "s3cr3t@host"][..],
+        ),
+        (
+            "turn:alice:1234/s3cr3t@turn.example.org:3478 extra",
+            "turn:<redacted>@turn.example.org:3478 extra",
+            &["alice", "1234", "s3cr3t", "s3cr3t@turn"][..],
+        ),
+    ];
+    for (uri, expected, secrets) in cases {
+        let provider_error = TurnProviderError::new(format!("relay failed for {uri}"));
+        let message = provider_error.to_string();
+        assert_eq!(
+            message,
+            format!("relay failed for {expected}"),
+            "{uri}: {message}"
+        );
+        let debug = format!("{provider_error:?}");
+        for secret in secrets {
+            assert!(!message.contains(secret), "{uri}: {message}");
+            assert!(!debug.contains(secret), "{uri}: {debug}");
+        }
+    }
+}

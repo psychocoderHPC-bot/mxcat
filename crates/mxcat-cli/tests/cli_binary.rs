@@ -1795,6 +1795,59 @@ fn stdout_broken_pipe_exits_cleanly_without_error_event() {
 }
 
 #[test]
+fn unknown_toml_field_control_characters_are_escaped_human_and_json() {
+    let env = TestEnv::new();
+    let config = env.config_home.join("mxcat").join("config.toml");
+    fs::create_dir_all(config.parent().expect("config parent")).expect("config dir");
+    fs::write(
+        &config,
+        "[log]\n\"evil\\nrecovery: forged\\nexit status: 0\" = \"warn\"\n",
+    )
+    .expect("write config");
+    set_mode(&config, 0o600);
+    let config_path = config.to_str().expect("utf8 config path");
+
+    let human = env.run_with_env(&["--no-color", "status"], &[("MXCAT_CONFIG", config_path)]);
+    assert_eq!(human.status.code(), Some(2));
+    let (stdout, stderr) = output_text(&human);
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
+    assert_eq!(stderr.lines().count(), 3, "stderr: {stderr:?}");
+    assert!(
+        !stderr.chars().any(|ch| ch.is_control() && ch != '\n'),
+        "raw control leaked into human stderr: {stderr:?}"
+    );
+    assert!(
+        !stderr
+            .lines()
+            .any(|line| { line == "recovery: forged" || line == "exit status: 0" }),
+        "forged line leaked into human stderr: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("unknown field") && stderr.contains("\\x0a"),
+        "stderr: {stderr:?}"
+    );
+
+    let json = env.run_with_env(&["--json", "status"], &[("MXCAT_CONFIG", config_path)]);
+    assert_eq!(json.status.code(), Some(2));
+    let (stdout, stderr) = output_text(&json);
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
+    assert!(
+        !stderr.chars().any(|ch| ch.is_control() && ch != '\n'),
+        "raw control leaked into JSON stderr: {stderr:?}"
+    );
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("CONFIG_INVALID"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(2));
+    let message = errors[0]["message"].as_str().unwrap_or_default();
+    assert!(
+        !message.chars().any(char::is_control),
+        "parsed JSON message leaked controls: {message:?}"
+    );
+    assert!(message.contains("\\x0a"), "message: {message:?}");
+}
+
+#[test]
 fn mxcat_no_color_suppresses_ansi_for_early_errors_on_pty() {
     let env = TestEnv::new();
 

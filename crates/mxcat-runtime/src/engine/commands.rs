@@ -1071,6 +1071,10 @@ async fn login(
             }
             let relock_needed = store_was_locked && passphrase.is_some();
             if let Some(passphrase) = passphrase {
+                // A durable revocation marker from a failed logout must not
+                // poison a fresh authenticated login that will replace the
+                // credentials and clear the marker on commit. A failed login
+                // keeps it armed.
                 ctx.store
                     .unlock_for_new_login(passphrase.expose())
                     .map_err(EngineError::Storage)?;
@@ -1885,7 +1889,9 @@ async fn unlock(
 ) -> Result<IpcResult, EngineError> {
     // The key-store unlock below holds credential_lock, which Lock also takes
     // around both store.lock and TOTP.lock, so store and TOTP key state move
-    // as one atomic transition. The restore section keeps its existing
+    // as one atomic transition. ProfileStateStore's own operation lock also
+    // serializes provider install/verification with store.lock and credential
+    // reads/writes. The restore section keeps its existing
     // session_restore_lock -> credential_lock serialization.
     let (relock_guard, credentials, mut snapshot, binding_missing) = {
         let _credential = inner.credential_lock.lock().await;

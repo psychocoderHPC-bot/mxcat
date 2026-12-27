@@ -34,6 +34,7 @@ use crate::cli::{
     IcePolicy, LogLevel, ParsedInvocation, StunEndpoint, TurnMode, parse_duration, parse_stun_uri,
     validate_service_name, validate_timeout,
 };
+use crate::render::escape_control;
 
 /// Environment variable selecting the TOML configuration file.
 pub const ENV_CONFIG: &str = "MXCAT_CONFIG";
@@ -872,7 +873,8 @@ fn parse_config_table(table: &toml::Table, profile: &str) -> Result<PartialSetti
             }
             other => {
                 return Err(config_invalid(format!(
-                    "unknown configuration field `{other}`"
+                    "unknown configuration field `{}`",
+                    escape_control(other)
                 )));
             }
         }
@@ -953,7 +955,9 @@ fn parse_profile_table(table: &toml::Table, profile: &str) -> Result<PartialSett
             }
             other => {
                 return Err(config_invalid(format!(
-                    "unknown field `{other}` in profile `{profile}`"
+                    "unknown field `{}` in profile `{}`",
+                    escape_control(other),
+                    escape_control(profile)
                 )));
             }
         }
@@ -993,7 +997,10 @@ fn apply_ice_table(table: &toml::Table, out: &mut PartialSettings) -> Result<(),
                 out.turn = Some(parse_turn_mode(raw, CONFIG_INVALID, "ice.turn")?);
             }
             other => {
-                return Err(config_invalid(format!("unknown field `ice.{other}`")));
+                return Err(config_invalid(format!(
+                    "unknown field `ice.{}`",
+                    escape_control(other)
+                )));
             }
         }
     }
@@ -1028,7 +1035,10 @@ fn apply_session_table(table: &toml::Table, out: &mut PartialSettings) -> Result
                 out.wait = Some(parse_seconds_field("session.wait_seconds", value, true)?);
             }
             other => {
-                return Err(config_invalid(format!("unknown field `session.{other}`")));
+                return Err(config_invalid(format!(
+                    "unknown field `session.{}`",
+                    escape_control(other)
+                )));
             }
         }
     }
@@ -1049,7 +1059,10 @@ fn apply_discovery_table(
                 )?);
             }
             other => {
-                return Err(config_invalid(format!("unknown field `discovery.{other}`")));
+                return Err(config_invalid(format!(
+                    "unknown field `discovery.{}`",
+                    escape_control(other)
+                )));
             }
         }
     }
@@ -1066,7 +1079,10 @@ fn apply_privacy_table(table: &toml::Table, out: &mut PartialSettings) -> Result
                 out.strict_isolation = Some(flag);
             }
             other => {
-                return Err(config_invalid(format!("unknown field `privacy.{other}`")));
+                return Err(config_invalid(format!(
+                    "unknown field `privacy.{}`",
+                    escape_control(other)
+                )));
             }
         }
     }
@@ -1088,7 +1104,10 @@ fn apply_login_table(table: &toml::Table, out: &mut PartialSettings) -> Result<(
                 out.device_name = Some(parsed.as_str().to_owned());
             }
             other => {
-                return Err(config_invalid(format!("unknown field `login.{other}`")));
+                return Err(config_invalid(format!(
+                    "unknown field `login.{}`",
+                    escape_control(other)
+                )));
             }
         }
     }
@@ -1105,7 +1124,10 @@ fn apply_log_table(table: &toml::Table, out: &mut PartialSettings) -> Result<(),
                 out.log_level = Some(parse_log_level(raw, CONFIG_INVALID, "log.level")?);
             }
             other => {
-                return Err(config_invalid(format!("unknown field `log.{other}`")));
+                return Err(config_invalid(format!(
+                    "unknown field `log.{}`",
+                    escape_control(other)
+                )));
             }
         }
     }

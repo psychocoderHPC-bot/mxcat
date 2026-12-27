@@ -157,14 +157,12 @@ fn bounded_lookahead_last_at(
         if start >= bytes.len() || is_known_uri_scheme_at(bytes, start) {
             return None;
         }
-        // Only cross whitespace when the prefix is not a complete host:port
-        // authority and the following token looks like a credential
-        // continuation containing `@` (with or without an explicit port). A
-        // token beginning with `@` is never an ordinary contact token, even
-        // when the prefix parsed as `name:digits` such as a numeric password.
-        if authority_is_complete && bytes[start] != b'@' {
-            return None;
-        }
+        // Inspect the immediately following whitespace-delimited token even
+        // when the prefix looks like a complete host:port: split credentials
+        // such as `turn:user:1234 pass@host` can make the first fragment look
+        // like a valid authority. Redact through its `@` when that token has
+        // one, while leaving an unrelated following token (for example
+        // `contact` in `turn:host:3478 contact email@host`) untouched.
         let mut end = start;
         let mut saw_at = false;
         while end < bytes.len() && !is_lookahead_hard_stop(bytes[end]) {
@@ -197,7 +195,12 @@ fn bounded_lookahead_last_at(
         while end < bytes.len() {
             let byte = bytes[end];
             if byte.is_ascii_whitespace() {
-                return whitespace_continuation_last_at(bytes, end);
+                let continuation = whitespace_continuation_last_at(bytes, end);
+                let current = bytes[authority_end..end]
+                    .iter()
+                    .rposition(|byte| *byte == b'@')
+                    .map(|offset| authority_end + offset);
+                return continuation.or(current);
             }
             if byte.is_ascii_control() {
                 break;
@@ -241,7 +244,12 @@ fn bounded_lookahead_last_at(
         end += 1;
     }
     if end < bytes.len() && bytes[end].is_ascii_whitespace() {
-        return whitespace_continuation_last_at(bytes, end);
+        let continuation = whitespace_continuation_last_at(bytes, end);
+        let current = bytes[authority_end..end]
+            .iter()
+            .rposition(|byte| *byte == b'@')
+            .map(|offset| authority_end + offset);
+        return continuation.or(current);
     }
     bytes[authority_end..end]
         .iter()

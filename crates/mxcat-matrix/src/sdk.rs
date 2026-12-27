@@ -1446,6 +1446,9 @@ impl SdkMatrix {
         &self,
         guard: &mut PrivacyGuard,
     ) -> Result<AllowedSyncSummary, SdkError> {
+        if guard.is_poisoned() {
+            return Err(SdkError::Privacy(PrivacyViolation::Poisoned));
+        }
         let plan = SyncSettingsPlan::filtered();
         match self.sync_once_with_plan(&plan).await {
             Ok(summary) => Ok(summary),
@@ -1958,6 +1961,34 @@ fn done_snapshot(flow_id: String) -> VerificationSnapshot {
     }
 }
 
+const MAX_CANCEL_REASON_CHARS: usize = 200;
+
+fn sanitize_cancel_reason(reason: &str) -> String {
+    let mut sanitized = String::new();
+    let mut char_count = 0usize;
+    let mut pending_space = false;
+    for ch in reason.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            pending_space = !sanitized.is_empty();
+            continue;
+        }
+        if pending_space {
+            if char_count >= MAX_CANCEL_REASON_CHARS {
+                break;
+            }
+            sanitized.push(' ');
+            char_count += 1;
+            pending_space = false;
+        }
+        if char_count >= MAX_CANCEL_REASON_CHARS {
+            break;
+        }
+        sanitized.push(ch);
+        char_count += 1;
+    }
+    sanitized
+}
+
 fn cancelled_snapshot(
     flow_id: String,
     info: &matrix_sdk::encryption::verification::CancelInfo,
@@ -1968,7 +1999,7 @@ fn cancelled_snapshot(
         phase: VerificationPhase::Cancelled,
         symbols: None,
         cancel_kind: Some(cancel_kind),
-        reason: Some(info.reason().to_owned()),
+        reason: Some(sanitize_cancel_reason(info.reason())),
     }
 }
 
@@ -2170,14 +2201,10 @@ fn login_installed_tokens(
 }
 
 async fn best_effort_logout(client: &Client) {
-    if client.logout().await.is_ok() {
-        return;
-    }
-    if revoke_oauth_token_direct(client).await {
-        return;
-    }
-    // Fallback for OAuth setups whose revocation endpoint cannot be used from
-    // this client: revoke the server-side Matrix session with the bearer token.
+    // Revoke every OAuth token the session still holds, then always attempt the
+    // Matrix logout endpoint. SDK `Client::logout()` alone does not guarantee
+    // refresh-token revocation or Matrix server-session deletion.
+    let _ = revoke_oauth_token_direct(client).await;
     let _ = client
         .send(matrix_sdk::ruma::api::client::session::logout::v3::Request::new())
         .await;
@@ -2203,24 +2230,34 @@ async fn revoke_oauth_token_direct(client: &Client) -> bool {
     else {
         return false;
     };
-    let Ok(mut encoded) = reqwest::Url::parse("https://placeholder.invalid/") else {
-        return false;
-    };
-    {
-        let mut query = encoded.query_pairs_mut();
-        query.append_pair("token", &tokens.access_token);
-        query.append_pair("token_type_hint", "access_token");
-        query.append_pair("client_id", client_id.as_str());
+    let mut revoked = true;
+    let mut tokens_to_revoke = vec![(tokens.access_token.as_str(), "access_token")];
+    if let Some(refresh_token) = tokens.refresh_token.as_deref() {
+        tokens_to_revoke.push((refresh_token, "refresh_token"));
     }
-    let body = encoded.query().unwrap_or_default().to_owned();
-    matches!(
-        http.post(metadata.revocation_endpoint)
-            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
-            .await,
-        Ok(response) if response.status().is_success()
-    )
+    for (token, token_type_hint) in tokens_to_revoke {
+        let Ok(mut encoded) = reqwest::Url::parse("https://placeholder.invalid/") else {
+            revoked = false;
+            continue;
+        };
+        {
+            let mut query = encoded.query_pairs_mut();
+            query.append_pair("token", token);
+            query.append_pair("token_type_hint", token_type_hint);
+            query.append_pair("client_id", client_id.as_str());
+        }
+        let body = encoded.query().unwrap_or_default().to_owned();
+        let success = matches!(
+            http.post(metadata.revocation_endpoint.as_str())
+                .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(body)
+                .send()
+                .await,
+            Ok(response) if response.status().is_success()
+        );
+        revoked &= success;
+    }
+    revoked
 }
 
 /// Device-code login handle exposing only user-safe verification fields.
@@ -2637,6 +2674,31 @@ mod tests {
             decimals: [1, 2, 3],
         };
         assert!(!invalid.is_valid());
+    }
+
+    #[test]
+    fn cancel_reason_sanitizes_control_and_ansi_characters() {
+        let raw = "\x1b[31mred\x1b[0m\r\nsecond\0line\u{7f}tail";
+        let sanitized = sanitize_cancel_reason(raw);
+        assert!(
+            !sanitized.chars().any(char::is_control),
+            "sanitized reason still contains control characters: {sanitized:?}"
+        );
+        assert!(!sanitized.contains('\u{1b}'));
+        assert!(!sanitized.contains('\0'));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\n'));
+        assert_eq!(sanitized, "[31mred [0m second line tail");
+    }
+
+    #[test]
+    fn cancel_reason_truncates_to_bounded_length() {
+        let raw = format!("prefix\n{}", "A".repeat(20_000));
+        let sanitized = sanitize_cancel_reason(&raw);
+        assert_eq!(sanitized.chars().count(), MAX_CANCEL_REASON_CHARS);
+        assert!(sanitized.starts_with("prefix A"));
+        assert!(!sanitized.chars().any(char::is_control));
+        assert!(sanitized.len() <= MAX_CANCEL_REASON_CHARS * 4);
     }
 
     #[test]
@@ -3973,6 +4035,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sdk_sync_once_filtered_rejects_poisoned_guard_before_http() {
+        let harness =
+            local_sdk_harness(sync_response_with_event("batch-poisoned-guard", false)).await;
+        let mut guard = PrivacyGuard::new();
+        let violation = guard.record_violation(PrivacyViolation::RoomContent);
+        assert_eq!(violation, PrivacyViolation::RoomContent);
+        let error = harness
+            .sdk
+            .sync_once_filtered(&mut guard)
+            .await
+            .expect_err("poisoned privacy guard must reject sync");
+        assert!(matches!(
+            error,
+            SdkError::Privacy(PrivacyViolation::Poisoned)
+        ));
+        let sync_count = harness
+            .server
+            .requests()
+            .iter()
+            .filter(|request| request.path.ends_with("/sync"))
+            .count();
+        assert_eq!(
+            sync_count, 0,
+            "poisoned guard must fail before any HTTP sync request"
+        );
+    }
+
+    #[tokio::test]
     async fn sdk_persists_hostile_room_before_callbacks_and_guard_poisons_after() {
         let harness = local_sdk_harness(sync_response_with_event("batch-hostile", true)).await;
         let (observed, _observer) = observe_to_device_callbacks(&harness.sdk.client);
@@ -4500,11 +4590,42 @@ mod tests {
             )
         }
 
+        fn start_with_scripts_and_revoke_script(
+            whoami: Vec<(u16, String)>,
+            sync: Vec<(u16, String)>,
+            turn: Vec<(u16, String)>,
+            revoke_statuses: Vec<u16>,
+        ) -> Self {
+            Self::start_with_scripts_and_revoke_script_and_device_response(
+                whoami,
+                sync,
+                turn,
+                revoke_statuses,
+                None,
+            )
+        }
+
         fn start_with_scripts_and_device_response(
             whoami: Vec<(u16, String)>,
             sync: Vec<(u16, String)>,
             turn: Vec<(u16, String)>,
             revoke_status: u16,
+            device_response: Option<String>,
+        ) -> Self {
+            Self::start_with_scripts_and_revoke_script_and_device_response(
+                whoami,
+                sync,
+                turn,
+                vec![revoke_status],
+                device_response,
+            )
+        }
+
+        fn start_with_scripts_and_revoke_script_and_device_response(
+            whoami: Vec<(u16, String)>,
+            sync: Vec<(u16, String)>,
+            turn: Vec<(u16, String)>,
+            revoke_statuses: Vec<u16>,
             device_response: Option<String>,
         ) -> Self {
             let listener =
@@ -4528,6 +4649,16 @@ mod tests {
             let thread_turn = Arc::new(Mutex::new(
                 turn.into_iter().collect::<std::collections::VecDeque<_>>(),
             ));
+            let revoke_statuses = if revoke_statuses.is_empty() {
+                vec![200]
+            } else {
+                revoke_statuses
+            };
+            let thread_revoke = Arc::new(Mutex::new(
+                revoke_statuses
+                    .into_iter()
+                    .collect::<std::collections::VecDeque<_>>(),
+            ));
             let thread_device_response = Arc::new(device_response);
             let handle = std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
@@ -4539,7 +4670,7 @@ mod tests {
                             &thread_whoami,
                             &thread_sync,
                             &thread_turn,
-                            revoke_status,
+                            &thread_revoke,
                             thread_device_response.as_deref(),
                         ),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -4579,7 +4710,7 @@ mod tests {
         whoami: &Mutex<std::collections::VecDeque<(u16, String)>>,
         sync: &Mutex<std::collections::VecDeque<(u16, String)>>,
         turn: &Mutex<std::collections::VecDeque<(u16, String)>>,
-        revoke_status: u16,
+        revoke_statuses: &Mutex<std::collections::VecDeque<u16>>,
         device_response: Option<&str>,
     ) {
         use std::io::Read;
@@ -4693,6 +4824,14 @@ mod tests {
                 ),
             )
         } else if method == "POST" && path.ends_with("/oauth/revoke") {
+            let revoke_status = {
+                let mut queued = revoke_statuses.lock().unwrap();
+                if queued.len() > 1 {
+                    queued.pop_front().unwrap_or(200)
+                } else {
+                    queued.front().copied().unwrap_or(200)
+                }
+            };
             let body = if revoke_status == 200 {
                 "{}".to_owned()
             } else {
@@ -4838,8 +4977,21 @@ mod tests {
             .collect();
         assert_eq!(
             logout_requests.len(),
-            1,
-            "post-auth failure must revoke/logout the server session: {requests:?}"
+            3,
+            "post-auth failure must revoke access+refresh tokens and attempt Matrix logout: {requests:?}"
+        );
+        assert!(
+            logout_requests.iter().any(|request| {
+                request.path.ends_with("/oauth/revoke")
+                    && request.body.contains("test-fixture-new-refresh")
+            }),
+            "refresh token must also be revoked: {requests:?}"
+        );
+        assert!(
+            logout_requests
+                .iter()
+                .any(|request| request.path.ends_with("/logout")),
+            "Matrix logout must still be attempted: {requests:?}"
         );
         let logout = logout_requests[0];
         assert!(
@@ -4892,15 +5044,77 @@ mod tests {
             .collect();
         assert_eq!(
             revokes.len(),
-            1,
-            "post-exchange finish failure must revoke the granted token: {requests:?}"
+            2,
+            "post-exchange finish failure must revoke access and refresh tokens: {requests:?}"
         );
-        assert!(revokes[0].body.contains("test-fixture-new-access"));
         assert!(
-            !requests
+            revokes
+                .iter()
+                .any(|request| request.body.contains("test-fixture-new-access"))
+        );
+        assert!(
+            revokes
+                .iter()
+                .any(|request| request.body.contains("test-fixture-new-refresh"))
+        );
+        assert!(
+            requests
                 .iter()
                 .any(|request| request.path.ends_with("/logout")),
-            "successful revocation must not trigger Matrix logout fallback: {requests:?}"
+            "Matrix logout fallback must still be attempted: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_failed_logout_revokes_all_tokens_and_still_attempts_matrix_logout() {
+        let server = ScriptedMockServer::start_with_scripts_and_revoke_script(
+            vec![(
+                200,
+                r#"{"user_id":"@alice:example.org","device_id":"LOCAL","is_guest":false}"#
+                    .to_owned(),
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![503, 200, 200],
+        );
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let credentials = oauth_credentials(
+            "test-fixture-access-token",
+            Some("test-fixture-refresh-token"),
+        );
+        sdk.restore_oauth_session(&credentials, 1)
+            .await
+            .expect("restore succeeds");
+        best_effort_logout(&sdk.client).await;
+        let requests = server.requests();
+        let revokes: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path.ends_with("/oauth/revoke"))
+            .collect();
+        assert_eq!(
+            revokes.len(),
+            2,
+            "direct access and refresh revocation expected after failed client.logout: {requests:?}"
+        );
+        assert!(
+            revokes.iter().any(|request| {
+                request.body.contains("token=test-fixture-access-token")
+                    && request.body.contains("token_type_hint=access_token")
+            }),
+            "access token must be revoked directly: {revokes:?}"
+        );
+        assert!(
+            revokes.iter().any(|request| {
+                request.body.contains("token=test-fixture-refresh-token")
+                    && request.body.contains("token_type_hint=refresh_token")
+            }),
+            "refresh token must be revoked directly: {revokes:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.ends_with("/logout")),
+            "Matrix logout fallback must still be attempted: {requests:?}"
         );
     }
 
@@ -5030,8 +5244,21 @@ mod tests {
             .collect();
         assert_eq!(
             logout_requests.len(),
-            1,
-            "device mismatch must logout the server session: {requests:?}"
+            3,
+            "device mismatch must revoke access+refresh tokens and attempt Matrix logout: {requests:?}"
+        );
+        assert!(
+            logout_requests.iter().any(|request| {
+                request.path.ends_with("/oauth/revoke")
+                    && request.body.contains("test-fixture-new-refresh")
+            }),
+            "refresh token must also be revoked: {requests:?}"
+        );
+        assert!(
+            logout_requests
+                .iter()
+                .any(|request| request.path.ends_with("/logout")),
+            "Matrix logout must still be attempted: {requests:?}"
         );
         let logout = logout_requests[0];
         assert!(

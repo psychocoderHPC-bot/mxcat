@@ -2129,6 +2129,7 @@ impl TotpRateLimiter for TotpRateCounters {
         peer: &DeviceId,
         now_ms: u64,
     ) -> Result<(), TotpRateLimitExceeded> {
+        self.prune_expired(now_ms);
         if let Some(retry) = self
             .factor
             .get(key)
@@ -2140,6 +2141,13 @@ impl TotpRateLimiter for TotpRateCounters {
             })
         {
             return Err(TotpRateLimitExceeded::new(retry));
+        }
+        let peer_key = (key.clone(), peer.clone());
+        let new_factor = !self.factor.contains_key(key);
+        let new_peer = !self.peer_factor.contains_key(&peer_key);
+        let additions = u8::from(new_factor) + u8::from(new_peer);
+        if additions > 0 && self.total_entries() + usize::from(additions) > TOTP_MAX_RATE_ENTRIES {
+            return Err(TotpRateLimitExceeded::new(self.policy.cooldown_ms));
         }
         Ok(())
     }
