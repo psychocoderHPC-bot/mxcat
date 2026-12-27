@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use common::*;
 use mxcat_runtime::{
-    IpcRequest, IpcResponse, IpcResult, ResponseFrame, StopSelectorWire, encode_frame,
-    read_frame_bytes,
+    EventFrame, IpcEvent, IpcRequest, IpcResponse, IpcResult, ResponseFrame, StopSelectorWire,
+    encode_frame, read_frame_bytes,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
@@ -24,6 +24,7 @@ enum FgMode {
     StoreLockedHoldUnlock,
     StoreLockedHoldAttach,
     AttachNotFound,
+    AttachNotFoundEventFlood,
 }
 
 #[derive(Default)]
@@ -127,6 +128,7 @@ fn spawn_fake_foreground_server(
                     let Ok(frame) = mxcat_runtime::decode_client_request_frame(&body) else {
                         break;
                     };
+                    let mut flood_after_response = false;
                     let response = match frame.request {
                         IpcRequest::Listen { job }
                             if matches!(mode, FgMode::HoldListenUntilRelease) =>
@@ -207,7 +209,7 @@ fn spawn_fake_foreground_server(
                                     }
                                 }
                             }
-                            FgMode::AttachNotFound => {
+                            FgMode::AttachNotFound | FgMode::AttachNotFoundEventFlood => {
                                 {
                                     let mut guard = state.lock().unwrap();
                                     guard.request_seen = true;
@@ -240,7 +242,8 @@ fn spawn_fake_foreground_server(
                             }
                             FgMode::HoldRequest
                             | FgMode::HoldListenUntilRelease
-                            | FgMode::AttachNotFound => IpcResponse::Error {
+                            | FgMode::AttachNotFound
+                            | FgMode::AttachNotFoundEventFlood => IpcResponse::Error {
                                 error: mxcat_runtime::IpcError::invalid_request(
                                     "unexpected Unlock in this test mode",
                                 ),
@@ -254,6 +257,13 @@ fn spawn_fake_foreground_server(
                             }
                             FgMode::AttachNotFound => {
                                 state.lock().unwrap().attach_seen = true;
+                                IpcResponse::Error {
+                                    error: mxcat_runtime::IpcError::not_found("job not found"),
+                                }
+                            }
+                            FgMode::AttachNotFoundEventFlood => {
+                                state.lock().unwrap().attach_seen = true;
+                                flood_after_response = true;
                                 IpcResponse::Error {
                                     error: mxcat_runtime::IpcError::not_found("job not found"),
                                 }
@@ -279,6 +289,29 @@ fn spawn_fake_foreground_server(
                         break;
                     };
                     if stream.write_all(&bytes).await.is_err() || stream.flush().await.is_err() {
+                        break;
+                    }
+                    if flood_after_response {
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            let event = EventFrame {
+                                protocol: 1,
+                                event: IpcEvent::Stats {
+                                    job: "c1".into(),
+                                    streams: 0,
+                                    bytes_in: 0,
+                                    bytes_out: 0,
+                                },
+                            };
+                            let Ok(bytes) = encode_frame(&event) else {
+                                break;
+                            };
+                            if stream.write_all(&bytes).await.is_err()
+                                || stream.flush().await.is_err()
+                            {
+                                break;
+                            }
+                        }
                         break;
                     }
                 }
@@ -473,6 +506,51 @@ fn foreground_attach_not_found_reports_terminal_outcome_without_hanging() {
     assert!(
         state.lock().unwrap().attach_seen,
         "fake server did not receive Attach"
+    );
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn foreground_attach_not_found_timeout_is_absolute_under_event_flood() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_foreground_server(&rt, &env, "default", FgMode::AttachNotFoundEventFlood);
+    let started = std::time::Instant::now();
+    let session = ChildSession::spawn(
+        &env,
+        &[
+            "--json",
+            "connect",
+            "foo",
+            "-p",
+            "18080",
+            "--no-stun",
+            "--turn",
+            "off",
+        ],
+    );
+    let (status, stdout, stderr) = session.finish(Duration::from_secs(4));
+    let elapsed = started.elapsed();
+    assert_eq!(status.code(), Some(9), "stderr: {stderr}");
+    assert!(stdout.trim().is_empty(), "extra stdout: {stdout}");
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("DAEMON_FAILURE"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(9));
+    let message = errors[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("c1") && message.contains("before attach"),
+        "message: {message}"
+    );
+    assert!(
+        state.lock().unwrap().attach_seen,
+        "fake server did not receive Attach"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "queued terminal deadline was extended by events: {elapsed:?}"
     );
     server.abort();
     let _ = std::fs::remove_file(socket);

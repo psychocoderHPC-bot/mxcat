@@ -34,8 +34,8 @@ use crate::budget::{
 };
 use crate::session::SessionExpiry;
 use crate::stream_state::{
-    EndpointRole, FlowWindow, HalfCloseState, QueueBudget, QueueLimitError, QueueScope,
-    StreamConfig, StreamEvent, StreamStateError, chunk_data, max_chunk_len,
+    EndpointRole, FlowWindow, HalfCloseState, MAX_DATA_PAYLOAD, QueueBudget, QueueLimitError,
+    QueueScope, StreamConfig, StreamEvent, StreamStateError, chunk_data, max_chunk_len,
 };
 
 /// Errors reported by [`forward_tcp_stream`].
@@ -83,11 +83,11 @@ struct SharedState {
     flow: FlowWindow,
     half_close: HalfCloseState,
     inbound_stream_budget: QueueBudget,
-    outbound_budget: Arc<DirectionQueueBudget>,
 }
 
 struct Shared {
     state: Mutex<SharedState>,
+    outbound_budget: Arc<DirectionQueueBudget>,
     session_budget: Arc<SessionQueueBudget>,
     window_updated: Notify,
     stop: CancellationToken,
@@ -219,6 +219,7 @@ impl OutboundControl {
 
 struct DataRequest {
     frame: Frame,
+    reservation: Option<DirectionReservation>,
     ack: oneshot::Sender<()>,
 }
 
@@ -251,60 +252,128 @@ enum SendOutcome {
     Stopped,
 }
 
-enum ReserveOutcome {
-    Permit(mpsc::OwnedPermit<Frame>),
-    Stopped,
-    Closed,
+/// Sender-side delivery accounting for the bounded transport frame channel.
+///
+/// All currently free channel permits are held so every successful permit
+/// acquisition proves that the receiver dequeued an earlier frame. Reservations
+/// for frames still queued in the channel are kept in FIFO order and released
+/// only when their delivery is observed, or when the channel closes and drops
+/// the queued frames.
+struct TransportDelivery {
+    sender: mpsc::Sender<Frame>,
+    held: Vec<mpsc::OwnedPermit<Frame>>,
+    deliveries: VecDeque<Option<DirectionReservation>>,
+    reserve_control_slot: bool,
+    closed: bool,
 }
 
-enum DataPermitOutcome {
-    Permit(mpsc::OwnedPermit<Frame>),
-    Stopped,
-    ControlReady,
-    Closed,
-}
+impl TransportDelivery {
+    fn new(sender: mpsc::Sender<Frame>) -> Self {
+        let max_capacity = sender.max_capacity();
+        let reserve_control_slot = max_capacity > 1;
+        let mut held = Vec::with_capacity(max_capacity);
+        let mut closed = false;
+        loop {
+            match sender.clone().try_reserve_owned() {
+                Ok(permit) => held.push(permit),
+                Err(mpsc::error::TrySendError::Full(_)) => break,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        let mut deliveries = VecDeque::new();
+        if !closed {
+            let queued_before_start = max_capacity.saturating_sub(held.len());
+            for _ in 0..queued_before_start {
+                deliveries.push_back(None);
+            }
+        }
+        Self {
+            sender,
+            held,
+            deliveries,
+            reserve_control_slot,
+            closed,
+        }
+    }
 
-async fn reserve_outbound(
-    transport_out: &mpsc::Sender<Frame>,
-    stop: &CancellationToken,
-) -> ReserveOutcome {
-    tokio::select! {
-        biased;
-        () = stop.cancelled() => ReserveOutcome::Stopped,
-        result = transport_out.clone().reserve_owned() => match result {
-            Ok(permit) => ReserveOutcome::Permit(permit),
-            Err(_) => ReserveOutcome::Closed,
-        },
+    fn drain_ready_dequeues(&mut self) {
+        if self.closed {
+            return;
+        }
+        loop {
+            match self.sender.clone().try_reserve_owned() {
+                Ok(permit) => self.on_acquired_permit(permit),
+                Err(mpsc::error::TrySendError::Full(_)) => break,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.close();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn on_acquired_permit(&mut self, permit: mpsc::OwnedPermit<Frame>) {
+        drop(self.deliveries.pop_front());
+        self.held.push(permit);
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        self.held.clear();
+        self.deliveries.clear();
+    }
+
+    fn can_send_control(&self) -> bool {
+        !self.closed && !self.held.is_empty()
+    }
+
+    fn can_send_data(&self) -> bool {
+        !self.closed && self.held.len() > usize::from(self.reserve_control_slot)
+    }
+
+    fn has_outstanding_reservations(&self) -> bool {
+        self.deliveries.iter().any(Option::is_some)
+    }
+
+    fn send(&mut self, frame: Frame, reservation: Option<DirectionReservation>) -> bool {
+        if self.closed {
+            return false;
+        }
+        let Some(permit) = self.held.pop() else {
+            return false;
+        };
+        permit.send(frame);
+        self.deliveries.push_back(reservation);
+        true
     }
 }
 
-async fn reserve_data_permit(
-    transport_out: &mpsc::Sender<Frame>,
-    control: &OutboundControl,
-    stop: &CancellationToken,
-) -> DataPermitOutcome {
-    let notified = control.notify.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if control.has_pending() {
-        return DataPermitOutcome::ControlReady;
-    }
-    tokio::select! {
-        biased;
-        () = stop.cancelled() => DataPermitOutcome::Stopped,
-        _ = &mut notified => DataPermitOutcome::ControlReady,
-        result = transport_out.clone().reserve_owned() => match result {
-            Ok(permit) => DataPermitOutcome::Permit(permit),
-            Err(_) => DataPermitOutcome::Closed,
-        },
+/// Release queue-budget reservations for frames left queued in the transport
+/// channel after the outbound pump stopped.
+///
+/// The channel permits are held across the pump exit so each successful
+/// reservation proves the transport dequeued one queued frame. Dropping or
+/// closing the receiver closes the channel and releases all remaining
+/// reservations together with the frames it drops.
+async fn drain_transport_delivery(mut delivery: TransportDelivery) {
+    while delivery.has_outstanding_reservations() {
+        match delivery.sender.clone().reserve_owned().await {
+            Ok(permit) => delivery.on_acquired_permit(permit),
+            Err(_) => {
+                delivery.close();
+                break;
+            }
+        }
     }
 }
 
 async fn finish_outbound(
     shared: &Shared,
     control: &OutboundControl,
-    transport_out: &mpsc::Sender<Frame>,
-    mut control_permit: Option<mpsc::OwnedPermit<Frame>>,
+    delivery: &mut TransportDelivery,
 ) -> Result<(), ForwardError> {
     let graceful = shared.graceful.load(Ordering::SeqCst);
     loop {
@@ -318,59 +387,77 @@ async fn finish_outbound(
         if !sending_reset && !graceful {
             return Ok(());
         }
-        let permit = match control_permit.take() {
-            Some(permit) => permit,
-            None => match transport_out.clone().try_reserve_owned() {
-                Ok(permit) => permit,
-                Err(mpsc::error::TrySendError::Closed(_)) => {
+        if delivery.closed {
+            return Err(ForwardError::TransportClosed);
+        }
+        if !delivery.can_send_control() {
+            let reserved = tokio::select! {
+                biased;
+                () = shared.external.cancelled() => return Err(ForwardError::Cancelled),
+                result = tokio::time::timeout(
+                    TEARDOWN_FLUSH_TIMEOUT,
+                    delivery.sender.clone().reserve_owned(),
+                ) => result,
+            };
+            match reserved {
+                Ok(Ok(permit)) => delivery.on_acquired_permit(permit),
+                Ok(Err(_)) => {
+                    // The receiver is gone, so the channel already dropped any
+                    // queued frames and their reservations can be released.
+                    delivery.close();
                     return Err(ForwardError::TransportClosed);
                 }
-                Err(mpsc::error::TrySendError::Full(sender)) => {
-                    let reserved = tokio::select! {
-                        biased;
-                        () = shared.external.cancelled() => return Err(ForwardError::Cancelled),
-                        result = tokio::time::timeout(
-                            TEARDOWN_FLUSH_TIMEOUT,
-                            sender.reserve_owned(),
-                        ) => result,
-                    };
-                    match reserved {
-                        Ok(Ok(permit)) => permit,
-                        Ok(Err(_)) | Err(_) => return Err(ForwardError::TransportClosed),
-                    }
+                Err(_) => {
+                    // The flush timed out while the receiver still owns the
+                    // channel and its queued frames. Keep the delivery state
+                    // intact so outbound_pump hands the reservations to the
+                    // detached observer until those frames are dequeued or
+                    // dropped.
+                    return Err(ForwardError::TransportClosed);
                 }
-            },
-        };
+            }
+            continue;
+        }
         if shared.external.is_cancelled() {
             return Err(ForwardError::Cancelled);
         }
         let Some(frame) = control.pop_next() else {
             return Ok(());
         };
-        permit.send(frame);
+        if !delivery.send(frame, None) {
+            delivery.close();
+            return Err(ForwardError::TransportClosed);
+        }
     }
 }
 
 async fn outbound_pump(
     shared: &Shared,
     control: &OutboundControl,
-    mut data_rx: mpsc::Receiver<DataRequest>,
+    data_rx: mpsc::Receiver<DataRequest>,
     transport_out: mpsc::Sender<Frame>,
 ) -> Result<(), ForwardError> {
-    let reserve_control_slot = transport_out.max_capacity() > 1;
-    let mut outbound_closed = false;
-    let mut control_permit = if reserve_control_slot {
-        match transport_out.clone().try_reserve_owned() {
-            Ok(permit) => Some(permit),
-            Err(mpsc::error::TrySendError::Full(_)) => None,
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                outbound_closed = true;
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let mut delivery = TransportDelivery::new(transport_out);
+    let result = outbound_pump_loop(shared, control, data_rx, &mut delivery).await;
+    if delivery.has_outstanding_reservations() {
+        delivery.drain_ready_dequeues();
+    }
+    if delivery.has_outstanding_reservations() {
+        // Frames already sent into `transport_out` remain owned by the
+        // transport channel. Keep their budget reservations alive until the
+        // receiver dequeues or drops those frames instead of releasing the
+        // session/daemon budget on pump cancellation or error.
+        tokio::spawn(drain_transport_delivery(delivery));
+    }
+    result
+}
+
+async fn outbound_pump_loop(
+    shared: &Shared,
+    control: &OutboundControl,
+    mut data_rx: mpsc::Receiver<DataRequest>,
+    delivery: &mut TransportDelivery,
+) -> Result<(), ForwardError> {
     let mut pending_data: Option<DataRequest> = None;
     let mut data_closed = false;
 
@@ -379,9 +466,10 @@ async fn outbound_pump(
             return Err(ForwardError::Cancelled);
         }
         if shared.stop.is_cancelled() {
-            return finish_outbound(shared, control, &transport_out, control_permit).await;
+            return finish_outbound(shared, control, delivery).await;
         }
-        if outbound_closed {
+        delivery.drain_ready_dequeues();
+        if delivery.closed {
             control.clear();
             drop(pending_data.take());
             if !data_closed {
@@ -400,86 +488,60 @@ async fn outbound_pump(
         }
 
         if control.has_pending() {
-            let permit = match control_permit.take() {
-                Some(permit) => permit,
-                None => match reserve_outbound(&transport_out, &shared.stop).await {
-                    ReserveOutcome::Permit(permit) => permit,
-                    ReserveOutcome::Stopped => continue,
-                    ReserveOutcome::Closed => {
-                        outbound_closed = true;
-                        continue;
-                    }
-                },
-            };
-            if shared.external.is_cancelled() || shared.stop.is_cancelled() {
+            if delivery.can_send_control() {
+                if shared.external.is_cancelled() || shared.stop.is_cancelled() {
+                    continue;
+                }
+                if let Some(frame) = control.pop_next()
+                    && !delivery.send(frame, None)
+                {
+                    delivery.close();
+                }
                 continue;
             }
-            if let Some(frame) = control.pop_next() {
-                permit.send(frame);
-            } else {
-                drop(permit);
-            }
-            if reserve_control_slot && control_permit.is_none() {
-                match transport_out.clone().try_reserve_owned() {
-                    Ok(permit) => control_permit = Some(permit),
-                    Err(mpsc::error::TrySendError::Full(_)) => {}
-                    Err(mpsc::error::TrySendError::Closed(_)) => outbound_closed = true,
-                }
+            tokio::select! {
+                biased;
+                () = shared.stop.cancelled() => continue,
+                result = delivery.sender.clone().reserve_owned() => match result {
+                    Ok(permit) => delivery.on_acquired_permit(permit),
+                    Err(_) => delivery.close(),
+                },
             }
             continue;
         }
 
-        if reserve_control_slot && control_permit.is_none() {
-            match transport_out.clone().try_reserve_owned() {
-                Ok(permit) => control_permit = Some(permit),
-                Err(mpsc::error::TrySendError::Full(_)) => {}
-                Err(mpsc::error::TrySendError::Closed(_)) => outbound_closed = true,
-            }
-        }
-
-        if pending_data.is_some() {
-            if reserve_control_slot && control_permit.is_none() {
-                match reserve_outbound(&transport_out, &shared.stop).await {
-                    ReserveOutcome::Permit(permit) => {
-                        if control.has_pending() {
-                            if let Some(frame) = control.pop_next() {
-                                permit.send(frame);
-                            }
-                        } else {
-                            control_permit = Some(permit);
-                        }
-                        continue;
-                    }
-                    ReserveOutcome::Stopped => continue,
-                    ReserveOutcome::Closed => {
-                        outbound_closed = true;
-                        continue;
-                    }
-                }
-            }
-            let data_permit = match reserve_data_permit(&transport_out, control, &shared.stop).await
-            {
-                DataPermitOutcome::Permit(permit) => permit,
-                DataPermitOutcome::Stopped | DataPermitOutcome::ControlReady => continue,
-                DataPermitOutcome::Closed => {
-                    outbound_closed = true;
+        if let Some(request) = pending_data.take() {
+            if delivery.can_send_data() {
+                if shared.external.is_cancelled() || shared.stop.is_cancelled() {
+                    pending_data = Some(request);
                     continue;
                 }
-            };
-            if shared.external.is_cancelled() || shared.stop.is_cancelled() {
-                continue;
-            }
-            if control.has_pending() {
-                if let Some(frame) = control.pop_next() {
-                    data_permit.send(frame);
-                } else {
-                    drop(data_permit);
+                let DataRequest {
+                    frame,
+                    reservation,
+                    ack,
+                } = request;
+                if delivery.send(frame, reservation) {
+                    let _ = ack.send(());
                 }
                 continue;
             }
-            let request = pending_data.take().expect("pending data checked");
-            data_permit.send(request.frame);
-            let _ = request.ack.send(());
+            pending_data = Some(request);
+            let notified = control.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if control.has_pending() {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                () = shared.stop.cancelled() => continue,
+                _ = &mut notified => continue,
+                result = delivery.sender.clone().reserve_owned() => match result {
+                    Ok(permit) => delivery.on_acquired_permit(permit),
+                    Err(_) => delivery.close(),
+                },
+            }
             continue;
         }
 
@@ -497,6 +559,10 @@ async fn outbound_pump(
                 None => data_closed = true,
             },
             _ = &mut notified => {}
+            result = delivery.sender.clone().reserve_owned() => match result {
+                Ok(permit) => delivery.on_acquired_permit(permit),
+                Err(_) => delivery.close(),
+            },
         }
     }
 }
@@ -536,8 +602,9 @@ impl Shared {
 /// The function returns `Ok(())` only for a complete graceful close: both
 /// FINs and both FIN_ACKs were exchanged. Peer `RESET`, unexpected channel
 /// closure, malformed frames, credit violations, local I/O failures and
-/// cancellation return typed errors after both forwarding tasks stopped and
-/// queue budgets were released.
+/// cancellation return typed errors after both forwarding tasks stopped.
+/// Outbound reservations for frames already queued in `transport_out` remain
+/// held until the transport dequeues or drops those frames.
 pub async fn forward_tcp_stream<R, W>(
     tcp_read: R,
     tcp_write: W,
@@ -618,8 +685,10 @@ where
 {
     let daemon = DaemonQueueBudget::new(&config)?;
     let session_budget = SessionQueueBudget::new(&config, daemon)?;
-    let _inbound_session_reservation =
-        session_budget.reserve(config.initial_receive_window as usize)?;
+    let _inbound_session_reservation = session_budget.reserve_admission(
+        config.initial_receive_window as usize,
+        config.max_data_payload,
+    )?;
     forward_tcp_stream_inner(
         tcp_read,
         tcp_write,
@@ -720,8 +789,8 @@ where
             flow,
             half_close: HalfCloseState::new(EndpointRole::Connector),
             inbound_stream_budget,
-            outbound_budget,
         }),
+        outbound_budget,
         session_budget,
         window_updated: Notify::new(),
         stop: cancel.child_token(),
@@ -773,12 +842,11 @@ where
     {
         let mut state = shared.state.lock().await;
         state.inbound_stream_budget.reset();
-        debug_assert_eq!(
-            state.outbound_budget.stream_used(),
-            0,
-            "all outbound reservations must be released by RAII guards"
-        );
     }
+    // Give an immediately runnable outbound delivery observer a chance to
+    // release reservations for frames the transport already dequeued or
+    // dropped before this forwarder returns.
+    tokio::task::yield_now().await;
 
     match (uplink_result, downlink_result, pump_result) {
         (Err(error), _, _) => Err(error),
@@ -807,17 +875,20 @@ async fn reserve_chunk_slot(
     loop {
         let session_notified = shared.session_budget.released_notify().notified();
         let daemon_notified = shared.session_budget.daemon_released_notify().notified();
+        let stream_notified = shared.outbound_budget.released_notify().notified();
         tokio::pin!(session_notified);
         tokio::pin!(daemon_notified);
+        tokio::pin!(stream_notified);
         session_notified.as_mut().enable();
         daemon_notified.as_mut().enable();
+        stream_notified.as_mut().enable();
 
         {
             let mut state = shared.state.lock().await;
             if shared.stop.is_cancelled() || state.half_close.is_closed() {
                 return Ok(None);
             }
-            match state.outbound_budget.try_reserve(len) {
+            match shared.outbound_budget.try_reserve(len) {
                 Ok(reservation) => {
                     if let Err(error) = state.flow.consume_send_credit(len) {
                         drop(reservation);
@@ -832,7 +903,10 @@ async fn reserve_chunk_slot(
                     }
                     return Ok(Some(reservation));
                 }
-                Err(error) if error.scope() == QueueScope::Stream => {
+                Err(error)
+                    if error.scope() == QueueScope::Stream
+                        && error.requested() > error.data_limit() =>
+                {
                     return fail_stream(shared, outbound, CloseCode::Limit, error.into());
                 }
                 Err(_) => {}
@@ -848,6 +922,7 @@ async fn reserve_chunk_slot(
             }
             _ = &mut session_notified => {}
             _ = &mut daemon_notified => {}
+            _ = &mut stream_notified => {}
         }
         shared.check_expiry()?;
     }
@@ -857,9 +932,14 @@ async fn send_ordered_frame(
     shared: &Shared,
     outbound: &OutboundSender,
     frame: Frame,
+    reservation: Option<DirectionReservation>,
 ) -> Result<SendOutcome, ForwardError> {
     let (ack_tx, ack_rx) = oneshot::channel();
-    let request = DataRequest { frame, ack: ack_tx };
+    let request = DataRequest {
+        frame,
+        reservation,
+        ack: ack_tx,
+    };
     let queued = tokio::select! {
         biased;
         () = shared.stop.cancelled() => return Ok(SendOutcome::Stopped),
@@ -891,13 +971,15 @@ async fn emit_uplink_events(
     let mut closed = false;
     for event in events {
         match event {
-            StreamEvent::SendFin => match send_ordered_frame(shared, outbound, Frame::Fin).await? {
-                SendOutcome::Queued => {}
-                SendOutcome::Stopped => {
-                    shared.stop_result()?;
-                    return Ok(true);
+            StreamEvent::SendFin => {
+                match send_ordered_frame(shared, outbound, Frame::Fin, None).await? {
+                    SendOutcome::Queued => {}
+                    SendOutcome::Stopped => {
+                        shared.stop_result()?;
+                        return Ok(true);
+                    }
                 }
-            },
+            }
             StreamEvent::SendFinAck => {
                 outbound.queue_fin_ack();
             }
@@ -933,17 +1015,20 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
         let window_notified = shared.window_updated.notified();
         let session_notified = shared.session_budget.released_notify().notified();
         let daemon_notified = shared.session_budget.daemon_released_notify().notified();
+        let stream_notified = shared.outbound_budget.released_notify().notified();
         tokio::pin!(window_notified);
         tokio::pin!(session_notified);
         tokio::pin!(daemon_notified);
+        tokio::pin!(stream_notified);
         window_notified.as_mut().enable();
         session_notified.as_mut().enable();
         daemon_notified.as_mut().enable();
+        stream_notified.as_mut().enable();
 
         let read_limit = {
             let state = shared.state.lock().await;
             let send_available = usize::try_from(state.flow.send_available()).unwrap_or(usize::MAX);
-            let budget_available = state.outbound_budget.available();
+            let budget_available = shared.outbound_budget.available();
             max_chunk.min(send_available).min(budget_available)
         };
         if read_limit == 0 && peeked.is_none() {
@@ -960,6 +1045,7 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
                 _ = &mut window_notified => continue,
                 _ = &mut session_notified => continue,
                 _ = &mut daemon_notified => continue,
+                _ = &mut stream_notified => continue,
                 result = tcp_read.read(&mut peek_buf) => result,
             };
             shared.check_expiry()?;
@@ -1011,6 +1097,7 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
                 _ = &mut window_notified => {}
                 _ = &mut session_notified => {}
                 _ = &mut daemon_notified => {}
+                _ = &mut stream_notified => {}
             }
             continue;
         }
@@ -1074,11 +1161,10 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
             };
 
             let frame = Frame::Data(chunk.to_vec());
-            match send_ordered_frame(shared, outbound, frame).await? {
+            match send_ordered_frame(shared, outbound, frame, Some(reservation)).await? {
                 SendOutcome::Queued => {}
                 SendOutcome::Stopped => return shared.stop_result(),
             }
-            drop(reservation);
 
             let events = {
                 let mut state = shared.state.lock().await;
@@ -1100,6 +1186,63 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
     }
 }
 
+/// Bounded pending inbound DATA storage.
+///
+/// Small DATA frames are coalesced into chunks of at most
+/// [`MAX_DATA_PAYLOAD`] bytes before they are queued for the local TCP writer.
+/// Since advertised receive credit is bounded by `INITIAL_RECEIVE_WINDOW`
+/// (64 KiB), this limits pending allocations to a small constant number of
+/// chunks even under a flood of one-byte frames while the local consumer is
+/// blocked.
+struct InboundPending {
+    chunks: VecDeque<Vec<u8>>,
+}
+
+impl InboundPending {
+    fn new() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, payload: Vec<u8>) {
+        let mut remaining = payload.as_slice();
+        while !remaining.is_empty() {
+            if let Some(back) = self.chunks.back_mut()
+                && back.len() < MAX_DATA_PAYLOAD
+            {
+                let take = remaining.len().min(MAX_DATA_PAYLOAD - back.len());
+                back.extend_from_slice(&remaining[..take]);
+                remaining = &remaining[take..];
+                continue;
+            }
+            let take = remaining.len().min(MAX_DATA_PAYLOAD);
+            let mut chunk = Vec::with_capacity(take);
+            chunk.extend_from_slice(&remaining[..take]);
+            self.chunks.push_back(chunk);
+            remaining = &remaining[take..];
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<Vec<u8>> {
+        self.chunks.pop_front()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    #[cfg(test)]
+    fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.chunks.iter().map(Vec::len).sum()
+    }
+}
+
 struct DownlinkChunk {
     data: Vec<u8>,
     offset: usize,
@@ -1118,7 +1261,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
     limits: &NegotiatedLimits,
 ) -> Result<(), ForwardError> {
     let mut current: Option<DownlinkChunk> = None;
-    let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut pending = InboundPending::new();
     let mut remote_fin_pending = false;
     loop {
         shared.check_expiry()?;
@@ -1306,7 +1449,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                         if let Err(error) = accepted {
                             return fail_stream(shared, outbound, CloseCode::Protocol, error);
                         }
-                        pending.push_back(payload);
+                        pending.push(payload);
                     }
                     Frame::WindowUpdate { increment } => {
                         let outcome = {
@@ -1400,7 +1543,10 @@ mod tests {
         let daemon = DaemonQueueBudget::new(&config).expect("daemon budget");
         let session_budget = SessionQueueBudget::new(&config, daemon).expect("session budget");
         let session_reservation = session_budget
-            .reserve(config.initial_receive_window as usize)
+            .reserve_admission(
+                config.initial_receive_window as usize,
+                config.max_data_payload,
+            )
             .expect("session reserve");
         let outbound_budget =
             DirectionQueueBudget::new(&config, Arc::clone(&session_budget)).expect("stream budget");
@@ -1416,8 +1562,8 @@ mod tests {
                 flow: FlowWindow::new(config.initial_receive_window),
                 half_close: HalfCloseState::new(EndpointRole::Connector),
                 inbound_stream_budget,
-                outbound_budget,
             }),
+            outbound_budget,
             session_budget: Arc::clone(&session_budget),
             window_updated: Notify::new(),
             stop: cancel.child_token(),
@@ -1570,5 +1716,46 @@ mod tests {
     async fn terminal_half_close_on_eof_paths_does_not_queue_reset() {
         run_terminal_eof_case(false).await;
         run_terminal_eof_case(true).await;
+    }
+
+    #[test]
+    fn blocked_local_consumer_one_byte_data_flood_stays_bounded() {
+        let window = crate::stream_state::INITIAL_RECEIVE_WINDOW as usize;
+        let mut pending = InboundPending::new();
+        let mut expected = Vec::with_capacity(window);
+        for index in 0..window {
+            let byte = (index % 251) as u8;
+            expected.push(byte);
+            pending.push(vec![byte]);
+        }
+        assert_eq!(pending.total_bytes(), window);
+        assert!(
+            pending.chunk_count() <= window.div_ceil(MAX_DATA_PAYLOAD),
+            "pending 1-byte DATA frames must coalesce into bounded chunks"
+        );
+        let mut actual = Vec::with_capacity(window);
+        while let Some(chunk) = pending.pop_front() {
+            assert!(chunk.len() <= MAX_DATA_PAYLOAD);
+            actual.extend_from_slice(&chunk);
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn inbound_pending_coalesces_and_splits_bounded_chunks() {
+        let mut pending = InboundPending::new();
+        pending.push(vec![1, 2, 3]);
+        pending.push(vec![4; MAX_DATA_PAYLOAD]);
+        pending.push(vec![5, 6]);
+        assert_eq!(pending.total_bytes(), MAX_DATA_PAYLOAD + 5);
+        assert_eq!(pending.chunk_count(), 2);
+        let first = pending.pop_front().expect("first chunk");
+        assert_eq!(first.len(), MAX_DATA_PAYLOAD);
+        assert_eq!(&first[..3], &[1, 2, 3]);
+        assert!(first[3..].iter().all(|byte| *byte == 4));
+        assert_eq!(pending.chunk_count(), 1);
+        let second = pending.pop_front().expect("second chunk");
+        assert_eq!(second, vec![4, 4, 4, 5, 6]);
+        assert!(pending.is_empty());
     }
 }

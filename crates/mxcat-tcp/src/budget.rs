@@ -111,12 +111,46 @@ impl SessionQueueBudget {
     }
 
     /// Atomically reserve `bytes` from the session and daemon budgets.
+    ///
+    /// Outbound frames may consume the full configured data limit. Use
+    /// [`Self::reserve_admission`] for stream admission so admitted streams
+    /// cannot consume the outbound headroom required for forwarding progress.
     pub fn reserve(self: &Arc<Self>, bytes: usize) -> Result<SessionBudgetGuard, QueueLimitError> {
         let mut session = lock_budget(&self.session, "session");
         session.try_reserve(bytes)?;
         let mut daemon = lock_budget(&self.daemon.budget, "daemon");
         if let Err(error) = daemon.try_reserve(bytes) {
             let _ = session.release(bytes);
+            drop(daemon);
+            drop(session);
+            self.released.notify_waiters();
+            return Err(error);
+        }
+        Ok(SessionBudgetGuard {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+
+    /// Atomically reserve stream-admission bytes while preserving `headroom`
+    /// in both the session and daemon budgets for outbound data forwarding.
+    ///
+    /// Admission succeeds only when both budgets have at least
+    /// `bytes + headroom` available, so an idle admitted stream cannot starve
+    /// the outbound direction of every stream sharing the budget.
+    pub fn reserve_admission(
+        self: &Arc<Self>,
+        bytes: usize,
+        headroom: usize,
+    ) -> Result<SessionBudgetGuard, QueueLimitError> {
+        let mut session = lock_budget(&self.session, "session");
+        session.try_reserve_with_headroom(bytes, headroom)?;
+        let mut daemon = lock_budget(&self.daemon.budget, "daemon");
+        if let Err(error) = daemon.try_reserve_with_headroom(bytes, headroom) {
+            let _ = session.release(bytes);
+            drop(daemon);
+            drop(session);
+            self.released.notify_waiters();
             return Err(error);
         }
         Ok(SessionBudgetGuard {
@@ -225,6 +259,7 @@ impl Drop for SessionBudgetGuard {
 pub struct DirectionQueueBudget {
     stream: Arc<Mutex<QueueBudget>>,
     session: Arc<SessionQueueBudget>,
+    released: Arc<Notify>,
 }
 
 impl DirectionQueueBudget {
@@ -237,6 +272,7 @@ impl DirectionQueueBudget {
         Ok(Arc::new(Self {
             stream: Arc::new(Mutex::new(stream)),
             session,
+            released: Arc::new(Notify::new()),
         }))
     }
 
@@ -259,6 +295,7 @@ impl DirectionQueueBudget {
             Ok(session_guard) => Ok(DirectionReservation {
                 _session: session_guard,
                 stream: Arc::clone(&self.stream),
+                released: Arc::clone(&self.released),
                 bytes,
             }),
             Err(error) => {
@@ -272,6 +309,11 @@ impl DirectionQueueBudget {
     pub fn stream_used(&self) -> usize {
         lock_budget(&self.stream, "stream").used()
     }
+
+    /// Wakeup handle signalled whenever a stream reservation is released.
+    pub(crate) fn released_notify(&self) -> &Notify {
+        &self.released
+    }
 }
 
 /// RAII reservation against one direction's stream budget plus the shared
@@ -281,15 +323,19 @@ impl DirectionQueueBudget {
 pub struct DirectionReservation {
     _session: SessionBudgetGuard,
     stream: Arc<Mutex<QueueBudget>>,
+    released: Arc<Notify>,
     bytes: usize,
 }
 
 impl Drop for DirectionReservation {
     fn drop(&mut self) {
-        let mut stream = lock_budget(&self.stream, "stream");
-        if let Err(error) = stream.release(self.bytes) {
-            debug_assert!(false, "stream queue budget release failed: {error:?}");
+        {
+            let mut stream = lock_budget(&self.stream, "stream");
+            if let Err(error) = stream.release(self.bytes) {
+                debug_assert!(false, "stream queue budget release failed: {error:?}");
+            }
         }
+        self.released.notify_waiters();
     }
 }
 

@@ -682,6 +682,7 @@ fn apply_adapter_device_directory_refresh(
 }
 
 /// Logged-in account confirmation from `whoami`.
+#[derive(Clone)]
 pub struct SdkSessionInfo {
     pub whoami: WhoAmI,
     pub credentials: Credentials,
@@ -702,17 +703,40 @@ fn single_device_recipients(
     )]))
 }
 
+#[derive(Clone)]
+enum RefreshAttemptOutcome {
+    Success(SdkSessionInfo),
+    Failure(RefreshClass),
+    Invalidated,
+}
+
+fn store_poisoned(state_dir: &Path, privacy_poisoned: &AtomicBool) -> bool {
+    privacy_poisoned.load(Ordering::SeqCst) || store_is_poisoned(state_dir)
+}
+
+fn ensure_store_not_poisoned(
+    state_dir: &Path,
+    privacy_poisoned: &AtomicBool,
+) -> Result<(), SdkError> {
+    if store_poisoned(state_dir, privacy_poisoned) {
+        Err(SdkError::PrivacyPoisonedStore)
+    } else {
+        Ok(())
+    }
+}
+
 /// SDK adapter for one client/session.
 pub struct SdkMatrix {
     client: Client,
     homeserver: ResolvedHomeserver,
     state_dir: PathBuf,
     device_update_tally: Arc<Mutex<DeviceUpdateTally>>,
-    privacy_poisoned: AtomicBool,
+    privacy_poisoned: Arc<AtomicBool>,
     oauth_restore_attempted: AtomicBool,
     refresh_lock: Arc<AsyncMutex<()>>,
     sync_lock: Arc<AsyncMutex<()>>,
     refresh_generation: Arc<AtomicU64>,
+    refresh_outcome: Arc<Mutex<Option<(u64, RefreshAttemptOutcome)>>>,
 }
 
 impl SdkMatrix {
@@ -772,18 +796,40 @@ impl SdkMatrix {
             homeserver,
             state_dir: config.state_dir.clone(),
             device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
-            privacy_poisoned: AtomicBool::new(false),
+            privacy_poisoned: Arc::new(AtomicBool::new(false)),
             oauth_restore_attempted: AtomicBool::new(false),
             refresh_lock: Arc::new(AsyncMutex::new(())),
             sync_lock: Arc::new(AsyncMutex::new(())),
             refresh_generation: Arc::new(AtomicU64::new(0)),
+            refresh_outcome: Arc::new(Mutex::new(None)),
         })
     }
 
     /// Whether this live SDK store is poisoned in memory or on disk.
     #[must_use]
     pub fn is_store_poisoned(&self) -> bool {
-        self.privacy_poisoned.load(Ordering::SeqCst) || store_is_poisoned(&self.state_dir)
+        store_poisoned(&self.state_dir, &self.privacy_poisoned)
+    }
+
+    fn ensure_not_poisoned(&self) -> Result<(), SdkError> {
+        ensure_store_not_poisoned(&self.state_dir, &self.privacy_poisoned)
+    }
+
+    fn record_refresh_outcome(&self, outcome: RefreshAttemptOutcome) -> u64 {
+        let version = self.refresh_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *self
+            .refresh_outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((version, outcome));
+        version
+    }
+
+    fn cached_refresh_outcome(&self, version: u64) -> Option<RefreshAttemptOutcome> {
+        self.refresh_outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|(recorded, outcome)| (*recorded == version).then(|| outcome.clone()))
     }
 
     /// Marks this live client poisoned in memory and persists a privacy-poison
@@ -816,6 +862,7 @@ impl SdkMatrix {
 
     /// Fetches `GET /_matrix/client/v1/auth_metadata` through the SDK.
     pub async fn auth_metadata(&self) -> Result<AuthMetadata, SdkError> {
+        self.ensure_not_poisoned()?;
         let response = self
             .client
             .send(get_authorization_server_metadata::v1::Request::new())
@@ -831,6 +878,7 @@ impl SdkMatrix {
         &self,
         expected_user: Option<UserId>,
     ) -> Result<SdkDeviceCodeLogin, SdkError> {
+        self.ensure_not_poisoned()?;
         let registration = client_registration_data(vec![OAuthGrantType::DeviceCode])?;
         let inner = self
             .client
@@ -850,6 +898,7 @@ impl SdkMatrix {
             expected_user,
             homeserver: self.homeserver.base_url().to_owned(),
             state_dir: self.state_dir.clone(),
+            privacy_poisoned: Arc::clone(&self.privacy_poisoned),
         })
     }
 
@@ -861,6 +910,7 @@ impl SdkMatrix {
         expected_user: Option<UserId>,
         device_id: Option<OwnedDeviceId>,
     ) -> Result<SdkBrowserPkceLogin, SdkError> {
+        self.ensure_not_poisoned()?;
         let redirect = reqwest::Url::parse(redirect_uri).map_err(|_| SdkError::Encoding)?;
         let registration = client_registration_data(vec![OAuthGrantType::AuthorizationCode {
             redirect_uris: vec![redirect.clone()],
@@ -881,6 +931,7 @@ impl SdkMatrix {
             expected_device: device_id,
             homeserver: self.homeserver.base_url().to_owned(),
             state_dir: self.state_dir.clone(),
+            privacy_poisoned: Arc::clone(&self.privacy_poisoned),
         })
     }
 
@@ -891,6 +942,7 @@ impl SdkMatrix {
         expected_user: Option<&UserId>,
         expected_device: Option<&DeviceId>,
     ) -> Result<WhoAmI, SdkError> {
+        self.ensure_not_poisoned()?;
         let whoami = self.whoami().await?;
         let meta = self.client.session_meta().ok_or(SdkError::NotLoggedIn)?;
         let device_matches = whoami.device_id.as_ref().is_some_and(|device| {
@@ -908,6 +960,7 @@ impl SdkMatrix {
 
     /// Queries `whoami`.
     pub async fn whoami(&self) -> Result<WhoAmI, SdkError> {
+        self.ensure_not_poisoned()?;
         let response = self.client.whoami().await.map_err(map_http_error)?;
         let user_id = UserId::parse(response.user_id.as_str()).map_err(SdkError::Identity)?;
         let device_id = response
@@ -925,6 +978,7 @@ impl SdkMatrix {
 
     /// Extracts persisted credentials from the current OAuth session.
     pub fn session_credentials(&self, now_ms: u64) -> Result<Credentials, SdkError> {
+        self.ensure_not_poisoned()?;
         let session = self
             .client
             .oauth()
@@ -958,6 +1012,7 @@ impl SdkMatrix {
         device_id: &DeviceId,
         display_name: &DeviceDisplayName,
     ) -> Result<(), SdkError> {
+        self.ensure_not_poisoned()?;
         let current = self.client.device_id().ok_or(SdkError::NotLoggedIn)?;
         if current.as_str() != device_id.as_str() {
             return Err(SdkError::AccountMismatch);
@@ -989,9 +1044,7 @@ impl SdkMatrix {
         credentials: &Credentials,
         now_ms: u64,
     ) -> Result<Option<Credentials>, SdkError> {
-        if self.is_store_poisoned() {
-            return Err(SdkError::PrivacyPoisonedStore);
-        }
+        self.ensure_not_poisoned()?;
         if !homeserver_matches(&credentials.homeserver, self.homeserver.base_url()) {
             return Err(SdkError::HomeserverMismatch);
         }
@@ -1007,6 +1060,12 @@ impl SdkMatrix {
             .ok_or(SdkError::MalformedSession)?;
         let session: OAuthSession =
             serde_json::from_str(session_json).map_err(|_| SdkError::MalformedSession)?;
+        if session.user.meta.user_id.as_str() != credentials.user_id.as_str()
+            || session.user.meta.device_id.as_str() != credentials.device_id.as_str()
+        {
+            let _ = self.client.logout().await;
+            return Err(SdkError::AccountMismatch);
+        }
         if self.oauth_restore_attempted.swap(true, Ordering::SeqCst) {
             return Err(SdkError::SessionAlreadyRestored);
         }
@@ -1042,12 +1101,12 @@ impl SdkMatrix {
                         let updated = match self.session_credentials(now_ms) {
                             Ok(updated) => updated,
                             Err(error) => {
-                                self.refresh_generation.fetch_add(1, Ordering::SeqCst);
+                                self.record_refresh_outcome(RefreshAttemptOutcome::Invalidated);
                                 return Err(error);
                             }
                         };
                         if !same_credentials_identity(&updated, credentials) {
-                            self.refresh_generation.fetch_add(1, Ordering::SeqCst);
+                            self.record_refresh_outcome(RefreshAttemptOutcome::Invalidated);
                             let _ = self.client.logout().await;
                             return Err(SdkError::AccountMismatch);
                         }
@@ -1055,7 +1114,7 @@ impl SdkMatrix {
                         match self.whoami().await {
                             Ok(whoami) => whoami,
                             Err(error) => {
-                                self.refresh_generation.fetch_add(1, Ordering::SeqCst);
+                                self.record_refresh_outcome(RefreshAttemptOutcome::Invalidated);
                                 return Err(SdkError::RestoreAfterRefresh {
                                     refreshed: Box::new(
                                         refreshed_credentials
@@ -1068,15 +1127,14 @@ impl SdkMatrix {
                         }
                     }
                     Err(error) => {
-                        return Err(match classify_refresh_error(&error) {
+                        let class = classify_refresh_error(&error);
+                        self.record_refresh_outcome(RefreshAttemptOutcome::Failure(class.clone()));
+                        return Err(match class {
                             RefreshClass::Terminal(_) => SdkError::RefreshTerminal,
                             RefreshClass::Transient(_) => SdkError::Network,
                         });
                     }
                 };
-                // Waiters that arrived while this cycle was in progress must
-                // see the completed refresh as current after the lock drops.
-                self.refresh_generation.fetch_add(1, Ordering::SeqCst);
                 // Keep the refresh lock held through final identity
                 // validation, logout, and the return path so a concurrent
                 // refresh cannot rotate the session concurrently and return
@@ -1086,14 +1144,36 @@ impl SdkMatrix {
             }
             Err(error) => return Err(error),
         };
+        let Some(meta) = self.client.session_meta() else {
+            let _ = self.client.logout().await;
+            if refreshed_credentials.is_some() {
+                self.record_refresh_outcome(RefreshAttemptOutcome::Invalidated);
+            }
+            return Err(SdkError::NotLoggedIn);
+        };
+        let session_identity_matches = meta.user_id.as_str() == credentials.user_id.as_str()
+            && meta.device_id.as_str() == credentials.device_id.as_str()
+            && meta.user_id.as_str() == whoami.user_id.as_str()
+            && whoami
+                .device_id
+                .as_ref()
+                .is_some_and(|device| device.as_str() == meta.device_id.as_str());
         if whoami.user_id != credentials.user_id
             || whoami.device_id.as_ref() != Some(&credentials.device_id)
             || whoami.is_guest
+            || !session_identity_matches
         {
             let _ = self.client.logout().await;
+            if refreshed_credentials.is_some() {
+                self.record_refresh_outcome(RefreshAttemptOutcome::Invalidated);
+            }
             return Err(SdkError::AccountMismatch);
         }
         let outcome = if let Some(updated) = refreshed_credentials {
+            self.record_refresh_outcome(RefreshAttemptOutcome::Success(SdkSessionInfo {
+                whoami: whoami.clone(),
+                credentials: updated.clone(),
+            }));
             Ok(Some(updated))
         } else {
             Ok(None)
@@ -1110,9 +1190,16 @@ impl SdkMatrix {
         &self,
         now_ms: u64,
     ) -> Result<Result<SdkSessionInfo, RefreshClass>, SdkError> {
+        self.ensure_not_poisoned()?;
         let observed_generation = self.refresh_generation.load(Ordering::SeqCst);
         let _refresh_guard = self.refresh_lock.lock().await;
-        if self.refresh_generation.load(Ordering::SeqCst) != observed_generation {
+        let current_generation = self.refresh_generation.load(Ordering::SeqCst);
+        if current_generation != observed_generation {
+            match self.cached_refresh_outcome(current_generation) {
+                Some(RefreshAttemptOutcome::Success(info)) => return Ok(Ok(info)),
+                Some(RefreshAttemptOutcome::Failure(class)) => return Ok(Err(class)),
+                Some(RefreshAttemptOutcome::Invalidated) | None => {}
+            }
             let credentials = self.session_credentials(now_ms)?;
             let whoami = match self.whoami().await {
                 Ok(whoami) => whoami,
@@ -1129,31 +1216,39 @@ impl SdkMatrix {
             }));
         }
         match self.client.oauth().refresh_access_token().await {
-            Ok(()) => {
-                let outcome = match self.session_credentials(now_ms) {
-                    Ok(credentials) => match self.whoami().await {
-                        Ok(whoami) => Ok(Ok(SdkSessionInfo {
+            Ok(()) => match self.session_credentials(now_ms) {
+                Ok(credentials) => match self.whoami().await {
+                    Ok(whoami) => {
+                        let info = SdkSessionInfo {
                             whoami,
                             credentials,
-                        })),
-                        Err(error) => {
-                            // The refresh token was already rotated and
-                            // consumed. Surface the new credentials with the
-                            // confirmation failure so the caller can persist
-                            // them instead of dropping the only valid refresh
-                            // token.
-                            Err(SdkError::RestoreAfterRefresh {
-                                refreshed: Box::new(credentials),
-                                source: Box::new(error),
-                            })
-                        }
-                    },
-                    Err(error) => Err(error),
-                };
-                self.refresh_generation.fetch_add(1, Ordering::SeqCst);
-                outcome
+                        };
+                        self.record_refresh_outcome(RefreshAttemptOutcome::Success(info.clone()));
+                        Ok(Ok(info))
+                    }
+                    Err(error) => {
+                        // The refresh token was already rotated and
+                        // consumed. Surface the new credentials with the
+                        // confirmation failure so the caller can persist
+                        // them instead of dropping the only valid refresh
+                        // token.
+                        self.record_refresh_outcome(RefreshAttemptOutcome::Invalidated);
+                        Err(SdkError::RestoreAfterRefresh {
+                            refreshed: Box::new(credentials),
+                            source: Box::new(error),
+                        })
+                    }
+                },
+                Err(error) => {
+                    self.record_refresh_outcome(RefreshAttemptOutcome::Invalidated);
+                    Err(error)
+                }
+            },
+            Err(error) => {
+                let class = classify_refresh_error(&error);
+                self.record_refresh_outcome(RefreshAttemptOutcome::Failure(class.clone()));
+                Ok(Err(class))
             }
-            Err(error) => Ok(Err(classify_refresh_error(&error))),
         }
     }
 
@@ -1166,6 +1261,7 @@ impl SdkMatrix {
         recipient_device: &DeviceId,
         payload: &[u8],
     ) -> Result<crate::signaling::SendFailureMap, SdkError> {
+        self.ensure_not_poisoned()?;
         if payload.len() > crate::signaling::MAX_CONTROL_PAYLOAD {
             return Err(SdkError::Encoding);
         }
@@ -1203,6 +1299,7 @@ impl SdkMatrix {
         envelope: &ProtocolEnvelope,
         now_ms: u64,
     ) -> Result<SendOutcome, SdkError> {
+        self.ensure_not_poisoned()?;
         let recipient = envelope.to.clone();
         let bytes =
             encode_protocol_payload(envelope, &recipient, now_ms).map_err(SignalingError::from)?;
@@ -1227,6 +1324,7 @@ impl SdkMatrix {
         envelope: &EnrollmentEnvelope,
         now_ms: u64,
     ) -> Result<SendOutcome, SdkError> {
+        self.ensure_not_poisoned()?;
         let recipient = DeviceId::parse(envelope.to.as_str())
             .map_err(|_| SignalingError::Reject(RejectReason::MalformedPayload))?;
         let bytes = encode_enrollment_payload(envelope, &recipient, now_ms)
@@ -1261,6 +1359,7 @@ impl SdkMatrix {
     pub async fn subscribe_device_updates(
         &self,
     ) -> Result<matrix_sdk::stream::BoxStream<'static, ()>, SdkError> {
+        self.ensure_not_poisoned()?;
         use matrix_sdk::stream::StreamExt;
         let stream = self
             .client
@@ -1297,9 +1396,7 @@ impl SdkMatrix {
         plan: &SyncSettingsPlan,
     ) -> Result<AllowedSyncSummary, SdkError> {
         let _sync_guard = self.sync_lock.lock().await;
-        if self.is_store_poisoned() {
-            return Err(SdkError::PrivacyPoisonedStore);
-        }
+        self.ensure_not_poisoned()?;
         let settings = filtered_sync_settings(plan)?;
         let response = self
             .client
@@ -1374,6 +1471,7 @@ impl SdkMatrix {
         &self,
         own_user: &UserId,
     ) -> Result<Vec<FetchedDevice>, SdkError> {
+        self.ensure_not_poisoned()?;
         let user = RumaUserId::parse(own_user.as_str())
             .map_err(|_| SdkError::Identity(IdentityError::InvalidUserId))?;
         let _ = self
@@ -1447,6 +1545,7 @@ impl SdkMatrix {
         user: &UserId,
         device_id: &DeviceId,
     ) -> Result<VerificationRequest, SdkError> {
+        self.ensure_not_poisoned()?;
         let user = RumaUserId::parse(user.as_str())
             .map_err(|_| SdkError::Identity(IdentityError::InvalidUserId))?;
         if let Some(own) = self.client.device_id()
@@ -1487,6 +1586,7 @@ impl SdkMatrix {
         &self,
         user: &UserId,
     ) -> Result<VerificationRequest, SdkError> {
+        self.ensure_not_poisoned()?;
         let user = RumaUserId::parse(user.as_str())
             .map_err(|_| SdkError::Identity(IdentityError::InvalidUserId))?;
         let identity = self
@@ -1507,6 +1607,8 @@ impl SdkMatrix {
     /// Authentication rejection is preserved as a typed error so the runtime
     /// can refresh the live OAuth session once before failing closed.
     pub async fn fetch_turn_server(&self) -> Result<TurnServerWire, TurnError> {
+        self.ensure_not_poisoned()
+            .map_err(|error| TurnError::Fetch(error.to_string()))?;
         let response = self
             .client
             .send(get_turn_server_info::v3::Request::new())
@@ -1528,6 +1630,7 @@ impl SdkMatrix {
 
     /// Logs out/revokes the Matrix session.
     pub async fn logout(&self) -> Result<(), SdkError> {
+        self.ensure_not_poisoned()?;
         self.client.logout().await.map_err(map_sdk_error)
     }
 }
@@ -2000,8 +2103,10 @@ async fn complete_oauth_login(
     expected_device: Option<&str>,
     homeserver: &str,
     state_dir: &Path,
+    privacy_poisoned: &AtomicBool,
 ) -> Result<SdkSessionInfo, SdkError> {
     let result = async {
+        ensure_store_not_poisoned(state_dir, privacy_poisoned)?;
         let meta = client.session_meta().ok_or(SdkError::NotLoggedIn)?;
         let whoami = client.whoami().await.map_err(map_http_error)?;
         let whoami_user = whoami.user_id.as_str();
@@ -2020,6 +2125,11 @@ async fn complete_oauth_login(
             return Err(stored_room_content_failure(state_dir));
         }
         let session = client.oauth().full_session().ok_or(SdkError::NotLoggedIn)?;
+        if session.user.meta.user_id.as_str() != whoami_user
+            || whoami_device != Some(session.user.meta.device_id.as_str())
+        {
+            return Err(SdkError::AccountMismatch);
+        }
         let session_json =
             serde_json::to_string(&session).map_err(|_| SdkError::MalformedSession)?;
         let whoami = WhoAmI {
@@ -2039,6 +2149,7 @@ async fn complete_oauth_login(
             oauth_session_json: Some(session_json),
             saved_at_ms: 0,
         };
+        ensure_store_not_poisoned(state_dir, privacy_poisoned)?;
         Ok(SdkSessionInfo {
             whoami,
             credentials,
@@ -2119,6 +2230,7 @@ pub struct SdkDeviceCodeLogin {
     expected_user: Option<UserId>,
     homeserver: String,
     state_dir: PathBuf,
+    privacy_poisoned: Arc<AtomicBool>,
 }
 
 impl SdkDeviceCodeLogin {
@@ -2158,6 +2270,7 @@ impl SdkDeviceCodeLogin {
     /// device through `whoami`. Every post-auth failure performs a best-effort
     /// logout so no server session is leaked.
     pub async fn finish(self) -> Result<SdkSessionInfo, SdkError> {
+        ensure_store_not_poisoned(&self.state_dir, &self.privacy_poisoned)?;
         let expected_device = self.inner.device_id().as_str().to_owned();
         let tokens_before = self.client.session_tokens();
         if let Err(error) = self.inner.finish().await {
@@ -2175,6 +2288,7 @@ impl SdkDeviceCodeLogin {
             Some(&expected_device),
             &self.homeserver,
             &self.state_dir,
+            &self.privacy_poisoned,
         )
         .await
     }
@@ -2191,6 +2305,7 @@ pub struct SdkBrowserPkceLogin {
     expected_device: Option<OwnedDeviceId>,
     homeserver: String,
     state_dir: PathBuf,
+    privacy_poisoned: Arc<AtomicBool>,
 }
 
 fn redacted_authorization_url_for_debug(url: &str) -> String {
@@ -2238,6 +2353,7 @@ impl SdkBrowserPkceLogin {
     /// account/device through `whoami`. Every post-auth failure performs a
     /// best-effort logout so no server session is leaked.
     pub async fn finish(self, redirected: &str) -> Result<SdkSessionInfo, SdkError> {
+        ensure_store_not_poisoned(&self.state_dir, &self.privacy_poisoned)?;
         let url = reqwest::Url::parse(redirected).map_err(|_| SdkError::Encoding)?;
         let tokens_before = self.client.session_tokens();
         if self
@@ -2262,6 +2378,7 @@ impl SdkBrowserPkceLogin {
             expected_device,
             &self.homeserver,
             &self.state_dir,
+            &self.privacy_poisoned,
         )
         .await
     }
@@ -3179,11 +3296,12 @@ mod tests {
             homeserver,
             state_dir: state_dir.clone(),
             device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
-            privacy_poisoned: AtomicBool::new(false),
+            privacy_poisoned: Arc::new(AtomicBool::new(false)),
             oauth_restore_attempted: AtomicBool::new(false),
             refresh_lock: Arc::new(AsyncMutex::new(())),
             sync_lock: Arc::new(AsyncMutex::new(())),
             refresh_generation: Arc::new(AtomicU64::new(0)),
+            refresh_outcome: Arc::new(Mutex::new(None)),
         };
         let credentials = oauth_credentials("test-fixture-access-token", None);
         let error = reopened
@@ -3204,13 +3322,22 @@ mod tests {
     }
 
     fn oauth_session_json(access_token: &str, refresh_token: Option<&str>) -> String {
+        oauth_session_json_with_identity("@alice:example.org", "LOCAL", access_token, refresh_token)
+    }
+
+    fn oauth_session_json_with_identity(
+        user_id: &str,
+        device_id: &str,
+        access_token: &str,
+        refresh_token: Option<&str>,
+    ) -> String {
         use matrix_sdk::authentication::oauth::{ClientId, UserSession};
         let session = OAuthSession {
             client_id: ClientId::new("test-fixture-client".to_owned()),
             user: UserSession {
                 meta: SessionMeta {
-                    user_id: "@alice:example.org".parse().expect("test user id"),
-                    device_id: OwnedDeviceId::from("LOCAL"),
+                    user_id: user_id.parse().expect("test user id"),
+                    device_id: OwnedDeviceId::from(device_id),
                 },
                 tokens: SessionTokens {
                     access_token: access_token.to_owned(),
@@ -3271,11 +3398,12 @@ mod tests {
             homeserver,
             state_dir: state_dir.clone(),
             device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
-            privacy_poisoned: AtomicBool::new(false),
+            privacy_poisoned: Arc::new(AtomicBool::new(false)),
             oauth_restore_attempted: AtomicBool::new(false),
             refresh_lock: Arc::new(AsyncMutex::new(())),
             sync_lock: Arc::new(AsyncMutex::new(())),
             refresh_generation: Arc::new(AtomicU64::new(0)),
+            refresh_outcome: Arc::new(Mutex::new(None)),
         };
         (sdk, SdkTestDir(state_dir))
     }
@@ -3740,11 +3868,12 @@ mod tests {
             homeserver,
             state_dir: state_dir.clone(),
             device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
-            privacy_poisoned: AtomicBool::new(false),
+            privacy_poisoned: Arc::new(AtomicBool::new(false)),
             oauth_restore_attempted: AtomicBool::new(false),
             refresh_lock: Arc::new(AsyncMutex::new(())),
             sync_lock: Arc::new(AsyncMutex::new(())),
             refresh_generation: Arc::new(AtomicU64::new(0)),
+            refresh_outcome: Arc::new(Mutex::new(None)),
         };
         LocalSdkHarness {
             sdk,
@@ -4081,6 +4210,195 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn poisoned_marked_store_blocks_live_operations_without_http() {
+        let harness = local_sdk_harness(sync_response_with_event("batch-poison-live", false)).await;
+        harness
+            .sdk
+            .mark_store_poisoned()
+            .expect("mark store poisoned");
+        let before = harness.server.requests().len();
+        let own = DeviceId::parse("LOCAL").unwrap();
+        let other = DeviceId::parse("OTHER").unwrap();
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let name = DeviceDisplayName::parse("mxcat@laptop").unwrap();
+        let plan = SyncSettingsPlan::filtered();
+
+        assert!(matches!(
+            harness.sdk.whoami().await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness.sdk.auth_metadata().await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness.sdk.confirm_identity(Some(&user), Some(&own)).await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness.sdk.session_credentials(1),
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness.sdk.set_own_device_display_name(&own, &name).await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness
+                .sdk
+                .send_encrypted_custom(EVENT_TYPE_SIGNAL, &user, &other, b"{}")
+                .await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness.sdk.fetch_device_directory(&user).await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness
+                .sdk
+                .request_device_sas_verification(&user, &other)
+                .await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness.sdk.request_user_sas_verification(&user).await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness.sdk.refresh_oauth_session_async(2).await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness.sdk.sync_once_with_plan(&plan).await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness.sdk.fetch_turn_server().await,
+            Err(TurnError::Fetch(_))
+        ));
+        assert!(matches!(
+            harness.sdk.logout().await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness.sdk.subscribe_device_updates().await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness.sdk.start_device_code_login(None).await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness
+                .sdk
+                .start_browser_pkce_login("https://app.example.org/callback", None, None)
+                .await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert_eq!(
+            harness.server.requests().len(),
+            before,
+            "poisoned live methods must issue no HTTP requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn poisoned_login_handles_refuse_finish_without_http() {
+        let server = ScriptedMockServer::start(Vec::new());
+        let (device_sdk, _device_temp) = fresh_local_sdk(server.addr).await;
+        let device_login = device_sdk
+            .start_device_code_login(None)
+            .await
+            .expect("device-code login starts");
+        device_sdk
+            .mark_store_poisoned()
+            .expect("persist poison marker");
+        let before = server.requests().len();
+        let error = match device_login.finish().await {
+            Err(error) => error,
+            Ok(_) => panic!("poisoned device-code login finish must fail"),
+        };
+        assert!(matches!(error, SdkError::PrivacyPoisonedStore));
+        assert_eq!(
+            server.requests().len(),
+            before,
+            "poisoned device-code login finish must issue no HTTP requests"
+        );
+
+        let (browser_sdk, _browser_temp) = fresh_local_sdk(server.addr).await;
+        let browser_login = browser_sdk
+            .start_browser_pkce_login("https://app.example.org/callback", None, None)
+            .await
+            .expect("browser PKCE login starts");
+        let auth_url = reqwest::Url::parse(browser_login.url()).expect("authorization URL");
+        let state = auth_url
+            .query_pairs()
+            .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+            .expect("state query parameter");
+        browser_sdk
+            .mark_store_poisoned()
+            .expect("persist poison marker");
+        let before = server.requests().len();
+        let redirect =
+            format!("https://app.example.org/callback?code=test-fixture-auth-code&state={state}");
+        let error = match browser_login.finish(&redirect).await {
+            Err(error) => error,
+            Ok(_) => panic!("poisoned browser login finish must fail"),
+        };
+        assert!(matches!(error, SdkError::PrivacyPoisonedStore));
+        assert_eq!(
+            server.requests().len(),
+            before,
+            "poisoned browser login finish must issue no HTTP requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_privacy_violation_poisons_live_operations() {
+        let harness = local_sdk_harness(sync_response_with_event("batch-poison-sync", true)).await;
+        let error = harness
+            .sdk
+            .sync_once_with_plan(&SyncSettingsPlan::filtered())
+            .await
+            .expect_err("hostile room must poison during sync");
+        assert!(matches!(
+            error,
+            SdkError::Privacy(PrivacyViolation::RoomContent)
+        ));
+        let before = harness.server.requests().len();
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let other = DeviceId::parse("OTHER").unwrap();
+        let own = DeviceId::parse("LOCAL").unwrap();
+        let name = DeviceDisplayName::parse("mxcat@laptop").unwrap();
+
+        assert!(matches!(
+            harness
+                .sdk
+                .send_encrypted_custom(EVENT_TYPE_SIGNAL, &user, &other, b"{}")
+                .await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness.sdk.fetch_device_directory(&user).await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert!(matches!(
+            harness.sdk.fetch_turn_server().await,
+            Err(TurnError::Fetch(_))
+        ));
+        assert!(matches!(
+            harness.sdk.set_own_device_display_name(&own, &name).await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        assert_eq!(
+            harness.server.requests().len(),
+            before,
+            "sync-poisoned live methods must issue no HTTP requests"
+        );
+    }
+
+    #[tokio::test]
     async fn sdk_device_display_name_requires_a_logged_in_session() {
         let base = std::env::temp_dir().join(format!(
             "mxcat-sdk-rename-login-test-{}-{}",
@@ -4129,6 +4447,7 @@ mod tests {
             expected_device: None,
             homeserver: sdk.homeserver.base_url().to_owned(),
             state_dir: base.clone(),
+            privacy_poisoned: Arc::clone(&sdk.privacy_poisoned),
         };
         let debug = format!("{login:?}");
         assert!(debug.contains("SdkBrowserPkceLogin"));
@@ -4753,6 +5072,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sdk_restore_rejects_oauth_session_identity_mismatch_and_logs_out() {
+        let server = ScriptedMockServer::start(vec![(
+            200,
+            r#"{"user_id":"@alice:example.org","device_id":"LOCAL","is_guest":false}"#.to_owned(),
+        )]);
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let mut credentials = oauth_credentials(
+            "test-fixture-access-token",
+            Some("test-fixture-refresh-token"),
+        );
+        credentials.oauth_session_json = Some(oauth_session_json_with_identity(
+            "@alice:example.org",
+            "LOCAL-B",
+            "test-fixture-access-token",
+            Some("test-fixture-refresh-token"),
+        ));
+        let error = sdk
+            .restore_oauth_session(&credentials, 1)
+            .await
+            .expect_err("OAuth session metadata for another device must be rejected");
+        assert!(
+            matches!(error, SdkError::AccountMismatch),
+            "unexpected error: {error:?}"
+        );
+        assert!(
+            sdk.client.session_meta().is_none(),
+            "mismatched OAuth session metadata must not be restored"
+        );
+        assert!(
+            sdk.client.session_tokens().is_none(),
+            "mismatched OAuth session must not install tokens"
+        );
+        assert!(
+            server.requests().is_empty(),
+            "mismatched OAuth session metadata must be rejected before any HTTP request"
+        );
+    }
+
+    #[tokio::test]
     async fn sdk_restore_rejects_mismatched_homeserver_before_any_request() {
         // The configured server would reject the access token (401), forcing
         // a refresh if the credentials were sent to the wrong homeserver.
@@ -4805,6 +5163,7 @@ mod tests {
         valid_refresh: String,
         token_exchanges: usize,
         delay_refresh_whoami: bool,
+        fail_first_exchange: bool,
     }
 
     struct RotatingRefreshServer {
@@ -4813,10 +5172,20 @@ mod tests {
         handle: Option<std::thread::JoinHandle<()>>,
         state: Arc<Mutex<RotatingRefreshState>>,
         first_refresh_whoami: Arc<tokio::sync::Notify>,
+        first_failure_started: Arc<tokio::sync::Notify>,
+        first_failure_release: Arc<(Mutex<bool>, std::sync::Condvar)>,
     }
 
     impl RotatingRefreshServer {
         fn start() -> Self {
+            Self::start_inner(false)
+        }
+
+        fn start_with_first_exchange_failure() -> Self {
+            Self::start_inner(true)
+        }
+
+        fn start_inner(fail_first_exchange: bool) -> Self {
             let listener = std::net::TcpListener::bind("127.0.0.1:0")
                 .expect("bind rotating refresh mock server");
             listener
@@ -4828,13 +5197,18 @@ mod tests {
                 valid_refresh: "test-fixture-old-refresh".to_owned(),
                 token_exchanges: 0,
                 delay_refresh_whoami: false,
+                fail_first_exchange,
             }));
             let cond = Arc::new(std::sync::Condvar::new());
             let first_refresh_whoami = Arc::new(tokio::sync::Notify::new());
+            let first_failure_started = Arc::new(tokio::sync::Notify::new());
+            let first_failure_release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
             let thread_stop = Arc::clone(&stop);
             let thread_state = Arc::clone(&state);
             let thread_cond = Arc::clone(&cond);
             let thread_notify = Arc::clone(&first_refresh_whoami);
+            let thread_failure_started = Arc::clone(&first_failure_started);
+            let thread_failure_release = Arc::clone(&first_failure_release);
             let handle = std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
@@ -4842,9 +5216,17 @@ mod tests {
                             let state = Arc::clone(&thread_state);
                             let cond = Arc::clone(&thread_cond);
                             let notify = Arc::clone(&thread_notify);
+                            let failure_started = Arc::clone(&thread_failure_started);
+                            let failure_release = Arc::clone(&thread_failure_release);
                             std::thread::spawn(move || {
                                 serve_rotating_refresh_request(
-                                    stream, addr, &state, &cond, &notify,
+                                    stream,
+                                    addr,
+                                    &state,
+                                    &cond,
+                                    &notify,
+                                    &failure_started,
+                                    &failure_release,
                                 );
                             });
                         }
@@ -4861,6 +5243,8 @@ mod tests {
                 handle: Some(handle),
                 state,
                 first_refresh_whoami,
+                first_failure_started,
+                first_failure_release,
             }
         }
 
@@ -4871,10 +5255,23 @@ mod tests {
         fn token_exchanges(&self) -> usize {
             self.state.lock().unwrap().token_exchanges
         }
+
+        async fn wait_first_failure_exchange_started(&self) {
+            self.first_failure_started.notified().await;
+        }
+
+        fn release_first_failure_exchange(&self) {
+            let (released, cond) = &*self.first_failure_release;
+            *released.lock().unwrap() = true;
+            cond.notify_all();
+        }
     }
 
     impl Drop for RotatingRefreshServer {
         fn drop(&mut self) {
+            let (released, cond) = &*self.first_failure_release;
+            *released.lock().unwrap() = true;
+            cond.notify_all();
             self.stop.store(true, Ordering::SeqCst);
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
@@ -4888,6 +5285,8 @@ mod tests {
         state: &Mutex<RotatingRefreshState>,
         cond: &std::sync::Condvar,
         first_refresh_whoami: &tokio::sync::Notify,
+        first_failure_started: &tokio::sync::Notify,
+        first_failure_release: &(Mutex<bool>, std::sync::Condvar),
     ) {
         use std::io::Read;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -5008,20 +5407,34 @@ mod tests {
                 let access_token = format!("test-fixture-access-{generation}");
                 let refresh_token = format!("test-fixture-refresh-{generation}");
                 guard.valid_refresh = refresh_token.clone();
-                if generation == 1 {
+                let fail_exchange = generation == 1 && guard.fail_first_exchange;
+                if fail_exchange {
+                    guard.fail_first_exchange = false;
+                } else if generation == 1 {
                     guard.delay_refresh_whoami = true;
                 }
                 cond.notify_all();
-                (
-                    200,
-                    serde_json::json!({
-                        "access_token": access_token,
-                        "token_type": "Bearer",
-                        "expires_in": 3600,
-                        "refresh_token": refresh_token
-                    })
-                    .to_string(),
-                )
+                drop(guard);
+                if fail_exchange {
+                    first_failure_started.notify_one();
+                    let (released, release_cond) = first_failure_release;
+                    let mut released = released.lock().unwrap();
+                    while !*released {
+                        released = release_cond.wait(released).unwrap();
+                    }
+                    (503, r#"{"error":"temporarily_unavailable"}"#.to_owned())
+                } else {
+                    (
+                        200,
+                        serde_json::json!({
+                            "access_token": access_token,
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                            "refresh_token": refresh_token
+                        })
+                        .to_string(),
+                    )
+                }
             }
         } else {
             (200, "{}".to_owned())
@@ -5160,6 +5573,57 @@ mod tests {
             server.token_exchanges(),
             1,
             "concurrent refresh waiters should share one token exchange"
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_concurrent_refresh_failure_is_shared_without_second_exchange() {
+        let server = RotatingRefreshServer::start_with_first_exchange_failure();
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let credentials =
+            oauth_credentials("test-fixture-old-access", Some("test-fixture-old-refresh"));
+        sdk.restore_oauth_session(&credentials, 1)
+            .await
+            .expect("restore succeeds");
+        let barrier = tokio::sync::Barrier::new(2);
+        let first = async {
+            barrier.wait().await;
+            sdk.refresh_oauth_session_async(2).await
+        };
+        let second = async {
+            barrier.wait().await;
+            sdk.refresh_oauth_session_async(3).await
+        };
+        let releaser = async {
+            server.wait_first_failure_exchange_started().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            server.release_first_failure_exchange();
+        };
+        let (first, second, ()) = tokio::join!(first, second, releaser);
+        let first = match first.expect("first refresh call outer result") {
+            Err(error) => error,
+            Ok(_) => panic!("first refresh must fail transiently"),
+        };
+        let second = match second.expect("second refresh call outer result") {
+            Err(error) => error,
+            Ok(_) => panic!("second refresh must fail transiently"),
+        };
+        assert_eq!(
+            first, second,
+            "concurrent waiters must receive the same cached refresh failure"
+        );
+        assert!(
+            matches!(first, RefreshClass::Transient(_)),
+            "unexpected refresh failure class: {first:?}"
+        );
+        assert_eq!(
+            server.token_exchanges(),
+            1,
+            "concurrent waiter must not re-exchange the rotated refresh token"
+        );
+        assert_ne!(
+            server.valid_refresh_token().as_str(),
+            "test-fixture-old-refresh"
         );
     }
 

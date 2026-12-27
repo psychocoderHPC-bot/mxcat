@@ -2449,6 +2449,7 @@ async fn run_foreground(
     };
 
     let mut waiting_for_queued_terminal = false;
+    let mut queued_terminal_deadline: Option<tokio::time::Instant> = None;
     let attached = match with_cancel(client::attach(client, &job), cancel).await {
         Some(Ok(_)) => true,
         Some(Err(error)) if error.code == "NOT_FOUND" => {
@@ -2457,6 +2458,7 @@ async fn run_foreground(
             // owner connection. Wait briefly for that queued outcome instead
             // of hanging forever on a job that has truly disappeared.
             waiting_for_queued_terminal = true;
+            queued_terminal_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
             false
         }
         Some(Err(error)) => {
@@ -2476,8 +2478,12 @@ async fn run_foreground(
             () = cancel.cancelled() => {
                 return interrupt_foreground(client, &job, attached, &kind, output).await;
             }
-            event = client.next_event() => event,
-            () = tokio::time::sleep(Duration::from_secs(2)), if waiting_for_queued_terminal => {
+            () = async {
+                match queued_terminal_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 let event = ErrorEvent::new(
                     "DAEMON_FAILURE",
                     format!("job {job} ended before attach; terminal status is unavailable"),
@@ -2487,9 +2493,11 @@ async fn run_foreground(
                 );
                 return write_stderr_error(output, &event);
             }
+            event = client.next_event() => event,
         };
         if waiting_for_queued_terminal && let Ok(IpcEvent::JobEnded { .. }) = &next {
             waiting_for_queued_terminal = false;
+            queued_terminal_deadline = None;
         }
 
         match next {

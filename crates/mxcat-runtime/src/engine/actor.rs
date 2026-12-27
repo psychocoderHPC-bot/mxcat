@@ -436,6 +436,8 @@ struct GrantParams {
 
 struct SessionEntry {
     generation: CoreGeneration,
+    cancel: CancellationToken,
+    pending_totp_denial: Arc<Mutex<Option<String>>>,
     service: core::ServiceName,
     peer: core::DeviceId,
     peer_fingerprint: String,
@@ -460,6 +462,19 @@ struct SessionEntry {
     turn_expires_at_ms: Option<u64>,
     turn_refresh_pending: bool,
     lease_expiry: Option<Arc<LeaseDeadlineGuard>>,
+}
+
+impl SessionEntry {
+    /// Cancel the session driver and ask it to close through its command
+    /// channel when there is room. The token is the non-dropping signal used
+    /// by drivers so teardown works even when the bounded command queue is
+    /// full.
+    fn cancel_driver(&self) {
+        self.cancel.cancel();
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.try_send(SessionCmd::Close);
+        }
+    }
 }
 
 struct PendingDiscovery {
@@ -497,6 +512,17 @@ struct ListenerInit {
     ice: core::IcePolicy,
     network_consent: bool,
     events: JobEventSender,
+    pending_totp_denial: Arc<Mutex<Option<String>>>,
+}
+
+fn record_pending_totp_denial(slot: &Mutex<Option<String>>, challenge: &str) {
+    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(challenge.to_owned());
+}
+
+fn take_pending_totp_denial(slot: &Mutex<Option<String>>) -> Option<String> {
+    slot.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
 }
 
 /// Lock-free suspend-aware deadline guard shared with TCP session tasks.
@@ -1059,9 +1085,7 @@ impl Actor {
             }
             ActorMsg::ConnectorPrepareFailed { session_id, error } => {
                 if let Some(entry) = self.sessions.remove(&session_id) {
-                    if let Some(tx) = entry.cmd_tx {
-                        let _ = tx.try_send(SessionCmd::Close);
-                    }
+                    entry.cancel_driver();
                     self.finish_job(&entry.daemon_job_id, Err(error));
                 }
             }
@@ -1674,8 +1698,8 @@ impl Actor {
         self.totp_pending.remove(session_id);
         self.totp_connector_responded.remove(session_id);
         let entry = self.sessions.remove(session_id)?;
-        if send_close && let Some(tx) = &entry.cmd_tx {
-            let _ = tx.try_send(SessionCmd::Close);
+        if send_close {
+            entry.cancel_driver();
         }
         if entry.totp_protected
             && let Some(authorizer) = self.totp_authorizers.get_mut(&entry.service)
@@ -1761,9 +1785,15 @@ impl Actor {
         }
         if let Some(challenge) = challenge_for_msg
             && let Some(entry) = self.sessions.get(session_id)
-            && let Some(tx) = &entry.cmd_tx
         {
-            let _ = tx.try_send(SessionCmd::TotpDenied { challenge });
+            // Keep the denial out-of-band as well: the bounded command queue
+            // may be full (for example with ICE candidates), and the driver
+            // must still send AUTH_DENIED before closing the peer after the
+            // cancellation token fires.
+            record_pending_totp_denial(&entry.pending_totp_denial, &challenge);
+            if let Some(tx) = &entry.cmd_tx {
+                let _ = tx.try_send(SessionCmd::TotpDenied { challenge });
+            }
         }
         match self.machine.admission_state(session_id) {
             Some(core::AdmissionState::Authorizing) => {
@@ -1937,9 +1967,7 @@ impl Actor {
                             None,
                         );
                         if let Some(entry) = self.sessions.remove(&session_id) {
-                            if let Some(tx) = entry.cmd_tx {
-                                let _ = tx.try_send(SessionCmd::Close);
-                            }
+                            entry.cancel_driver();
                             if entry.totp_protected
                                 && let Some(authorizer) =
                                     self.totp_authorizers.get_mut(&entry.service)
@@ -2472,10 +2500,8 @@ impl Actor {
         }
         let sessions: Vec<CoreSessionId> = self.sessions.keys().cloned().collect();
         for session_id in sessions {
-            if let Some(entry) = self.sessions.remove(&session_id)
-                && let Some(tx) = entry.cmd_tx
-            {
-                let _ = tx.try_send(SessionCmd::Close);
+            if let Some(entry) = self.sessions.remove(&session_id) {
+                entry.cancel_driver();
             }
         }
         let job_ids: Vec<String> = self.jobs.keys().cloned().collect();
@@ -2807,10 +2833,8 @@ impl Actor {
                         .map(|(id, _)| id.clone())
                         .collect();
                     for session_id in sessions {
-                        if let Some(entry) = self.sessions.remove(&session_id)
-                            && let Some(tx) = entry.cmd_tx
-                        {
-                            let _ = tx.try_send(SessionCmd::Close);
+                        if let Some(entry) = self.sessions.remove(&session_id) {
+                            entry.cancel_driver();
                         }
                     }
                     self.finish_job(daemon_job_id, Ok(()));
@@ -2845,10 +2869,8 @@ impl Actor {
             .collect();
         for (session_id, role, job_id) in affected {
             if role == SessionRoleKind::Connector {
-                if let Some(entry) = self.sessions.remove(&session_id)
-                    && let Some(tx) = entry.cmd_tx
-                {
-                    let _ = tx.try_send(SessionCmd::Close);
+                if let Some(entry) = self.sessions.remove(&session_id) {
+                    entry.cancel_driver();
                 }
                 self.finish_job(
                     &job_id,
@@ -3192,9 +3214,7 @@ impl Actor {
                 self.totp_connector_responded.remove(&session_id);
                 self.clear_connector_prompts_for_session(&session_id);
                 if let Some(entry) = self.sessions.remove(&session_id) {
-                    if let Some(tx) = entry.cmd_tx {
-                        let _ = tx.try_send(SessionCmd::Close);
-                    }
+                    entry.cancel_driver();
                     if entry.totp_protected
                         && let Some(authorizer) = self.totp_authorizers.get_mut(&entry.service)
                     {
@@ -3216,9 +3236,7 @@ impl Actor {
                 self.totp_connector_responded.remove(&session_id);
                 self.clear_connector_prompts_for_session(&session_id);
                 if let Some(entry) = self.sessions.remove(&session_id) {
-                    if let Some(tx) = entry.cmd_tx {
-                        let _ = tx.try_send(SessionCmd::Close);
-                    }
+                    entry.cancel_driver();
                     if entry.totp_protected
                         && let Some(authorizer) = self.totp_authorizers.get_mut(&entry.service)
                     {
@@ -3439,10 +3457,13 @@ impl Actor {
                 "duplicate reserve for live session; resending grant without replacing state"
             );
         } else {
+            let session_cancel = self.shutdown.child_token();
             self.sessions.insert(
                 session_id.clone(),
                 SessionEntry {
                     generation,
+                    cancel: session_cancel,
+                    pending_totp_denial: Arc::new(Mutex::new(None)),
                     service,
                     peer: peer.clone(),
                     peer_fingerprint,
@@ -3577,10 +3598,13 @@ impl Actor {
         let totp_protected = params.authorization_method.is_totp_v1();
         let authorization_method = params.authorization_method.clone();
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let session_cancel = self.shutdown.child_token();
         self.sessions.insert(
             session_id.clone(),
             SessionEntry {
                 generation,
+                cancel: session_cancel.clone(),
+                pending_totp_denial: Arc::new(Mutex::new(None)),
                 service: service.clone(),
                 peer: peer.clone(),
                 peer_fingerprint: self.peer_fingerprint(&peer),
@@ -3630,7 +3654,7 @@ impl Actor {
             self.backend.clone(),
             self.rtc.clone(),
             self.tx.clone(),
-            self.shutdown.child_token(),
+            session_cancel,
             self.clock.clone(),
             self.monotonic_clock.clone(),
             init,
@@ -4705,10 +4729,8 @@ impl Actor {
             entry.path = Some(path);
         }
         let Some(peer_verified) = self.verified_peer_for(&peer, &fingerprint) else {
-            if let Some(entry) = self.sessions.remove(&session_id)
-                && let Some(tx) = entry.cmd_tx
-            {
-                let _ = tx.try_send(SessionCmd::Close);
+            if let Some(entry) = self.sessions.remove(&session_id) {
+                entry.cancel_driver();
             }
             self.finish_job(
                 &daemon_job_id,
@@ -4717,10 +4739,8 @@ impl Actor {
             return;
         };
         if !peer_verified.is_approved() {
-            if let Some(entry) = self.sessions.remove(&session_id)
-                && let Some(tx) = entry.cmd_tx
-            {
-                let _ = tx.try_send(SessionCmd::Close);
+            if let Some(entry) = self.sessions.remove(&session_id) {
+                entry.cancel_driver();
             }
             self.finish_job(
                 &daemon_job_id,
@@ -4781,10 +4801,8 @@ impl Actor {
             match prepare_bind(&connect_bind, &allowed_sources, offered, &OsInterfaceLookup) {
                 Ok(effective) => effective,
                 Err(error) => {
-                    if let Some(entry) = self.sessions.remove(&session_id)
-                        && let Some(tx) = entry.cmd_tx
-                    {
-                        let _ = tx.try_send(SessionCmd::Close);
+                    if let Some(entry) = self.sessions.remove(&session_id) {
+                        entry.cancel_driver();
                     }
                     self.finish_job(&daemon_job_id, Err(IpcError::from_tcp(&error)));
                     return;
@@ -4792,10 +4810,8 @@ impl Actor {
             };
         if let Some(warning) = effective.lan_sharing_warning() {
             let Some(events) = self.jobs.get(&daemon_job_id).map(|job| job.events.clone()) else {
-                if let Some(entry) = self.sessions.remove(&session_id)
-                    && let Some(tx) = entry.cmd_tx
-                {
-                    let _ = tx.try_send(SessionCmd::Close);
+                if let Some(entry) = self.sessions.remove(&session_id) {
+                    entry.cancel_driver();
                 }
                 return;
             };
@@ -4813,14 +4829,17 @@ impl Actor {
                 .sessions
                 .get(&session_id)
                 .and_then(|entry| entry.cmd_tx.clone());
+            let session_cancel = self
+                .sessions
+                .get(&session_id)
+                .map(|entry| entry.cancel.clone())
+                .unwrap_or_default();
             let warning_rx =
                 match events.lan_warning(&effective.effective_bind_description(), &warning) {
                     Ok(receiver) => receiver,
                     Err(detail) => {
-                        if let Some(entry) = self.sessions.remove(&session_id)
-                            && let Some(tx) = entry.cmd_tx
-                        {
-                            let _ = tx.try_send(SessionCmd::Close);
+                        if let Some(entry) = self.sessions.remove(&session_id) {
+                            entry.cancel_driver();
                         }
                         self.finish_job(
                             &daemon_job_id,
@@ -4834,6 +4853,7 @@ impl Actor {
             tokio::spawn(async move {
                 let acknowledged = tokio::select! {
                     biased;
+                    () = session_cancel.cancelled() => return,
                     () = cancel.cancelled() => return,
                     result = tokio::time::timeout(handshake_timeout, warning_rx) => {
                         result.is_ok_and(|result| result.is_ok())
@@ -4849,6 +4869,9 @@ impl Actor {
                             .to_ipc_error(),
                         })
                         .await;
+                    return;
+                }
+                if session_cancel.is_cancelled() {
                     return;
                 }
                 let bound = match bind_tcp_listener(&effective) {
@@ -4875,6 +4898,9 @@ impl Actor {
                         return;
                     }
                 };
+                if session_cancel.is_cancelled() {
+                    return;
+                }
                 let Some(cmd_tx) = cmd_tx else {
                     let _ = actor_tx
                         .send(ActorMsg::ConnectorPrepareFailed {
@@ -4887,16 +4913,19 @@ impl Actor {
                         .await;
                     return;
                 };
-                let sent = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    cmd_tx.send(SessionCmd::ConnectorReady {
-                        auth: auth_capability,
-                        listener,
-                        config: session_config(),
-                        daemon_budget: Arc::clone(&daemon_queue_budget),
-                    }),
-                )
-                .await;
+                let sent = tokio::select! {
+                    biased;
+                    () = session_cancel.cancelled() => return,
+                    sent = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        cmd_tx.send(SessionCmd::ConnectorReady {
+                            auth: auth_capability,
+                            listener,
+                            config: session_config(),
+                            daemon_budget: Arc::clone(&daemon_queue_budget),
+                        }),
+                    ) => sent,
+                };
                 if !sent.is_ok_and(|result| result.is_ok()) {
                     let _ = actor_tx
                         .send(ActorMsg::ConnectorPrepareFailed {
@@ -4914,10 +4943,8 @@ impl Actor {
         let bound = match bind_tcp_listener(&effective) {
             Ok(bound) => bound,
             Err(error) => {
-                if let Some(entry) = self.sessions.remove(&session_id)
-                    && let Some(tx) = entry.cmd_tx
-                {
-                    let _ = tx.try_send(SessionCmd::Close);
+                if let Some(entry) = self.sessions.remove(&session_id) {
+                    entry.cancel_driver();
                 }
                 self.finish_job(&daemon_job_id, Err(IpcError::from_tcp(&error)));
                 return;
@@ -4926,10 +4953,8 @@ impl Actor {
         let listener = match ConnectorListener::from_bound(bound) {
             Ok(listener) => listener,
             Err(error) => {
-                if let Some(entry) = self.sessions.remove(&session_id)
-                    && let Some(tx) = entry.cmd_tx
-                {
-                    let _ = tx.try_send(SessionCmd::Close);
+                if let Some(entry) = self.sessions.remove(&session_id) {
+                    entry.cancel_driver();
                 }
                 self.finish_job(&daemon_job_id, Err(IpcError::from_tcp(&error)));
                 return;
@@ -5618,12 +5643,21 @@ impl Actor {
             return;
         };
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
-        let pending_candidates = if let Some(entry) = self.sessions.get_mut(&session_id) {
-            entry.cmd_tx = Some(cmd_tx.clone());
-            std::mem::take(&mut entry.pending_remote_candidates)
-        } else {
-            Vec::new()
-        };
+        let (pending_candidates, session_cancel, pending_totp_denial) =
+            if let Some(entry) = self.sessions.get_mut(&session_id) {
+                entry.cmd_tx = Some(cmd_tx.clone());
+                (
+                    std::mem::take(&mut entry.pending_remote_candidates),
+                    entry.cancel.clone(),
+                    Arc::clone(&entry.pending_totp_denial),
+                )
+            } else {
+                (
+                    Vec::new(),
+                    self.shutdown.child_token(),
+                    Arc::new(Mutex::new(None)),
+                )
+            };
         if !pending_candidates.is_empty() {
             let candidate_count = pending_candidates.len();
             match cmd_tx.try_send(SessionCmd::RemoteCandidates {
@@ -5657,12 +5691,13 @@ impl Actor {
             ice,
             network_consent,
             events,
+            pending_totp_denial,
         };
         spawn_listener_driver(
             self.backend.clone(),
             self.rtc.clone(),
             self.tx.clone(),
-            self.shutdown.child_token(),
+            session_cancel,
             self.clock.clone(),
             self.monotonic_clock.clone(),
             init,
@@ -5878,9 +5913,7 @@ impl Actor {
             }
             SessionRoleKind::Connector => {
                 if let Some(entry) = self.sessions.remove(&session_id) {
-                    if let Some(tx) = entry.cmd_tx {
-                        let _ = tx.try_send(SessionCmd::Close);
-                    }
+                    entry.cancel_driver();
                     self.finish_job(
                         &entry.daemon_job_id,
                         Err(EngineError::Negotiation("session closed by peer".into())
@@ -8435,6 +8468,10 @@ async fn run_connector_driver(
         }
     };
     let _ = ready;
+    if cancel.is_cancelled() {
+        let _ = peer.close().await;
+        return;
+    }
     let lease_timeout_ms = duration_millis_saturating(init.lease_timeout);
     let expiry = Arc::new(LeaseDeadlineGuard::new(
         monotonic_clock.clone(),
@@ -8491,6 +8528,14 @@ async fn run_connector_driver(
                     () = cancel.cancelled() => break,
                     command = cmd_rx.recv() => match command {
                         Some(SessionCmd::ConnectorReady { auth, listener, config, daemon_budget }) => {
+                            if cancel.is_cancelled() {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    generation = generation.get(),
+                                    "ignoring queued ConnectorReady after session cancellation"
+                                );
+                                break;
+                            }
                             let transport: Arc<dyn mxcat_tcp::StreamTransport> =
                                 Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
                             let options = ConnectorOptions::new(config)
@@ -8506,6 +8551,15 @@ async fn run_connector_driver(
                                 options,
                             ) {
                                 Ok(session) => {
+                                    if cancel.is_cancelled() {
+                                        session.shutdown().await;
+                                        tracing::debug!(
+                                            session_id = %session_id,
+                                            generation = generation.get(),
+                                            "discarding connector session after cancellation"
+                                        );
+                                        break;
+                                    }
                                     let local_addr = session.local_addr();
                                     let session = Arc::new(session);
                                     tcp_session = Some(session.clone());
@@ -8737,6 +8791,28 @@ fn spawn_listener_driver(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn send_totp_denial(
+    control: &Arc<dyn super::rtc::RtcChannel>,
+    session_id: &CoreSessionId,
+    challenge: &str,
+) {
+    let sent = match ControlMessage::auth_denied(session_id, challenge) {
+        Ok(message) => send_control(control, &message).await.is_ok(),
+        Err(_) => false,
+    };
+    if sent {
+        // Keep the transport open until the connector closes it after
+        // observing AUTH_DENIED, so a close cannot race ahead of the denial
+        // and surface as a generic negotiation failure. Bound the wait for
+        // stuck peers.
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Ok(Some(_)) = control.recv().await {}
+        })
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_listener_driver(
     backend: SharedBackend,
     rtc: SharedRtcBackend,
@@ -8751,6 +8827,7 @@ async fn run_listener_driver(
     let cancel = shutdown.child_token();
     let session_id = init.session_id.clone();
     let generation = init.generation;
+    let pending_totp_denial = Arc::clone(&init.pending_totp_denial);
     let _lifecycle = DriverLifecycle {
         session_id: session_id.clone(),
         generation,
@@ -9324,6 +9401,17 @@ async fn run_listener_driver(
                     generation = generation.get(),
                     "session cancelled while waiting for listener authorization"
                 );
+                let denial = take_pending_totp_denial(&pending_totp_denial).or_else(|| {
+                    while let Ok(command) = cmd_rx.try_recv() {
+                        if let SessionCmd::TotpDenied { challenge } = command {
+                            return Some(challenge);
+                        }
+                    }
+                    None
+                });
+                if let Some(challenge) = denial {
+                    send_totp_denial(&control, &session_id, &challenge).await;
+                }
                 let _ = peer.close().await;
                 return;
             }
@@ -9339,6 +9427,15 @@ async fn run_listener_driver(
                     expiry,
                     daemon_budget,
                 }) => {
+                    if cancel.is_cancelled() {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            "ignoring queued ListenerReady after session cancellation"
+                        );
+                        let _ = peer.close().await;
+                        return;
+                    }
                     tracing::debug!(
                         session_id = %session_id,
                         generation = generation.get(),
@@ -9395,11 +9492,9 @@ async fn run_listener_driver(
                     }
                 }
                 Some(SessionCmd::TotpDenied { challenge }) => {
-                    if let Ok(message) =
-                        ControlMessage::auth_denied(&session_id, &challenge)
-                    {
-                        let _ = send_control(&control, &message).await;
-                    }
+                    let challenge = take_pending_totp_denial(&pending_totp_denial)
+                        .unwrap_or(challenge);
+                    send_totp_denial(&control, &session_id, &challenge).await;
                     let _ = peer.close().await;
                     return;
                 }
@@ -9546,6 +9641,10 @@ async fn run_listener_driver(
         expiry,
         daemon_budget,
     ) = listener_ready;
+    if cancel.is_cancelled() {
+        let _ = peer.close().await;
+        return;
+    }
     let ready =
         match ControlMessage::ready(&session_id, generation, max_streams, initial_receive_credit) {
             Ok(ready) => ready,
@@ -9613,6 +9712,10 @@ async fn run_listener_driver(
                 expires_at_ms: turn.lease.expires_at_ms,
             })
             .await;
+    }
+    if cancel.is_cancelled() {
+        let _ = peer.close().await;
+        return;
     }
     let stats = Arc::new(StreamByteStats::default());
     let transport: Arc<dyn mxcat_tcp::StreamTransport> =

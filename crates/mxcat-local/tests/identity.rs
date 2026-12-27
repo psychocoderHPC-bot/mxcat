@@ -125,6 +125,68 @@ fn rejects_symlink_directory_and_entries() {
     );
 }
 
+fn relative_path_from_cwd(target: &std::path::Path) -> std::path::PathBuf {
+    let cwd = std::env::current_dir().unwrap();
+    let cwd_components = cwd.components().collect::<Vec<_>>();
+    let target_components = target.components().collect::<Vec<_>>();
+    let common = cwd_components
+        .iter()
+        .zip(&target_components)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut relative = std::path::PathBuf::new();
+    for _ in common..cwd_components.len() {
+        relative.push("..");
+    }
+    for component in &target_components[common..] {
+        relative.push(component.as_os_str());
+    }
+    relative
+}
+
+#[test]
+fn rejects_symlink_root_through_trailing_slash_or_dot_for_absolute_and_relative_paths() {
+    let lab = Lab::new();
+    let temp = TempDir::new("symlink-forms");
+    let linked = temp.path().join("link");
+    symlink(&lab.listener_dir, &linked).unwrap();
+
+    let absolute = linked.clone();
+    let relative = relative_path_from_cwd(&absolute);
+    for base in [absolute, relative] {
+        assert_eq!(
+            Identity::load(&base).unwrap_err(),
+            IdentityError::Symlink("identity directory")
+        );
+        let mut with_dot = base.clone().into_os_string();
+        with_dot.push("/.");
+        assert_eq!(
+            Identity::load(std::path::PathBuf::from(with_dot)).unwrap_err(),
+            IdentityError::Symlink("identity directory")
+        );
+        let mut with_slash = base.into_os_string();
+        with_slash.push("/");
+        assert_eq!(
+            Identity::load(std::path::PathBuf::from(with_slash)).unwrap_err(),
+            IdentityError::Symlink("identity directory")
+        );
+    }
+
+    let absolute = lab.listener_dir.clone();
+    let relative = relative_path_from_cwd(&absolute);
+    for base in [absolute, relative] {
+        Identity::load(&base).expect("plain identity directory loads");
+        let mut with_dot = base.clone().into_os_string();
+        with_dot.push("/.");
+        Identity::load(std::path::PathBuf::from(with_dot))
+            .expect("plain identity directory with dot loads");
+        let mut with_slash = base.into_os_string();
+        with_slash.push("/");
+        Identity::load(std::path::PathBuf::from(with_slash))
+            .expect("plain identity directory with trailing slash loads");
+    }
+}
+
 #[test]
 fn rejects_missing_files_and_non_directory() {
     let lab = Lab::new();

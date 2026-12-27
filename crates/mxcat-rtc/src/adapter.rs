@@ -10,7 +10,7 @@
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -23,6 +23,12 @@ use crate::stats::{CandidateKind, RelayProtocol};
 
 /// Signaling SDP/candidate envelope version understood by this adapter.
 pub const SIGNAL_VERSION: u8 = 1;
+
+/// Maximum accepted remote DTLS fingerprint verification timeout (one hour).
+///
+/// Validation rejects zero and durations above this bound, and also rejects
+/// any value that would overflow the monotonic clock when added to `Instant::now()`.
+pub const MAX_FINGERPRINT_VERIFY_TIMEOUT: Duration = Duration::from_secs(3_600);
 
 /// Which side of one WebRTC session this endpoint owns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -588,10 +594,30 @@ impl AdapterConfig {
         self
     }
 
-    /// Validate limits, pre-gathering disclosure consent and optional bind configuration.
+    /// Validate limits, pre-gathering disclosure consent, fingerprint timeout and optional bind configuration.
     pub fn validate(&self) -> Result<(), RtcError> {
         if self.policy.contacts_external_ice_services() && !self.network_consent {
             return Err(RtcError::NetworkDisclosureRequired);
+        }
+        if self.fingerprint_verify_timeout.is_zero() {
+            return Err(RtcError::InvalidConfig(
+                "fingerprint verification timeout must be positive".to_owned(),
+            ));
+        }
+        if self.fingerprint_verify_timeout > MAX_FINGERPRINT_VERIFY_TIMEOUT {
+            return Err(RtcError::InvalidConfig(format!(
+                "fingerprint verification timeout {:?} exceeds maximum {:?}",
+                self.fingerprint_verify_timeout, MAX_FINGERPRINT_VERIFY_TIMEOUT
+            )));
+        }
+        if Instant::now()
+            .checked_add(self.fingerprint_verify_timeout)
+            .is_none()
+        {
+            return Err(RtcError::InvalidConfig(format!(
+                "fingerprint verification timeout {:?} overflows the monotonic clock",
+                self.fingerprint_verify_timeout
+            )));
         }
         self.limits.validate()?;
         for (name, timeout) in [
@@ -1240,6 +1266,8 @@ mod backend {
         local_path_validated: AtomicBool,
         local_monitor_started: AtomicBool,
         #[cfg(test)]
+        fingerprint_verify_timeout_for_test: Mutex<Option<Duration>>,
+        #[cfg(test)]
         stream_create_pause: Mutex<Option<Arc<StreamCreatePause>>>,
         #[cfg(test)]
         create_offer_pause: Mutex<Option<Arc<StreamCreatePause>>>,
@@ -1286,6 +1314,14 @@ mod backend {
 
         fn local_policy(&self) -> Option<&LocalRtcPolicy> {
             self.policy.local_policy()
+        }
+
+        #[cfg(test)]
+        fn set_fingerprint_verify_timeout_for_test(&self, timeout: Duration) {
+            *self
+                .fingerprint_verify_timeout_for_test
+                .lock()
+                .expect("fingerprint timeout override mutex poisoned") = Some(timeout);
         }
 
         #[cfg(test)]
@@ -1704,7 +1740,30 @@ mod backend {
                         .send_replace(FingerprintState::Failed(err.to_string()));
                     return Err(err);
                 }
-                let deadline = Instant::now() + inner.fingerprint_verify_timeout;
+                let timeout = {
+                    #[cfg(test)]
+                    {
+                        inner
+                            .fingerprint_verify_timeout_for_test
+                            .lock()
+                            .expect("fingerprint timeout override mutex poisoned")
+                            .unwrap_or(inner.fingerprint_verify_timeout)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        inner.fingerprint_verify_timeout
+                    }
+                };
+                let Some(deadline) = Instant::now().checked_add(timeout) else {
+                    let message =
+                        "remote DTLS fingerprint verification timeout overflows the monotonic clock"
+                            .to_owned();
+                    inner
+                        .fingerprint_tx
+                        .send_replace(FingerprintState::Failed(message.clone()));
+                    let _ = inner.shutdown_with_state(RtcConnectionState::Failed).await;
+                    return Err(RtcError::FingerprintVerificationFailed(message));
+                };
                 (expected, pc, deadline)
             };
             loop {
@@ -2617,6 +2676,8 @@ mod backend {
                 local_policy_error: Mutex::new(None),
                 local_path_validated: AtomicBool::new(false),
                 local_monitor_started: AtomicBool::new(false),
+                #[cfg(test)]
+                fingerprint_verify_timeout_for_test: Mutex::new(None),
                 #[cfg(test)]
                 stream_create_pause: Mutex::new(None),
                 #[cfg(test)]
@@ -4261,6 +4322,43 @@ mod backend {
             })
             .await
             .expect("session inner must be released promptly after drop");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn overflowing_fingerprint_timeout_fails_closed() {
+            let session = host_only_session(760, SessionRole::Listener).await;
+            let expected = DtlsFingerprint::new(
+                "sha-256",
+                "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F",
+            )
+            .unwrap();
+            session
+                .inner
+                .begin_remote_description(&expected)
+                .expect("expected fingerprint");
+            session
+                .inner
+                .set_fingerprint_verify_timeout_for_test(Duration::MAX);
+            session.inner.start_verification();
+            wait_failed_closed(&session).await;
+            assert_eq!(session.connection_state(), RtcConnectionState::Failed);
+            assert!(session.inner.closed.load(Ordering::Acquire));
+            match session.fingerprint_state() {
+                FingerprintState::Failed(message) => {
+                    assert!(message.contains("overflows"), "{message}");
+                }
+                other => panic!("expected failed fingerprint state, got {other:?}"),
+            }
+            let error = session
+                .wait_fingerprint_verified()
+                .await
+                .expect_err("overflow must fail verification waiters");
+            assert!(
+                matches!(error, RtcError::FingerprintVerificationFailed(_)),
+                "{error:?}"
+            );
+            session.close().await.expect("close after overflow failure");
+            assert_eq!(session.connection_state(), RtcConnectionState::Failed);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

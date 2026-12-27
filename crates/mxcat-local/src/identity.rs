@@ -14,7 +14,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, open, openat};
@@ -297,11 +297,14 @@ impl fmt::Debug for Identity {
 impl Identity {
     /// Load and validate an identity directory.
     ///
-    /// The directory is opened once with `O_DIRECTORY|O_NOFOLLOW`; every
-    /// entry is opened relative to that descriptor with `O_NOFOLLOW`,
-    /// validated using descriptor metadata, and read from the same descriptor.
-    /// This closes path-swap and symlink TOCTOU windows between validation and
-    /// reading.
+    /// Every path component is opened with `O_NOFOLLOW` and verified as a
+    /// directory from descriptor metadata, starting from `/` for absolute
+    /// paths or the current directory for relative paths, so a symlinked
+    /// directory cannot be reached through trailing separators or `.`/`..`
+    /// components. Each entry is opened relative to the
+    /// validated directory descriptor with `O_NOFOLLOW`, validated using
+    /// descriptor metadata, and read from the same descriptor. This closes
+    /// path-swap and symlink TOCTOU windows between validation and reading.
     pub fn load(dir: impl AsRef<Path>) -> Result<Self, IdentityError> {
         let dir_file = open_identity_dir(dir.as_ref())?;
 
@@ -456,34 +459,71 @@ fn check_owner(meta: &fs::Metadata, file: &'static str) -> Result<(), IdentityEr
     Ok(())
 }
 
-fn classify_dir_open_error(path: &Path, errno: Errno) -> IdentityError {
-    if errno == Errno::ELOOP {
-        return IdentityError::Symlink("identity directory");
+fn classify_dir_open_error(errno: Errno) -> IdentityError {
+    match errno {
+        Errno::ELOOP => IdentityError::Symlink("identity directory"),
+        Errno::ENOENT => IdentityError::Missing("identity directory"),
+        Errno::ENOTDIR => IdentityError::NotDirectory,
+        _ => IdentityError::ReadFailed("identity directory"),
     }
-    if errno == Errno::ENOENT {
-        return IdentityError::Missing("identity directory");
+}
+
+fn open_identity_dir_component(dir: &File, component: &Path) -> Result<File, IdentityError> {
+    // O_DIRECTORY makes Linux report ENOTDIR for a final symlink before
+    // O_NOFOLLOW can report ELOOP. Open without O_DIRECTORY so symlinked
+    // components fail with ELOOP, then reject non-directories via metadata.
+    let flags = OFlag::O_RDONLY
+        | OFlag::O_NOFOLLOW
+        | OFlag::O_CLOEXEC
+        | OFlag::O_NONBLOCK
+        | OFlag::O_NOCTTY;
+    let fd =
+        openat(dir.as_fd(), component, flags, Mode::empty()).map_err(classify_dir_open_error)?;
+    let file = File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|_| IdentityError::ReadFailed("identity directory"))?;
+    if !meta.is_dir() {
+        return Err(IdentityError::NotDirectory);
     }
-    if errno == Errno::ENOTDIR {
-        return match fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                IdentityError::Symlink("identity directory")
-            }
-            Ok(_) => IdentityError::NotDirectory,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                IdentityError::Missing("identity directory")
-            }
-            Err(_) => IdentityError::ReadFailed("identity directory"),
-        };
-    }
-    IdentityError::ReadFailed("identity directory")
+    Ok(file)
 }
 
 fn open_identity_dir(dir: &Path) -> Result<File, IdentityError> {
-    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let fd =
-        open(dir, flags, Mode::empty()).map_err(|errno| classify_dir_open_error(dir, errno))?;
-    let file = File::from(fd);
-    let meta = file
+    let base_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let mut components = dir.components().peekable();
+    let mut current = match components.peek() {
+        Some(Component::RootDir) => {
+            components.next();
+            let fd =
+                open(Path::new("/"), base_flags, Mode::empty()).map_err(classify_dir_open_error)?;
+            File::from(fd)
+        }
+        Some(_) => {
+            let fd =
+                open(Path::new("."), base_flags, Mode::empty()).map_err(classify_dir_open_error)?;
+            File::from(fd)
+        }
+        None => return Err(IdentityError::Missing("identity directory")),
+    };
+    for component in components {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                current = open_identity_dir_component(&current, Path::new(part))?;
+            }
+            Component::ParentDir => {
+                current = open_identity_dir_component(&current, Path::new(".."))?;
+            }
+            Component::RootDir => {
+                let fd = open(Path::new("/"), base_flags, Mode::empty())
+                    .map_err(classify_dir_open_error)?;
+                current = File::from(fd);
+            }
+            Component::Prefix(_) => return Err(IdentityError::NotDirectory),
+        }
+    }
+    let meta = current
         .metadata()
         .map_err(|_| IdentityError::ReadFailed("identity directory"))?;
     if !meta.is_dir() {
@@ -497,7 +537,7 @@ fn open_identity_dir(dir: &Path) -> Result<File, IdentityError> {
             mode: dir_mode,
         });
     }
-    Ok(file)
+    Ok(current)
 }
 
 fn open_identity_entry(dir: &File, name: &'static str) -> Result<File, IdentityError> {

@@ -28,7 +28,7 @@ use crate::limits::{
 use crate::messages::{
     AttemptId, Availability, DurationMs, IceCandidate, IceGeneration, InstanceId, MessageId,
     MessageKind, Port, RefusalReason, RequestId, ServiceMode, ServiceName, SessionId,
-    validate_not_reserved_totp_identifier,
+    deserialize_present_option, validate_not_reserved_totp_identifier,
 };
 use crate::sdp::{DtlsFingerprint, SdpFragment, SdpText};
 use crate::strict_json::reject_duplicate_json_keys;
@@ -402,22 +402,6 @@ pub struct LocalMessage {
         deserialize_with = "deserialize_present_option"
     )]
     pub ice_generation: Option<IceGeneration>,
-}
-
-/// Deserialize a present optional field while rejecting explicit JSON `null`.
-///
-/// `Option<T>` maps JSON `null` to `None`, which would make a present key
-/// indistinguishable from an absent one. `#[serde(default)]` still supplies
-/// `None` when the key is omitted.
-fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    match Option::<T>::deserialize(deserializer)? {
-        Some(value) => Ok(Some(value)),
-        None => Err(serde::de::Error::custom("optional field must not be null")),
-    }
 }
 
 const LOCAL_MESSAGE_FIELDS: usize = 18;

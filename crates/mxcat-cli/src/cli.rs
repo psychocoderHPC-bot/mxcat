@@ -2025,6 +2025,19 @@ fn validate_path(path: OsString, option: &str) -> Result<PathBuf, CliError> {
             format!("{option} requires a non-empty path"),
         ));
     }
+    let display = path.to_string_lossy();
+    if display
+        .chars()
+        .any(|ch| ch.is_control() || crate::render::is_bidi_format_control(ch))
+    {
+        return Err(CliError::new(
+            INVALID_ARGUMENT,
+            format!(
+                "{option} path {} contains control characters",
+                crate::render::escape_control(&display)
+            ),
+        ));
+    }
     Ok(PathBuf::from(path))
 }
 

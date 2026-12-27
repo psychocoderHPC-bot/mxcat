@@ -188,7 +188,8 @@ struct Pair {
     listener_engine: Arc<RuntimeEngine>,
     hub: Arc<LoopbackHub>,
     wall: WallClock,
-    mono: MonoClock,
+    listener_mono: MonoClock,
+    connector_mono: MonoClock,
     listener: IpcClient,
     connector: IpcClient,
     listener_cancel: CancellationToken,
@@ -233,7 +234,8 @@ impl Pair {
             approvals_for(&[("LISTENER1", &listener_fp)]),
         );
         let wall = WallClock::new(BASE_UNIX);
-        let mono = MonoClock::new(1_000);
+        let listener_mono = MonoClock::new(1_000);
+        let connector_mono = MonoClock::new(1_000);
         let listener_engine = Arc::new(RuntimeEngine::with_backends_and_clocks(
             LoopbackBackend::new(
                 hub.clone(),
@@ -241,7 +243,7 @@ impl Pair {
             ),
             LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
             Arc::new(wall.clone()),
-            Arc::new(mono.clone()),
+            Arc::new(listener_mono.clone()),
         ));
         let connector_engine = Arc::new(RuntimeEngine::with_backends_and_clocks(
             LoopbackBackend::new(
@@ -250,7 +252,7 @@ impl Pair {
             ),
             LoopbackRtcBackend::new(hub.clone(), "CONNECTOR1"),
             Arc::new(wall.clone()),
-            Arc::new(mono.clone()),
+            Arc::new(connector_mono.clone()),
         ));
         let listener_cancel = CancellationToken::new();
         let connector_cancel = CancellationToken::new();
@@ -316,7 +318,8 @@ impl Pair {
             listener_engine,
             hub,
             wall,
-            mono,
+            listener_mono,
+            connector_mono,
             listener,
             connector,
             listener_cancel,
@@ -329,7 +332,12 @@ impl Pair {
 
     fn advance(&self, secs: u64) {
         self.wall.advance_secs(secs);
-        self.mono.advance_secs(secs);
+        self.listener_mono.advance_secs(secs);
+        self.connector_mono.advance_secs(secs);
+    }
+
+    fn advance_listener_monotonic(&self, secs: u64) {
+        self.listener_mono.advance_secs(secs);
     }
 
     fn ice() -> mxcat_runtime::IcePolicyWire {
@@ -546,6 +554,93 @@ async fn totp_three_attempts_exhausted_sends_generic_denied() {
     assert_eq!(ended.code, "AUTH_DENIED");
     assert_eq!(ended.message, "TOTP authentication denied");
     assert!(!ended.message.contains("attempt"));
+    no_local_listener(bind_port).await;
+    pair.finish().await;
+}
+
+fn latest_session_ids(hub: &LoopbackHub) -> (mxcat_core::SessionId, mxcat_core::AttemptId) {
+    for (_, _, message) in hub.sent_protocol().iter().rev() {
+        if let (Some(session), Some(attempt)) = (&message.session, &message.attempt) {
+            return (
+                mxcat_runtime::engine::proto::core_session_id(session).expect("session id"),
+                mxcat_runtime::engine::proto::core_attempt_id(attempt).expect("attempt id"),
+            );
+        }
+    }
+    panic!("no established session signaling message found");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn totp_denial_with_full_listener_command_queue_sends_auth_denied() {
+    let mut pair = Pair::new("denied-full-queue").await;
+    // Keep the connector from sending automatic ICE_DONE so the listener
+    // session accepts injected candidates for the same ICE batch.
+    pair.hub.stall_local_ice_gathering("CONNECTOR1");
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let _listener_job = pair.start_listener(target_port).await;
+    let bind_port = free_loopback_port().await;
+    let connect_job = pair.start_connect(bind_port).await.expect("connect");
+    let (_, _, _nonce, _) =
+        wait_for_totp_challenge(&mut pair.connector, Duration::from_secs(5)).await;
+
+    let hub = Arc::clone(&pair.hub);
+    let listener_engine = Arc::clone(&pair.listener_engine);
+    let (session_id, attempt_id) = latest_session_ids(&hub);
+    let service = mxcat_core::ServiceName::new("foo").expect("service");
+    let baseline = listener_engine.protocol_events_processed();
+    let candidate_gate = hub.block_next_remote_candidate("LISTENER1");
+    let inject_ice = |index: u64| {
+        let line = format!(
+            "candidate:1 1 udp 2122260223 127.0.0.1 {} typ host",
+            44000 + index
+        );
+        let message = mxcat_runtime::engine::proto::message_ice(
+            "CONNECTOR1",
+            &service,
+            &session_id,
+            &attempt_id,
+            1,
+            &line,
+            mxcat_runtime::engine::proto::now_ms(),
+        )
+        .expect("ice message");
+        hub.inject_protocol("CONNECTOR1", "LISTENER1", true, true, message);
+    };
+    inject_ice(1);
+    assert!(
+        candidate_gate.wait_entered(Duration::from_secs(3)).await,
+        "listener driver never reached the blocked ICE candidate"
+    );
+    // The first candidate is being processed by the blocked driver; the next
+    // 16 fill the bounded command queue exactly, and the remaining four
+    // exercise the actor drop path.
+    for index in 2..=21 {
+        inject_ice(index);
+    }
+    wait_until(Duration::from_secs(5), || async {
+        listener_engine.protocol_events_processed() >= baseline + 21
+    })
+    .await;
+
+    // Expire only the listener's TOTP deadline while its driver is blocked
+    // and the command queue is full. The Status request forces overdue timers
+    // to run and finalize the denial before the blocked driver is released.
+    pair.advance_listener_monotonic(61);
+    let _ = pair
+        .listener
+        .call(IpcRequest::Status { job: None })
+        .await
+        .expect("listener status");
+    candidate_gate.release();
+
+    let ended = wait_for_job_ended(&mut pair.connector, &connect_job, Duration::from_secs(5))
+        .await
+        .expect("TOTP denial must end the connect job");
+    assert_eq!(
+        ended.code, "AUTH_DENIED",
+        "denial under a full driver queue must send AUTH_DENIED before close: {ended:?}"
+    );
     no_local_listener(bind_port).await;
     pair.finish().await;
 }

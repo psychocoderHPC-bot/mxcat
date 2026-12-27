@@ -1547,6 +1547,210 @@ async fn listener_survives_disconnect_and_connect_cancels() {
     setup.shutdown().await;
 }
 
+#[derive(Clone, Copy)]
+enum FullQueueTeardown {
+    Revoke,
+    Stop,
+    Finish,
+}
+
+fn established_connector_session_ids(
+    hub: &LoopbackHub,
+) -> (mxcat_core::SessionId, mxcat_core::AttemptId) {
+    for (_, _, message) in hub.sent_protocol().iter().rev() {
+        if let (Some(session), Some(attempt)) = (&message.session, &message.attempt) {
+            return (
+                mxcat_runtime::engine::proto::core_session_id(session).expect("session id"),
+                mxcat_runtime::engine::proto::core_attempt_id(attempt).expect("attempt id"),
+            );
+        }
+    }
+    panic!("no established connector signaling message found");
+}
+
+async fn run_full_queue_teardown(action: FullQueueTeardown, label: &str) {
+    let setup = PairSetup::new(true).await;
+    // Keep the listener's candidate pump from sending its automatic ice_done
+    // so injected ICE messages are accepted for the established session.
+    setup.hub.stall_local_ice_gathering("LISTENER1");
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = target_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 1024];
+                while let Ok(count) = stream.read(&mut buffer).await {
+                    if count == 0 {
+                        break;
+                    }
+                    if stream.write_all(&buffer[..count]).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let (_connect_job, local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target_addr.port(),
+        100,
+        500,
+    )
+    .await;
+    let mut app = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(local_addr),
+    )
+    .await
+    .expect("app connect timeout")
+    .expect("app connect local");
+    app.write_all(b"held").await.unwrap();
+    let mut echo = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(3), app.read_exact(&mut echo))
+        .await
+        .expect("echo timeout")
+        .expect("echo read");
+    assert_eq!(&echo, b"held");
+
+    let (session_id, attempt_id) = established_connector_session_ids(&setup.hub);
+    let service = mxcat_core::ServiceName::new("foo").expect("service");
+    let baseline_applied = setup.hub.remote_candidates_applied("CONNECTOR1");
+    let baseline_events = setup.connector_engine.protocol_events_processed();
+    let candidate_gate = setup.hub.block_next_remote_candidate("CONNECTOR1");
+    let inject_ice = |index: u64| {
+        let line = format!(
+            "candidate:1 1 udp 2122260223 127.0.0.1 {} typ host",
+            43000 + index
+        );
+        let message = mxcat_runtime::engine::proto::message_ice(
+            "CONNECTOR1",
+            &service,
+            &session_id,
+            &attempt_id,
+            1,
+            &line,
+            mxcat_runtime::engine::proto::now_ms(),
+        )
+        .expect("ice message");
+        setup
+            .hub
+            .inject_protocol("LISTENER1", "CONNECTOR1", true, true, message);
+    };
+    inject_ice(1);
+    assert!(
+        candidate_gate.wait_entered(Duration::from_secs(3)).await,
+        "{label}: connector driver never reached the blocked candidate"
+    );
+    // The first command is being processed by the driver. The next 16 fill
+    // the bounded driver queue exactly, and the remaining 4 exercise the
+    // actor drop path.
+    for index in 2..=21 {
+        inject_ice(index);
+    }
+    wait_until(Duration::from_secs(5), || async {
+        setup.connector_engine.protocol_events_processed() >= baseline_events + 21
+    })
+    .await;
+
+    match action {
+        FullQueueTeardown::Revoke => {
+            let revoked = connector_client
+                .call(IpcRequest::Revoke {
+                    device: "LISTENER1".into(),
+                })
+                .await
+                .unwrap();
+            assert!(matches!(revoked, IpcResult::Revoked { .. }));
+        }
+        FullQueueTeardown::Stop => {
+            stop_named_job(&mut connector_client).await;
+        }
+        FullQueueTeardown::Finish => {
+            let events = setup.connector_engine.protocol_events_processed();
+            let close = mxcat_runtime::engine::proto::message_close(
+                "CONNECTOR1",
+                &service,
+                &session_id,
+                mxcat_runtime::engine::proto::now_ms(),
+            )
+            .expect("close message");
+            setup
+                .hub
+                .inject_protocol("LISTENER1", "CONNECTOR1", true, true, close);
+            wait_until(Duration::from_secs(5), || async {
+                setup.connector_engine.protocol_events_processed() > events
+            })
+            .await;
+        }
+    }
+
+    candidate_gate.release();
+    let mut trailing = [0u8; 8];
+    match tokio::time::timeout(Duration::from_secs(3), app.read(&mut trailing)).await {
+        Ok(Ok(0)) => {}
+        Ok(Err(_)) => {}
+        Ok(Ok(count)) => panic!("{label}: late stream delivered {count} bytes after teardown"),
+        Err(_) => panic!("{label}: driver kept the app stream open after queue-full teardown"),
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(local_addr),
+        )
+        .await
+        {
+            Ok(Err(_)) => break,
+            Ok(Ok(stream)) => {
+                drop(stream);
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{label}: listener accepted a late stream after queue-full teardown"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(_) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{label}: connect probe timed out"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        setup.hub.remote_candidates_applied("CONNECTOR1"),
+        baseline_applied + 1,
+        "{label}: queued commands were applied after queue-full teardown"
+    );
+    drop(app);
+    drop(connector_client);
+    drop(listener_client);
+    target_task.abort();
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_queue_revoke_tears_down_connector_driver() {
+    run_full_queue_teardown(FullQueueTeardown::Revoke, "revoke").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_queue_stop_tears_down_connector_driver() {
+    run_full_queue_teardown(FullQueueTeardown::Stop, "stop").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_queue_finish_job_tears_down_connector_driver() {
+    run_full_queue_teardown(FullQueueTeardown::Finish, "finish").await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revoke_tears_down_active_session_and_persists_revocation() {
     let setup = PairSetup::new(true).await;

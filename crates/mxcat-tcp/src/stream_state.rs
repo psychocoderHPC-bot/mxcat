@@ -418,6 +418,26 @@ impl QueueBudget {
         Ok(())
     }
 
+    /// Reserve `bytes` for application data while keeping `headroom` bytes
+    /// available for traffic that must not be blocked by this reservation.
+    ///
+    /// The check uses the same effective capacity as [`Self::available`]:
+    /// neither the data limit nor the total limit including control traffic may
+    /// fall below `headroom` after the reservation succeeds.
+    pub fn try_reserve_with_headroom(
+        &mut self,
+        bytes: usize,
+        headroom: usize,
+    ) -> Result<(), QueueLimitError> {
+        let Some(required) = bytes.checked_add(headroom) else {
+            return Err(self.limit_error(bytes));
+        };
+        if required > self.available() {
+            return Err(self.limit_error(bytes));
+        }
+        self.try_reserve(bytes)
+    }
+
     /// Release `bytes` previously reserved for application data.
     pub fn release(&mut self, bytes: usize) -> Result<(), StreamStateError> {
         if bytes > self.used {

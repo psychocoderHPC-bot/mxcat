@@ -552,6 +552,18 @@ fn select_config_path(
                 format!("{ENV_CONFIG} must not be empty"),
             ));
         }
+        if raw
+            .chars()
+            .any(|ch| ch.is_control() || crate::render::is_bidi_format_control(ch))
+        {
+            return Err(ConfigError::new(
+                ENV_INVALID,
+                format!(
+                    "{ENV_CONFIG} path {} contains control characters",
+                    crate::render::escape_control(raw)
+                ),
+            ));
+        }
         return Ok((Some(PathBuf::from(raw)), true));
     }
     let default_path = if let Some(xdg) = env.get("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -628,13 +640,17 @@ fn load_config_file(
     Ok((settings, true))
 }
 
+fn escaped_path(path: &Path) -> String {
+    crate::render::escape_control(&path.to_string_lossy())
+}
+
 fn read_explicit_config_file(path: &Path) -> Result<String, ConfigError> {
     let file = match mxcat_runtime::open_private_read(path) {
         Ok(Some(file)) => file,
         Ok(None) => {
             return Err(ConfigError::new(
                 CONFIG_NOT_FOUND,
-                format!("configuration file {} does not exist", path.display()),
+                format!("configuration file {} does not exist", escaped_path(path)),
             ));
         }
         Err(error) => {
@@ -642,7 +658,7 @@ fn read_explicit_config_file(path: &Path) -> Result<String, ConfigError> {
                 CONFIG_INVALID,
                 format!(
                     "explicit configuration file {} must be a private 0600 regular file owned by the current user with no symlink: {error}",
-                    path.display()
+                    escaped_path(path)
                 ),
             ));
         }
@@ -676,7 +692,7 @@ fn open_default_config_file(path: &Path) -> Result<Option<fs::File>, ConfigError
                 CONFIG_INVALID,
                 format!(
                     "failed to open configuration file {}: {error}",
-                    path.display()
+                    escaped_path(path)
                 ),
             ));
         }
@@ -694,7 +710,7 @@ fn open_default_config_file(path: &Path) -> Result<Option<fs::File>, ConfigError
                 CONFIG_INVALID,
                 format!(
                     "configuration file {} changed while it was being opened",
-                    path.display()
+                    escaped_path(path)
                 ),
             ));
         }
@@ -715,7 +731,7 @@ fn validate_default_config_meta(path: &Path, meta: &fs::Metadata) -> Result<(), 
             CONFIG_INVALID,
             format!(
                 "configuration file {} must be a regular file owned by the current user with no symlink: {reason}",
-                path.display()
+                escaped_path(path)
             ),
         ));
     }
@@ -728,7 +744,7 @@ fn validate_default_config_meta(path: &Path, meta: &fs::Metadata) -> Result<(), 
                 CONFIG_INVALID,
                 format!(
                     "configuration file {} must be a regular file owned by the current user with no symlink: configuration file is owned by another user",
-                    path.display()
+                    escaped_path(path)
                 ),
             ));
         }
@@ -762,7 +778,7 @@ fn read_bounded_config_text(path: &Path, mut file: fs::File) -> Result<String, C
             CONFIG_INVALID,
             format!(
                 "failed to read configuration file {}: stream did not contain valid UTF-8",
-                path.display()
+                escaped_path(path)
             ),
         )
     })
@@ -773,7 +789,7 @@ fn config_too_large_error(path: &Path) -> ConfigError {
         CONFIG_INVALID,
         format!(
             "configuration file {} exceeds maximum size of {MAX_CONFIG_BYTES} bytes",
-            path.display()
+            escaped_path(path)
         ),
     )
 }
@@ -783,13 +799,17 @@ fn config_read_error(path: &Path, error: &dyn fmt::Display) -> ConfigError {
         CONFIG_INVALID,
         format!(
             "failed to read configuration file {}: {error}",
-            path.display()
+            escaped_path(path)
         ),
     )
 }
 
 fn format_toml_error(path: &Path, text: &str, error: &toml::de::Error) -> ConfigError {
-    let mut message = format!("invalid TOML in {}: {}", path.display(), error.message());
+    let mut message = format!(
+        "invalid TOML in {}: {}",
+        escaped_path(path),
+        error.message()
+    );
     if let Some(span) = error.span() {
         let (line, column) = line_column(text, span.start);
         message.push_str(&format!(
