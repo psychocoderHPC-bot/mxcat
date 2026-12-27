@@ -1061,7 +1061,9 @@ impl SdkMatrix {
             .ok_or(SdkError::MalformedSession)?;
         let session: OAuthSession =
             serde_json::from_str(session_json).map_err(|_| SdkError::MalformedSession)?;
-        if session.user.meta.user_id.as_str() != credentials.user_id.as_str()
+        let session_user = UserId::parse(session.user.meta.user_id.as_str())
+            .map_err(|_| SdkError::AccountMismatch)?;
+        if session_user != credentials.user_id
             || session.user.meta.device_id.as_str() != credentials.device_id.as_str()
         {
             let _ = self.client.logout().await;
@@ -1152,9 +1154,11 @@ impl SdkMatrix {
             }
             return Err(SdkError::NotLoggedIn);
         };
-        let session_identity_matches = meta.user_id.as_str() == credentials.user_id.as_str()
+        let meta_user =
+            UserId::parse(meta.user_id.as_str()).map_err(|_| SdkError::AccountMismatch)?;
+        let session_identity_matches = meta_user == credentials.user_id
             && meta.device_id.as_str() == credentials.device_id.as_str()
-            && meta.user_id.as_str() == whoami.user_id.as_str()
+            && meta_user == whoami.user_id
             && whoami
                 .device_id
                 .as_ref()
@@ -3385,6 +3389,27 @@ mod tests {
             .expect("poisoned store must reject reconnect");
         assert!(matches!(error, SdkError::PrivacyPoisonedStore));
         drop(temp);
+    }
+
+    #[tokio::test]
+    async fn sdk_restore_accepts_oauth_session_with_mixed_case_server_name() {
+        let server = ScriptedMockServer::start(vec![(
+            200,
+            r#"{"user_id":"@alice:Example.ORG","device_id":"LOCAL","is_guest":false}"#.to_owned(),
+        )]);
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let mut credentials = oauth_credentials("test-fixture-access-token", None);
+        credentials.oauth_session_json = Some(oauth_session_json_with_identity(
+            "@alice:Example.ORG",
+            "LOCAL",
+            "test-fixture-access-token",
+            None,
+        ));
+        sdk.restore_oauth_session(&credentials, 1)
+            .await
+            .expect("canonical identities with mixed-case server names must restore");
+        assert!(sdk.client.session_meta().is_some());
+        assert!(sdk.client.session_tokens().is_some());
     }
 
     fn oauth_session_json(access_token: &str, refresh_token: Option<&str>) -> String {

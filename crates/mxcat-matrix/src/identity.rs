@@ -1123,7 +1123,9 @@ fn validate_credentials(credentials: &Credentials) -> Result<(), CredentialError
                 let session_device = session_device
                     .and_then(serde_json::Value::as_str)
                     .ok_or(CredentialError::MalformedCredentials)?;
-                if session_user != credentials.user_id.as_str()
+                let session_user = UserId::parse(session_user)
+                    .map_err(|_| CredentialError::Identity(IdentityError::AccountMismatch))?;
+                if session_user != credentials.user_id
                     || session_device != credentials.device_id.as_str()
                 {
                     return Err(IdentityError::AccountMismatch.into());
@@ -3012,6 +3014,31 @@ mod tests {
             manager.load(),
             Err(CredentialError::Identity(IdentityError::AccountMismatch))
         ));
+    }
+
+    #[test]
+    fn load_accepts_oauth_session_metadata_with_mixed_case_server_name() {
+        let creds = sample_credentials("https://matrix.example.org", "secret-token");
+        let mut mixed = creds.clone();
+        mixed.oauth_session_json = Some(
+            serde_json::json!({
+                "client_id": "client",
+                "user_id": "@alice:Example.ORG",
+                "device_id": "DEVICE1",
+                "access_token": "secret-token"
+            })
+            .to_string(),
+        );
+        let store = mem_store();
+        store
+            .save("credentials", &serde_json::to_vec(&mixed).unwrap())
+            .unwrap();
+        let loaded = CredentialManager::new(store)
+            .load()
+            .expect("mixed-case server name must canonicalize")
+            .expect("credentials present");
+        assert_eq!(loaded.user_id, UserId::parse("@alice:example.org").unwrap());
+        assert_eq!(loaded.access_token, "secret-token");
     }
 
     #[derive(Clone)]
