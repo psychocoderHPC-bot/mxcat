@@ -317,6 +317,12 @@ impl SessionLimits {
         }
     }
 
+    /// Combined outbound and inbound queue reservation for one stream.
+    pub(crate) fn stream_queue_reservation_bytes(&self) -> Option<usize> {
+        self.per_stream_queue_bytes
+            .checked_add(self.receive_queue_bytes)
+    }
+
     /// Validate every bound and cross-field relationship.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.max_open_streams == 0 {
@@ -334,7 +340,11 @@ impl SessionLimits {
         if self.control_reserved_bytes == 0 {
             return Err(ConfigError::ZeroControlReserve);
         }
-        if self.per_stream_queue_bytes > self.per_session_queue_bytes {
+        if self.per_stream_queue_bytes > self.per_session_queue_bytes
+            || self
+                .stream_queue_reservation_bytes()
+                .is_none_or(|total| total > self.per_session_queue_bytes)
+        {
             return Err(ConfigError::PerStreamExceedsSession);
         }
         if self.per_session_queue_bytes > self.per_daemon_queue_bytes {

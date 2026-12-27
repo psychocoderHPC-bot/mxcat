@@ -4,10 +4,11 @@
 //! Executable entry flow, daemon dispatch and IPC command orchestration.
 //!
 //! Offline help/version are handled by clap before any configuration or
-//! daemon activity. Shell completions are generated and written directly.
-//! Every other action resolves configuration/environment precedence, installs
-//! redacted logging, and either runs the foreground profile daemon or talks to
-//! it over the per-user Unix socket, auto-starting it on demand.
+//! daemon activity. Shell completions are generated and written directly
+//! before configuration/environment resolution and logging setup. Every other
+//! action resolves configuration/environment precedence, installs redacted
+//! logging, and either runs the foreground profile daemon or talks to it over
+//! the per-user Unix socket, auto-starting it on demand.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;

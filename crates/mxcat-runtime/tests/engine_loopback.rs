@@ -3481,6 +3481,192 @@ async fn trust_change_revokes_active_session_and_approval() {
     setup.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn devices_refresh_revokes_active_session_for_unverified_peer() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = target_listener.accept().await else {
+                break;
+            };
+            let mut buffer = [0u8; 1024];
+            while let Ok(count) = stream.read(&mut buffer).await {
+                if count == 0 {
+                    break;
+                }
+                let _ = stream.write_all(&buffer[..count]).await;
+            }
+        }
+    });
+    let (connect_job, local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target_addr.port(),
+        100,
+        500,
+    )
+    .await;
+    let mut app = tokio::net::TcpStream::connect(local_addr).await.unwrap();
+    app.write_all(b"held-open").await.unwrap();
+    let mut hello = [0u8; 9];
+    app.read_exact(&mut hello).await.unwrap();
+    assert_eq!(&hello, b"held-open");
+
+    setup.hub.set_verified("CONNECTOR1", false);
+    match listener_client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "CONNECTOR1")
+                .expect("peer listed");
+            assert!(!peer.approved, "devices refresh removed local approval");
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+    let mut trailing = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), app.read_to_end(&mut trailing))
+        .await
+        .expect("devices refresh revokes active local socket")
+        .unwrap();
+    assert!(trailing.is_empty());
+    let error =
+        wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3)).await;
+    assert!(
+        error.is_some(),
+        "devices refresh must end the active connector job"
+    );
+    let _ = listener_client
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .unwrap();
+    target_task.abort();
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn devices_refresh_persistence_failure_still_revokes_active_session() {
+    #[derive(Clone, Copy)]
+    enum Failure {
+        Approval,
+        Audit,
+        Trust,
+    }
+    for (label, failure) in [
+        ("approval", Failure::Approval),
+        ("audit", Failure::Audit),
+        ("trust", Failure::Trust),
+    ] {
+        let env = EngineEnv::new(&format!("devices-refresh-persist-fail-{label}"));
+        let hub = LoopbackHub::new();
+        let user = "@alice:example.org";
+        let listener_key = "curve-key-LISTENER1";
+        let connector_key = "curve-key-CONNECTOR1";
+        hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+        hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+        let connector_fp = key_fingerprint(connector_key);
+        let listener_fp = key_fingerprint(listener_key);
+        let listener_paths = env.paths("listener");
+        let connector_paths = env.paths("connector");
+        let listener_inner = env.store(&listener_paths);
+        listener_inner
+            .save_credentials(&credentials_for(user, "LISTENER1"))
+            .unwrap();
+        listener_inner
+            .save_approvals(&approvals_for(&[("CONNECTOR1", &connector_fp)]))
+            .unwrap();
+        let connector_store = env.store(&connector_paths);
+        connector_store
+            .save_credentials(&credentials_for(user, "CONNECTOR1"))
+            .unwrap();
+        connector_store
+            .save_approvals(&approvals_for(&[("LISTENER1", &listener_fp)]))
+            .unwrap();
+        let controlled = ControlledStore::new(listener_inner.clone());
+        match failure {
+            Failure::Approval => controlled.set_fail_approval_save(true),
+            Failure::Audit => controlled.set_fail_audit_save(true),
+            Failure::Trust => controlled.set_fail_device_trust_save(true),
+        }
+        let listener_engine = Arc::new(RuntimeEngine::with_backends(
+            LoopbackBackend::new(
+                hub.clone(),
+                loopback_identity(user, "LISTENER1", listener_key),
+            ),
+            LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+        ));
+        let connector_engine = Arc::new(RuntimeEngine::with_backends(
+            LoopbackBackend::new(
+                hub.clone(),
+                loopback_identity(user, "CONNECTOR1", connector_key),
+            ),
+            LoopbackRtcBackend::new(hub.clone(), "CONNECTOR1"),
+        ));
+        let listener_cancel = CancellationToken::new();
+        let connector_cancel = CancellationToken::new();
+        let listener_handle = spawn_engine_daemon(
+            DaemonConfig::new(listener_paths.clone()).unwrap(),
+            listener_engine,
+            controlled.clone(),
+            listener_cancel.clone(),
+        )
+        .await;
+        let connector_handle = spawn_engine_daemon(
+            DaemonConfig::new(connector_paths.clone()).unwrap(),
+            connector_engine,
+            connector_store,
+            connector_cancel.clone(),
+        )
+        .await;
+        let mut listener_client = ready_client(&listener_paths).await;
+        let mut connector_client = ready_client(&connector_paths).await;
+        let (port, target_task) = spawn_echo_target().await;
+        let (connect_job, local_addr) =
+            establish_session(&mut listener_client, &mut connector_client, port, 100, 500).await;
+        let mut app = tokio::net::TcpStream::connect(local_addr).await.unwrap();
+        app.write_all(b"held-open").await.unwrap();
+        let mut hello = [0u8; 9];
+        app.read_exact(&mut hello).await.unwrap();
+        assert_eq!(&hello, b"held-open");
+
+        hub.set_verified("CONNECTOR1", false);
+        let error = listener_client
+            .call(IpcRequest::Devices)
+            .await
+            .expect_err("devices refresh persistence failure must return an error");
+        assert_eq!(error.code, "STORAGE_FAILURE", "case {label}");
+        assert_eq!(error.exit_code(), 9, "case {label}");
+        let mut trailing = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), app.read_to_end(&mut trailing))
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{label} persistence failure must still tear down active local socket")
+            })
+            .unwrap();
+        assert!(trailing.is_empty(), "case {label}");
+        let job_error =
+            wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3)).await;
+        assert!(
+            job_error.is_some(),
+            "{label} persistence failure must still end the active connector job"
+        );
+        stop_named_job(&mut listener_client).await;
+        target_task.abort();
+        drop(listener_client);
+        drop(connector_client);
+        listener_cancel.cancel();
+        connector_cancel.cancel();
+        let _ = listener_handle.await.unwrap().unwrap();
+        let _ = connector_handle.await.unwrap().unwrap();
+        let _ = env;
+    }
+}
+
 async fn spawn_listener_daemon(
     env: &EngineEnv,
     hub: &Arc<LoopbackHub>,

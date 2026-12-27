@@ -915,7 +915,11 @@ fn t19_stream_limits_credit_validation_and_stale_events() {
         assert_eq!(count_accept(&effects), 1, "stream {stream_id}");
         assert!(matches!(
             effects.as_slice(),
-            [Effect::AcceptStream { permit, .. }]
+            [Effect::AcceptStream {
+                permit,
+                receive_credit: 1024,
+                ..
+            }]
                 if permit.session_id() == &session_id
                     && permit.generation() == generation
         ));
@@ -963,7 +967,7 @@ fn t19_stream_limits_credit_validation_and_stale_events() {
         connected.as_slice(),
         [Effect::StreamOpenOk {
             stream_id: 1,
-            receive_credit: 1024,
+            receive_credit: INITIAL_RECEIVE_CREDIT_BYTES,
             ..
         }]
     ));
@@ -1045,7 +1049,39 @@ fn t19_stream_limits_credit_validation_and_stale_events() {
         }]
     ));
     let fresh = stream_open(&mut machine, tick(216), &session_id, generation, 100, 512);
-    assert_eq!(count_accept(&fresh), 1);
+    assert!(matches!(
+        fresh.as_slice(),
+        [Effect::AcceptStream {
+            stream_id: 100,
+            receive_credit: 512,
+            ..
+        }]
+    ));
+    let reduced_connected = target_result(
+        &mut machine,
+        tick(217),
+        &session_id,
+        generation,
+        100,
+        TargetConnectOutcome::Connected,
+    );
+    assert!(matches!(
+        reduced_connected.as_slice(),
+        [Effect::StreamOpenOk {
+            stream_id: 100,
+            receive_credit: INITIAL_RECEIVE_CREDIT_BYTES,
+            ..
+        }]
+    ));
+    assert_eq!(
+        machine
+            .admission(&session_id)
+            .expect("admission")
+            .stream(100)
+            .expect("stream")
+            .receive_credit(),
+        512
+    );
 
     machine
         .admission(&session_id)

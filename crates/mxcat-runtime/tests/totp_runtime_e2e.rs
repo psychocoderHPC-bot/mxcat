@@ -1772,14 +1772,21 @@ async fn totp_recheck_rejects_changed_approval_fingerprint_between_begin_and_res
         device.device_id == "CONNECTOR1" && device.key_fingerprint == rotated_fp
     }));
 
-    pair.connector
+    // Key rotation revokes the active peer session immediately on refresh, so
+    // the prompt may already be gone before the response arrives. Accept either
+    // an early scoped denial or the TOTP respond-time recheck denial.
+    match pair
+        .connector
         .call(IpcRequest::TotpRespond {
             job: connect_job.clone(),
             nonce,
             code: SecretText::new(code_for(pair.seed, BASE_UNIX + 30)),
         })
         .await
-        .expect("respond");
+    {
+        Ok(_) => {}
+        Err(error) => assert_eq!(error.code, "AUTH_DENIED", "{error:?}"),
+    }
     let ended = wait_for_job_ended(&mut pair.connector, &connect_job, Duration::from_secs(5))
         .await
         .expect("approval fingerprint change must deny the session");

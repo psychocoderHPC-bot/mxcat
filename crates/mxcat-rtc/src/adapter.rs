@@ -930,9 +930,12 @@ mod backend {
                     limit: limits.max_open_streams,
                 });
             }
+            let reservation = limits
+                .stream_queue_reservation_bytes()
+                .ok_or(RtcError::QueueBudgetExhausted)?;
             let next = state
                 .queued_bytes
-                .checked_add(limits.per_stream_queue_bytes)
+                .checked_add(reservation)
                 .ok_or(RtcError::QueueBudgetExhausted)?;
             if next > limits.per_session_queue_bytes {
                 return Err(RtcError::QueueBudgetExhausted);
@@ -941,7 +944,7 @@ mod backend {
             state.queued_bytes = next;
             Ok(Self {
                 budget: Arc::clone(budget),
-                bytes: limits.per_stream_queue_bytes,
+                bytes: reservation,
                 active: AtomicBool::new(true),
             })
         }

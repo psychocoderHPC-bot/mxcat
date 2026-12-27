@@ -23,8 +23,9 @@ use mxcat_runtime::{
     DaemonConfig, DaemonError, DaemonExitReport, DirectoryDevice, EngineContext, EngineError,
     InboundEvent, InstalledSession, IpcClient, IpcRequest, IpcResult, LoginConfirmation,
     LoginPollOutcome, LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity, ProfilePaths,
-    ProfileStateStore, RefreshOutcome, RestoreFuture, RestoreOutcome, RestoreSessionRequest,
-    RuntimeEngine, SecretText, StateStore, StoredCredentials, UnavailableRtcBackend,
+    ProfileStateStore, RefreshOutcome, RestoreFailure, RestoreFuture, RestoreOutcome,
+    RestoreSessionRequest, RuntimeEngine, SecretText, StateStore, StoredCredentials,
+    UnavailableRtcBackend, UnlockablePassphraseKeyProvider,
 };
 use tokio::sync::{Barrier, Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
@@ -91,11 +92,14 @@ struct BackendState {
     identity: Option<OwnIdentity>,
     generation: u64,
     next_generation: u64,
+    restore_gate: Option<Arc<Semaphore>>,
+    restore_error: Option<String>,
 }
 
 struct RefreshBackend {
     state: Mutex<BackendState>,
     started: Notify,
+    restore_started: Notify,
 }
 
 impl RefreshBackend {
@@ -113,8 +117,11 @@ impl RefreshBackend {
                 identity: Some(identity),
                 generation: 0,
                 next_generation: 0,
+                restore_gate: None,
+                restore_error: None,
             }),
             started: Notify::new(),
+            restore_started: Notify::new(),
         })
     }
 
@@ -125,6 +132,14 @@ impl RefreshBackend {
     fn block_next_refresh(&self) -> Arc<Semaphore> {
         let gate = Arc::new(Semaphore::new(0));
         self.state.lock().unwrap().gate = Some(gate.clone());
+        gate
+    }
+
+    fn block_next_restore_with_failure(&self, message: &str) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        let mut state = self.state.lock().unwrap();
+        state.restore_gate = Some(gate.clone());
+        state.restore_error = Some(message.to_owned());
         gate
     }
 
@@ -219,6 +234,19 @@ impl MatrixBackend for RefreshBackend {
 
     fn restore_session<'a>(&'a self, _request: RestoreSessionRequest) -> RestoreFuture<'a> {
         Box::pin(async move {
+            let (gate, failure) = {
+                let mut state = self.state.lock().unwrap();
+                (state.restore_gate.take(), state.restore_error.take())
+            };
+            if gate.is_some() {
+                self.restore_started.notify_one();
+            }
+            if let Some(gate) = gate {
+                let _ = gate.acquire().await;
+            }
+            if let Some(message) = failure {
+                return Err(RestoreFailure::from(EngineError::Network(message)));
+            }
             let mut state = self.state.lock().unwrap();
             let Some(identity) = state.identity.clone() else {
                 return Ok(RestoreOutcome::empty());
@@ -2348,4 +2376,195 @@ async fn terminal_refresh_status_resets_after_fresh_login_and_doctor_passes() {
     }
     let report = fixture.shutdown().await;
     assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scheduler_refresh_waits_for_temporary_unlock_relock_and_persists_after_unlock() {
+    let env = EngineEnv::new("auth-refresh-temp-unlock-relock");
+    let paths = env.paths("default");
+    {
+        let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+        let seed = ProfileStateStore::open(&paths, provider).expect("open seed store");
+        seed.unlock("passphrase").expect("unlock seed store");
+        seed.save_credentials(&credentials("OLD-TOKEN", 10_000, Some(11_000)))
+            .expect("seed credentials");
+    }
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let profile_store = ProfileStateStore::open(&paths, provider).expect("reopen store");
+    profile_store
+        .unlock("passphrase")
+        .expect("unlock store for startup");
+    let base_store: Arc<dyn StateStore> = Arc::new(profile_store);
+    let controlled = ControlledStore::new(base_store);
+    let store: Arc<dyn StateStore> = controlled.clone();
+    let clock = TestClock::new(10_000);
+    let timer = ManualTimer::new();
+    let backend = RefreshBackend::new(OwnIdentity {
+        user_id: "@alice:example.org".into(),
+        device_id: "DEV1".into(),
+        device_key: Some("curve-key-DEV1".into()),
+    });
+    backend.push(refreshed("ROTATED-TOKEN", 10_800, Some(11_800)));
+    let engine = Arc::new(RuntimeEngine::with_backends_clock_and_auth_refresh(
+        backend.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock.clone(),
+        timer.clone(),
+        short_policy(),
+    ));
+    let mut status = engine.subscribe_auth_refresh_status();
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine.clone(),
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        status.wait_for(|state| matches!(state, AuthRefreshStatus::Scheduled { .. })),
+    )
+    .await
+    .expect("scheduled timeout")
+    .expect("status channel closed");
+    assert_eq!(backend.calls(), 0);
+
+    let locked = client.call(IpcRequest::Lock).await.expect("lock profile");
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(store.is_locked(), "lock must relock the profile store");
+    assert!(matches!(
+        engine.auth_refresh_status(),
+        AuthRefreshStatus::Locked
+    ));
+
+    let restore_gate =
+        backend.block_next_restore_with_failure("restore failed while temporarily unlocked");
+    clock.set(10_800);
+    let unlock_paths = paths.clone();
+    let unlock_task = tokio::spawn(async move {
+        let mut client = ready_client(&unlock_paths).await;
+        client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("passphrase"),
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), backend.restore_started.notified())
+        .await
+        .expect("unlock restore must start");
+    assert!(
+        !store.is_locked(),
+        "unlock backend restore must run while the store is temporarily unlocked"
+    );
+    timer.trigger();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        status.wait_for(|state| matches!(state, AuthRefreshStatus::Refreshing { .. })),
+    )
+    .await
+    .expect("scheduler refresh timeout")
+    .expect("status channel closed");
+    assert_eq!(
+        backend.calls(),
+        0,
+        "scheduler refresh must wait for the temporary unlock relock instead of rotating credentials against a store that will be relocked"
+    );
+
+    restore_gate.add_permits(1);
+    let error = unlock_task
+        .await
+        .expect("unlock join")
+        .expect_err("restore failure fails unlock");
+    assert_eq!(error.code, "NETWORK_FAILURE");
+    assert!(store.is_locked(), "failed unlock must relock the store");
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        status.wait_for(|state| matches!(state, AuthRefreshStatus::Locked)),
+    )
+    .await
+    .expect("locked status timeout")
+    .expect("status channel closed");
+    assert_eq!(
+        backend.calls(),
+        0,
+        "queued scheduler refresh must observe the relocked store without calling the backend"
+    );
+    let reopened = ProfileStateStore::open(
+        &paths,
+        Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+    )
+    .expect("reopen locked store");
+    reopened
+        .unlock("passphrase")
+        .expect("unlock verification copy");
+    assert_eq!(
+        reopened
+            .load_credentials()
+            .unwrap()
+            .expect("old credentials remain")
+            .access_token
+            .expose(),
+        "OLD-TOKEN"
+    );
+    drop(reopened);
+
+    let unlocked = client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("passphrase"),
+        })
+        .await
+        .expect("second unlock succeeds");
+    assert!(matches!(
+        unlocked,
+        IpcResult::Unlocked { user: Some(_), .. }
+    ));
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        status.wait_for(|state| matches!(state, AuthRefreshStatus::Healthy { .. })),
+    )
+    .await
+    .expect("refresh healthy timeout")
+    .expect("status channel closed");
+    assert_eq!(backend.calls(), 1);
+    assert_eq!(
+        store
+            .load_credentials()
+            .expect("load store credentials")
+            .expect("rotated credentials persisted")
+            .access_token
+            .expose(),
+        "ROTATED-TOKEN"
+    );
+
+    let locked = client
+        .call(IpcRequest::Lock)
+        .await
+        .expect("lock after persisted refresh");
+    assert!(matches!(locked, IpcResult::Locked));
+    let reopened = ProfileStateStore::open(
+        &paths,
+        Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+    )
+    .expect("reopen after locking refreshed profile");
+    reopened
+        .unlock("passphrase")
+        .expect("unlock verification copy");
+    assert_eq!(
+        reopened
+            .load_credentials()
+            .unwrap()
+            .expect("rotated credentials persist across lock")
+            .access_token
+            .expose(),
+        "ROTATED-TOKEN"
+    );
+    drop(reopened);
+
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.expect("daemon join").expect("daemon exit");
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = (env, controlled, timer, backend, engine, status);
 }

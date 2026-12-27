@@ -3790,7 +3790,7 @@ impl SessionMachine {
                     session_id,
                     generation,
                     stream_id,
-                    receive_credit: info.receive_credit(),
+                    receive_credit: INITIAL_RECEIVE_CREDIT_BYTES,
                 }]
             }
             TargetConnectOutcome::Failed(code) => {

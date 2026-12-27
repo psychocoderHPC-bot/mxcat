@@ -4046,3 +4046,120 @@ fn private_read_and_lock_reject_descriptor_races() {
         "dangling lock symlink must not create target"
     );
 }
+
+#[test]
+fn anchor_write_committed_after_sync_failure_does_not_roll_back_data_or_marker() {
+    let env = TestEnv::new("anchor-committed");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let _seed = confirm_new_profile(&service, "work", now, 1);
+    let (root, anchor_path, key) = {
+        let mut inner = service.inner.lock().expect("inner");
+        (
+            inner.root.clone(),
+            inner.anchor_path.clone(),
+            inner.key.take().expect("unlocked key"),
+        )
+    };
+    let vault = VaultStore::open(&root).expect("vault");
+    let _lock = acquire_lock(&root).expect("profile lock");
+    let (mut data, generation) =
+        load_data_locked(&root, &key, &vault, &anchor_path).expect("initial load");
+    assert_eq!(generation, 1);
+    data.bindings.push(BindingRecord {
+        schema_version: TOTP_POLICY_SCHEMA_VERSION,
+        service: "bound".to_owned(),
+        factor: "work".to_owned(),
+        factor_generation: 1,
+        policy_generation: 1,
+    });
+    let previous_marker = read_private_file(&marker_path(&anchor_path)).expect("marker");
+    let expected_marker = serde_json::to_vec(&marker_from_data(&data)).expect("marker bytes");
+    assert_ne!(previous_marker.as_deref(), Some(expected_marker.as_slice()));
+
+    test_hooks::fail_next_anchor_write_committed(1);
+    let next = commit_data_locked(&anchor_path, &key, &vault, generation, &mut data)
+        .expect("committed anchor write counts as success");
+    test_hooks::fail_next_anchor_write_committed(0);
+    assert_eq!(next, 2);
+
+    let marker = load_binding_marker(&anchor_path)
+        .expect("load marker")
+        .expect("marker present");
+    assert_eq!(marker.services, vec!["bound".to_owned()]);
+    let anchor = load_anchor_metadata(&anchor_path)
+        .expect("load anchor")
+        .expect("anchor present");
+    assert_eq!(anchor.data_generation, 2);
+    let (reloaded, reloaded_generation) =
+        load_data_locked(&root, &key, &vault, &anchor_path).expect("reload next generation");
+    assert_eq!(reloaded_generation, 2);
+    assert!(reloaded.binding_for_service("bound").is_some());
+}
+
+#[test]
+fn list_maps_concurrent_lock_to_locked_not_corrupt() {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    let env = TestEnv::new("list-lock-race");
+    let service = Arc::new(env.service());
+    let now = 1_700_000_010u64;
+    let _seed = confirm_new_profile(&service, "work", now, 1);
+    assert_eq!(
+        service.list(&ServicePolicyState::empty(), 0).vault_state,
+        "unlocked"
+    );
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    service.set_list_unlocked_hook(move || {
+        reached_tx.send(()).expect("reached");
+        resume_rx.recv().expect("resume");
+    });
+    let reader_service = Arc::clone(&service);
+    let reader = std::thread::spawn(move || reader_service.list(&ServicePolicyState::empty(), 0));
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("list reached unlocked snapshot");
+    service.lock();
+    resume_tx.send(()).expect("resume list");
+    let listing = reader.join().expect("join");
+    assert_eq!(listing.vault_state, "locked");
+}
+
+#[test]
+fn locked_list_snapshots_under_profile_lock() {
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::time::Duration;
+
+    let env = TestEnv::new("list-locked-snapshot");
+    let service = Arc::new(env.service());
+    let now = 1_700_000_010u64;
+    let _seed = confirm_new_profile(&service, "work", now, 1);
+    service.lock();
+    let root = {
+        let inner = service.inner.lock().expect("inner");
+        inner.root.clone()
+    };
+    let held_lock = acquire_lock(&root).expect("hold profile lock");
+    let start = Arc::new(Barrier::new(2));
+    let (tx, rx) = mpsc::channel();
+    let reader_service = Arc::clone(&service);
+    let reader_start = Arc::clone(&start);
+    let reader = std::thread::spawn(move || {
+        reader_start.wait();
+        let listing = reader_service.list(&ServicePolicyState::empty(), 0);
+        tx.send(listing).ok();
+    });
+    start.wait();
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "locked list must wait for totp.lock before reading artifacts"
+    );
+    drop(held_lock);
+    let listing = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("list completes");
+    reader.join().expect("join");
+    assert_eq!(listing.vault_state, "locked");
+}

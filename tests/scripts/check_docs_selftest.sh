@@ -242,4 +242,42 @@ if grep -Eq 'missing-inside\.md|frobnicate-inside' "$work/fence-invalid.out"; th
   exit 1
 fi
 
+outside_abs="$work/outside-absolute.txt"
+printf 'outside\n' >"$outside_abs"
+outside_escape="$work/target/outside-escape.txt"
+printf 'outside\n' >"$outside_escape"
+
+expect_rejected_link() {
+  local label="$1"
+  local markdown_link="$2"
+  local expected="$3"
+  cat >"$valid_doc" <<MD
+<!--
+SPDX-FileCopyrightText: 2026 mxcat contributors
+SPDX-License-Identifier: MPL-2.0
+-->
+
+# Link self-test
+
+$markdown_link
+MD
+  if MXCAT_DESIGN=/nonexistent bash "$checkout/scripts/check-docs.sh" \
+      >"$work/$label.out" 2>&1; then
+    printf 'check-docs selftest: %s was accepted\n' "$label" >&2
+    exit 1
+  fi
+  if ! grep -q "$expected" "$work/$label.out"; then
+    printf 'check-docs selftest: %s missing diagnostic:\n' "$label" >&2
+    cat "$work/$label.out" >&2
+    exit 1
+  fi
+}
+
+expect_rejected_link 'absolute existing link target' \
+  "[absolute]($outside_abs)" \
+  'absolute link target is not allowed'
+expect_rejected_link 'escaping image target' \
+  '![escape](../../../outside-escape.txt)' \
+  'link target escapes repository root'
+
 printf 'check-docs selftest: PASS\n'

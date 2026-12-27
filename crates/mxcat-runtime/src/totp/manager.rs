@@ -31,8 +31,8 @@ use super::{
     TotpProfileSummary, TotpRotateOutcome, TotpRuntimeError,
 };
 use crate::store::{
-    ProfilePaths, SecretText, ServicePolicyState, atomic_write_private, ensure_private_dir,
-    validate_private_file,
+    ProfilePaths, SecretText, ServicePolicyState, StoreError, atomic_write_private,
+    ensure_private_dir, validate_private_file,
 };
 
 const SEED_BYTES: usize = 20;
@@ -51,7 +51,12 @@ const MAX_REPLAY_ENTRIES: usize = 1024;
 /// enrollment seeds in memory.
 pub struct TotpService {
     inner: Mutex<TotpInner>,
+    #[cfg(test)]
+    list_unlocked_hook: Mutex<Option<ListUnlockedHook>>,
 }
+
+#[cfg(test)]
+type ListUnlockedHook = Box<dyn FnOnce() + Send + 'static>;
 
 impl fmt::Debug for TotpService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -568,6 +573,34 @@ fn map_vault(error: VaultError) -> TotpRuntimeError {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_ANCHOR_WRITE_COMMITTED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn fail_next_anchor_write_committed(count: usize) {
+        FAIL_ANCHOR_WRITE_COMMITTED.with(|value| value.set(count));
+    }
+
+    pub(crate) fn after_anchor_write(
+        result: Result<(), super::StoreError>,
+    ) -> Result<(), super::StoreError> {
+        if result.is_ok() {
+            let remaining = FAIL_ANCHOR_WRITE_COMMITTED.with(Cell::get);
+            if remaining > 0 {
+                FAIL_ANCHOR_WRITE_COMMITTED.with(|value| value.set(remaining - 1));
+                return Err(super::StoreError::CommittedAfterSyncFailure(
+                    "injected post-rename sync and rollback failure".into(),
+                ));
+            }
+        }
+        result
+    }
+}
+
 fn random_bytes<const N: usize>() -> Result<[u8; N], TotpRuntimeError> {
     let mut bytes = [0u8; N];
     getrandom::fill(&mut bytes).map_err(|_| TotpRuntimeError::Storage)?;
@@ -768,7 +801,13 @@ fn save_anchor(
         proof,
     };
     let bytes = serde_json::to_vec(&file).map_err(|_| TotpRuntimeError::Storage)?;
-    atomic_write_private(anchor_path, &bytes).map_err(|_| TotpRuntimeError::Storage)
+    let write_result = atomic_write_private(anchor_path, &bytes);
+    #[cfg(test)]
+    let write_result = test_hooks::after_anchor_write(write_result);
+    match write_result {
+        Ok(()) | Err(StoreError::CommittedAfterSyncFailure(_)) => Ok(()),
+        Err(_) => Err(TotpRuntimeError::Storage),
+    }
 }
 
 fn load_binding_marker(anchor_path: &Path) -> Result<Option<BindingMarker>, TotpRuntimeError> {
@@ -1156,12 +1195,34 @@ impl TotpService {
                 key: None,
                 pending: std::collections::BTreeMap::new(),
             }),
+            #[cfg(test)]
+            list_unlocked_hook: Mutex::new(None),
         }
     }
 
     #[cfg(test)]
     fn new_with_backend(paths: ProfilePaths, backend: Arc<dyn KeyringBackend>) -> Self {
         Self::with_backend(paths, backend)
+    }
+
+    #[cfg(test)]
+    fn set_list_unlocked_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .list_unlocked_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_list_unlocked_hook(&self) {
+        let hook = self
+            .list_unlocked_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// Whether the vault currently holds unlocked key material.
@@ -1544,79 +1605,111 @@ impl TotpService {
                 });
             }
         }
-        let (unlocked_backend, locked_inputs) = {
+        let (backend, locked) = {
             let inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match &inner.key {
-                Some(UnlockedKey::Passphrase(_)) => (Some("passphrase"), None),
-                Some(UnlockedKey::Keyring(_)) => (Some("keyring"), None),
-                None => (
-                    None,
-                    Some((
-                        inner.root.clone(),
-                        inner.anchor_path.clone(),
-                        Arc::clone(&inner.backend),
-                    )),
-                ),
-            }
-        };
-        let (backend, locked) = if let Some(label) = unlocked_backend {
-            (label.to_owned(), None)
-        } else {
-            let (root, anchor_path, backend_impl) =
-                locked_inputs.expect("locked inputs when key is absent");
-            let backend = match persisted_backend_label(&anchor_path, &root) {
-                Ok(Some(label)) => label.to_owned(),
-                Ok(None) => selected_backend_label(backend_impl.selected()).to_owned(),
-                Err(_) => "unavailable".to_owned(),
+            let unlocked_backend = match &inner.key {
+                Some(UnlockedKey::Passphrase(_)) => Some("passphrase"),
+                Some(UnlockedKey::Keyring(_)) => Some("keyring"),
+                None => None,
             };
-            let anchor = load_anchor_metadata(&anchor_path);
-            let state = match VaultStore::open(&root) {
-                Err(_) => {
-                    return TotpListSummary {
-                        vault_state: "corrupt".to_owned(),
-                        backend,
-                        installation_id: None,
-                        profiles: Vec::new(),
-                        bindings,
-                        clock_jump_warning: None,
-                    };
-                }
-                Ok(vault) => match vault.load_data(KeyNamespace::Totp) {
-                    Err(VaultError::RollbackDetected) => "rollback",
-                    Err(_) => "corrupt",
-                    Ok(Some(stored)) => match anchor {
-                        Ok(Some(anchor)) if anchor.data_generation > stored.marker.generation => {
-                            "rollback"
-                        }
-                        Ok(Some(anchor))
-                            if anchor.data_generation != stored.marker.generation
-                                || anchor.data_generation != stored.envelope.generation =>
-                        {
-                            "corrupt"
-                        }
-                        Ok(Some(_)) => "locked",
-                        Ok(None) => "rollback",
-                        Err(TotpRuntimeError::Rollback) => "rollback",
-                        Err(_) => "corrupt",
-                    },
-                    Ok(None) => match anchor {
-                        Ok(Some(anchor)) if anchor.data_generation > 0 => "rollback",
-                        Ok(None) => {
-                            if vault.load_wrapped_key().ok().flatten().is_some() {
-                                "locked"
-                            } else {
-                                "uninitialized"
+            if let Some(label) = unlocked_backend {
+                (label.to_owned(), None)
+            } else {
+                let root = inner.root.clone();
+                let anchor_path = inner.anchor_path.clone();
+                let backend_impl = Arc::clone(&inner.backend);
+                // Hold the inner mutex before taking totp.lock to preserve the
+                // unlock/transact lock order (inner -> totp.lock), then snapshot
+                // all locked metadata and vault artifacts under that lock.
+                let lock = match acquire_lock(&root) {
+                    Ok(lock) => lock,
+                    Err(_) => {
+                        let backend = match persisted_backend_label(&anchor_path, &root) {
+                            Ok(Some(label)) => label.to_owned(),
+                            Ok(None) => selected_backend_label(backend_impl.selected()).to_owned(),
+                            Err(_) => "unavailable".to_owned(),
+                        };
+                        return TotpListSummary {
+                            vault_state: "corrupt".to_owned(),
+                            backend,
+                            installation_id: None,
+                            profiles: Vec::new(),
+                            bindings,
+                            clock_jump_warning: None,
+                        };
+                    }
+                };
+                // Recheck the in-memory key state while holding the profile
+                // lock so a concurrent unlock cannot leave a stale snapshot.
+                match &inner.key {
+                    Some(UnlockedKey::Passphrase(_)) => {
+                        drop(lock);
+                        ("passphrase".to_owned(), None)
+                    }
+                    Some(UnlockedKey::Keyring(_)) => {
+                        drop(lock);
+                        ("keyring".to_owned(), None)
+                    }
+                    None => {
+                        let backend = match persisted_backend_label(&anchor_path, &root) {
+                            Ok(Some(label)) => label.to_owned(),
+                            Ok(None) => selected_backend_label(backend_impl.selected()).to_owned(),
+                            Err(_) => "unavailable".to_owned(),
+                        };
+                        let anchor = load_anchor_metadata(&anchor_path);
+                        let state = match VaultStore::open(&root) {
+                            Err(_) => {
+                                return TotpListSummary {
+                                    vault_state: "corrupt".to_owned(),
+                                    backend,
+                                    installation_id: None,
+                                    profiles: Vec::new(),
+                                    bindings,
+                                    clock_jump_warning: None,
+                                };
                             }
-                        }
-                        Err(TotpRuntimeError::Rollback) => "rollback",
-                        Err(_) | Ok(Some(_)) => "corrupt",
-                    },
-                },
-            };
-            (backend, Some(state))
+                            Ok(vault) => match vault.load_data(KeyNamespace::Totp) {
+                                Err(VaultError::RollbackDetected) => "rollback",
+                                Err(_) => "corrupt",
+                                Ok(Some(stored)) => match anchor {
+                                    Ok(Some(anchor))
+                                        if anchor.data_generation > stored.marker.generation =>
+                                    {
+                                        "rollback"
+                                    }
+                                    Ok(Some(anchor))
+                                        if anchor.data_generation != stored.marker.generation
+                                            || anchor.data_generation
+                                                != stored.envelope.generation =>
+                                    {
+                                        "corrupt"
+                                    }
+                                    Ok(Some(_)) => "locked",
+                                    Ok(None) => "rollback",
+                                    Err(TotpRuntimeError::Rollback) => "rollback",
+                                    Err(_) => "corrupt",
+                                },
+                                Ok(None) => match anchor {
+                                    Ok(Some(anchor)) if anchor.data_generation > 0 => "rollback",
+                                    Ok(None) => {
+                                        if vault.load_wrapped_key().ok().flatten().is_some() {
+                                            "locked"
+                                        } else {
+                                            "uninitialized"
+                                        }
+                                    }
+                                    Err(TotpRuntimeError::Rollback) => "rollback",
+                                    Err(_) | Ok(Some(_)) => "corrupt",
+                                },
+                            },
+                        };
+                        (backend, Some(state))
+                    }
+                }
+            }
         };
         if let Some(state) = locked {
             for binding in &mut bindings {
@@ -1631,6 +1724,8 @@ impl TotpService {
                 clock_jump_warning: None,
             };
         }
+        #[cfg(test)]
+        self.run_list_unlocked_hook();
         match self.read_data(now_mono_ms, |data| {
             let mut profiles = Vec::new();
             for factor in &data.factors {
@@ -1687,6 +1782,19 @@ impl TotpService {
                 bindings,
                 clock_jump_warning: None,
             },
+            Err(TotpRuntimeError::Locked) => {
+                for binding in &mut bindings {
+                    binding.state = "locked".to_owned();
+                }
+                TotpListSummary {
+                    vault_state: "locked".to_owned(),
+                    backend,
+                    installation_id: None,
+                    profiles: Vec::new(),
+                    bindings,
+                    clock_jump_warning: None,
+                }
+            }
             Err(_) => TotpListSummary {
                 vault_state: "corrupt".to_owned(),
                 backend,
@@ -2748,6 +2856,7 @@ impl TotpService {
     }
 
     /// Create a core listener policy and authorizer for one bound service.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn authorizer_for(
         &self,
         service: &ServiceName,
@@ -2755,7 +2864,30 @@ impl TotpService {
         approved_peers: impl IntoIterator<Item = (DeviceId, String)>,
         now_mono_ms: u64,
     ) -> Result<TotpAuthorizer, TotpRuntimeError> {
-        let binding = match self.transact(now_mono_ms, |_inner, data, _gen, _key| {
+        if let Err(error) =
+            self.authorizer_for_existing(service, &mut existing, approved_peers, now_mono_ms)
+        {
+            if let Some(authorizer) = existing.as_mut() {
+                authorizer.invalidate_all();
+            }
+            return Err(error);
+        }
+        existing.ok_or(TotpRuntimeError::Incompatible)
+    }
+
+    /// Update an existing authorizer slot in place, preserving it on failure.
+    ///
+    /// The previous authorizer is retained unchanged until a replacement has
+    /// been validated and constructed, so an unrelated session's pending
+    /// attempt or issued capability is not dropped by a denied begin.
+    pub(crate) fn authorizer_for_existing(
+        &self,
+        service: &ServiceName,
+        existing: &mut Option<TotpAuthorizer>,
+        approved_peers: impl IntoIterator<Item = (DeviceId, String)>,
+        now_mono_ms: u64,
+    ) -> Result<(), TotpRuntimeError> {
+        let binding = self.transact(now_mono_ms, |_inner, data, _gen, _key| {
             let record = data
                 .binding_for_service(service.as_str())
                 .ok_or(TotpRuntimeError::SecretMissing)?
@@ -2767,35 +2899,31 @@ impl TotpService {
                 return Err(TotpRuntimeError::SecretMissing);
             }
             Ok((core_binding(data, &record)?, false))
-        }) {
-            Ok(binding) => binding,
-            Err(error) => {
-                if let Some(authorizer) = existing.as_mut() {
-                    authorizer.invalidate_all();
-                }
-                return Err(error);
-            }
-        };
+        })?;
         let peers: Vec<(DeviceId, String)> = approved_peers.into_iter().collect();
-        let policy = match TotpListenerPolicy::new(binding) {
-            Ok(policy) => policy.with_approved_peers(peers),
-            Err(_) => {
-                if let Some(authorizer) = existing.as_mut() {
-                    authorizer.invalidate_all();
-                }
-                return Err(TotpRuntimeError::Incompatible);
-            }
-        };
-        if let Some(mut authorizer) = existing {
-            if authorizer.policy_binding() == policy.binding() && authorizer.policy() == &policy {
-                return Ok(authorizer);
-            }
+        let policy = TotpListenerPolicy::new(binding)
+            .map_err(|_| TotpRuntimeError::Incompatible)?
+            .with_approved_peers(peers);
+        let same_binding = existing
+            .as_ref()
+            .is_some_and(|authorizer| authorizer.policy_binding() == policy.binding());
+        if same_binding
+            && existing
+                .as_ref()
+                .is_some_and(|authorizer| authorizer.policy() == &policy)
+        {
+            return Ok(());
+        }
+        let replacement =
+            TotpAuthorizer::new(policy).map_err(|_| TotpRuntimeError::Incompatible)?;
+        if let Some(authorizer) = existing.as_mut() {
             // Binding or approval policy changed: fail closed by dropping every
             // pending attempt and invalidating issued capabilities before
             // rebuilding.
             authorizer.invalidate_all();
         }
-        TotpAuthorizer::new(policy).map_err(|_| TotpRuntimeError::Incompatible)
+        *existing = Some(replacement);
+        Ok(())
     }
 }
 

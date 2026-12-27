@@ -2071,9 +2071,11 @@ pub struct ProfileStateStore {
     /// provider between those steps; credential operations take the read side
     /// so they cannot derive keys while the provider is being replaced.
     ///
-    /// Lock order: this is a leaf lock. Engine callers may hold
-    /// `credential_lock` (or `login_start_lock -> credential_lock`) before
-    /// entering store operations, and the store never acquires engine locks.
+    /// Lock order: this is a leaf lock. Engine callers may hold engine locks
+    /// (including `operation_lock`, `login_start_lock`, `refresh_gate`,
+    /// `session_restore_lock` and `credential_lock` depending on the path)
+    /// before entering store operations, and the store never acquires engine
+    /// locks.
     operation_lock: std::sync::RwLock<()>,
 }
 
@@ -2242,11 +2244,20 @@ impl StateStore for ProfileStateStore {
             .operation_lock
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let result = self.secrets.save(CREDENTIALS_ENTRY, &bytes);
+        let result = self
+            .secrets
+            .save(CREDENTIALS_ENTRY, &bytes)
+            .map_err(StoreError::from);
         bytes.fill(0);
-        result?;
-        self.clear_credentials_revoked()?;
-        Ok(())
+        #[cfg(test)]
+        let result = test_hooks::after_credentials_save(result);
+        match result {
+            Ok(()) | Err(StoreError::CommittedAfterSyncFailure(_)) => {
+                self.clear_credentials_revoked()?;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn unlock(&self, passphrase: &str) -> Result<(), StoreError> {
@@ -2752,6 +2763,34 @@ pub fn profile_paths_map(
 }
 
 #[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_CREDENTIALS_SAVE_COMMITTED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn fail_next_credentials_save_committed(count: usize) {
+        FAIL_CREDENTIALS_SAVE_COMMITTED.with(|value| value.set(count));
+    }
+
+    pub(crate) fn after_credentials_save(
+        result: Result<(), super::StoreError>,
+    ) -> Result<(), super::StoreError> {
+        if result.is_ok() {
+            let remaining = FAIL_CREDENTIALS_SAVE_COMMITTED.with(Cell::get);
+            if remaining > 0 {
+                FAIL_CREDENTIALS_SAVE_COMMITTED.with(|value| value.set(remaining - 1));
+                return Err(super::StoreError::CommittedAfterSyncFailure(
+                    "injected post-rename sync and rollback failure".into(),
+                ));
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
 mod atomic_write_tests {
     use super::*;
     use std::cell::Cell;
@@ -3104,5 +3143,86 @@ mod unlock_concurrency_tests {
         assert_eq!(loaded.access_token.expose(), "ACCESS-TOKEN");
         drop(store);
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod credentials_save_tests {
+    use super::*;
+
+    fn fixture(label: &str) -> (PathBuf, ProfilePaths) {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-credentials-{label}-{}-{}",
+            std::process::id(),
+            hex::encode(random_suffix())
+        ));
+        fs::create_dir(&base).unwrap();
+        set_mode(&base, 0o700).unwrap();
+        for name in ["home", "config", "state", "runtime"] {
+            let path = base.join(name);
+            fs::create_dir(&path).unwrap();
+            set_mode(&path, 0o700).unwrap();
+        }
+        let env = PathEnv {
+            home: Some(base.join("home")),
+            xdg_config_home: Some(base.join("config")),
+            xdg_state_home: Some(base.join("state")),
+            xdg_runtime_dir: Some(base.join("runtime")),
+        };
+        let paths = env.resolve("default").expect("paths");
+        (base, paths)
+    }
+
+    fn sample_credentials(token: &str) -> StoredCredentials {
+        StoredCredentials {
+            schema_version: CREDENTIALS_SCHEMA_VERSION,
+            user_id: "@user:example.test".to_owned(),
+            device_id: "DEVICE".to_owned(),
+            homeserver: "https://example.test".to_owned(),
+            access_token: SecretText::new(token.to_owned()),
+            refresh_token: None,
+            oauth_session_json: None,
+            access_token_expires_at_ms: None,
+            saved_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn committed_credentials_save_is_ok_and_clears_revocation_marker() {
+        let (base, paths) = fixture("committed");
+        let provider = Arc::new(
+            PassphraseKeyProvider::with_iterations("test-passphrase", 1000).expect("provider"),
+        );
+        let store = ProfileStateStore::open(&paths, provider).expect("store");
+        store
+            .save_credentials(&sample_credentials("old-token"))
+            .expect("initial save");
+        store
+            .mark_credentials_revoked("previous deletion failure")
+            .expect("mark revoked");
+        let marker_path = paths.profile_state_dir.join(CREDENTIALS_REVOKED_FILE);
+        assert!(marker_path.exists());
+
+        test_hooks::fail_next_credentials_save_committed(1);
+        let result = store.save_credentials(&sample_credentials("new-token"));
+        test_hooks::fail_next_credentials_save_committed(0);
+        assert_eq!(result, Ok(()));
+        assert!(!marker_path.exists());
+        assert!(store.credentials_revoked_reason().unwrap().is_none());
+        let loaded = store
+            .load_credentials()
+            .expect("load credentials")
+            .expect("credentials present");
+        assert_eq!(loaded.access_token.expose(), "new-token");
+
+        // Pre-commit validation failures remain errors and keep the marker.
+        store
+            .mark_credentials_revoked("previous deletion failure")
+            .expect("mark revoked again");
+        let mut invalid = sample_credentials("unused");
+        invalid.access_token = SecretText::new(String::new());
+        assert!(store.save_credentials(&invalid).is_err());
+        assert!(store.credentials_revoked_reason().unwrap().is_some());
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -202,7 +202,20 @@ for path in markdown_files:
             path_part = unquote(path_part)
             fragment = unquote(fragment)
             if path_part:
+                if Path(path_part).is_absolute():
+                    fail(
+                        f"{rel(path)}:{line_no}: absolute link target is not allowed: {target!r}"
+                    )
+                    continue
                 dest = (path.parent / path_part).resolve()
+                try:
+                    dest.relative_to(root)
+                except ValueError:
+                    fail(
+                        f"{rel(path)}:{line_no}: link target escapes repository root: "
+                        f"{target!r} ({dest})"
+                    )
+                    continue
             else:
                 dest = path.resolve()
             if not dest.exists():
